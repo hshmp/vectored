@@ -118,7 +118,7 @@ class DataFrame {
       names.toSet(),
       {
         for (final column in series)
-          if (column is! IntSeries && column is! FloatSeries) column.name,
+          if (!_isNumericSeries(column)) column.name,
       },
       false,
     );
@@ -231,9 +231,7 @@ class DataFrame {
       final selected = condition._evaluate(chunk);
       final deleted = _deleted[chunk.id];
       if (deleted == null) {
-        for (final row in selected.toIndices()) {
-          output.set(logicalRow + row);
-        }
+        output.orAt(logicalRow, selected);
         logicalRow += chunk.length;
         continue;
       }
@@ -368,6 +366,8 @@ class DataFrame {
     return switch (series) {
       IntSeries() => series.take(indices),
       FloatSeries() => series.take(indices),
+      LongSeries() => series.take(indices),
+      DoubleSeries() => series.take(indices),
       StringSeries() => series.take(indices),
       BoolSeries() => series.take(indices),
       ObjectSeries() => series.take(indices),
@@ -391,10 +391,9 @@ class DataFrame {
     for (final chunk in _chunks) {
       final values = chunk.columns[column]!;
       final hasDeletedRows = _hasDeletedRows(chunk);
-      if (!hasDeletedRows && values is IntSeries) {
-        total += values.sum();
-      } else if (!hasDeletedRows && values is FloatSeries) {
-        total += values.sum();
+      final typedSum = hasDeletedRows ? null : _typedSum(values);
+      if (typedSum != null) {
+        total += typedSum;
       } else {
         final deleted = _deleted[chunk.id];
         for (var row = 0; row < chunk.length; row++) {
@@ -574,7 +573,7 @@ class DataFrame {
 
   /// Returns whether every value in [series] is a number.
   static bool _isNumericSeries(Series<dynamic> series) => switch (series) {
-        IntSeries() || FloatSeries() => true,
+        IntSeries() || FloatSeries() || LongSeries() || DoubleSeries() => true,
         ObjectSeries(:final data) =>
           data.every((value) => value == null || value is num),
         StringSeries() || BoolSeries() => false,
@@ -724,12 +723,13 @@ class DataFrame {
     return (newSegments, deletes);
   }
 
-  /// Picks the most compact series type that stores [values] without
-  /// silently changing them; `null` entries become null flags.
+  /// Picks the most compact series type that keeps every value exact;
+  /// `null` entries become null flags.
   ///
-  /// Ints outside int32 range, or ints too large for float32 in a mixed
-  /// numeric column, fall back to an exact [ObjectSeries], as do chunks that
-  /// are entirely `null`.
+  /// Whole numbers use int32 when they fit, otherwise int64. Decimals use
+  /// float32 when every value survives the round trip, otherwise float64.
+  /// Ints too large for float64 in a mixed column, and chunks that are
+  /// entirely `null`, fall back to an exact [ObjectSeries].
   static Series<dynamic> _seriesFromValues(String name, List<Object?> values) {
     final present = values.where((value) => value != null);
     if (values.isNotEmpty && present.isEmpty) {
@@ -739,16 +739,18 @@ class DataFrame {
       if (present.every((value) => _fitsInt32(value as int))) {
         return Series.fromInts(name, values.cast<int?>());
       }
-      return Series.fromObjects(name, values);
+      return Series.fromLongs(name, values.cast<int?>());
     }
     if (present.every((value) => value is num)) {
-      if (present.any((value) => value is int && !_fitsFloat32(value))) {
-        return Series.fromObjects(name, values);
+      final doubles = [for (final value in values) (value as num?)?.toDouble()];
+      if (present.every((value) => _fitsFloat32(value as num))) {
+        return Series.fromFloats(name, doubles);
       }
-      return Series.fromFloats(
-        name,
-        [for (final value in values) (value as num?)?.toDouble()],
-      );
+      if (present
+          .every((value) => value is double || _fitsFloat64(value as int))) {
+        return Series.fromDoubles(name, doubles);
+      }
+      return Series.fromObjects(name, values);
     }
     if (present.every((value) => value is String)) {
       return Series.fromStrings(name, values.cast<String?>());
@@ -758,6 +760,15 @@ class DataFrame {
     }
     return Series.fromObjects(name, values);
   }
+
+  /// Returns the typed fast-path sum of [values], or `null` when it has none.
+  static num? _typedSum(Series<dynamic> values) => switch (values) {
+        IntSeries() => values.sum(),
+        FloatSeries() => values.sum(),
+        LongSeries() => values.sum(),
+        DoubleSeries() => values.sum(),
+        _ => null,
+      };
 
   static DataFrame _fromOwnedColumns(
     List<String> columns,
@@ -809,6 +820,10 @@ class DataFrame {
               IntSeries(column, tensor.slice(start, end)),
             FloatSeries(:final tensor) =>
               FloatSeries(column, tensor.slice(start, end)),
+            LongSeries(:final tensor) =>
+              LongSeries(column, tensor.slice(start, end)),
+            DoubleSeries(:final tensor) =>
+              DoubleSeries(column, tensor.slice(start, end)),
             _ => _seriesFromValues(column, data[column]!.sublist(start, end)),
           },
       };
@@ -821,8 +836,22 @@ class DataFrame {
   static bool _fitsInt32(int value) =>
       value >= -0x80000000 && value <= 0x7fffffff;
 
-  // float32 mantissa holds ints exactly up to 2^24
-  static bool _fitsFloat32(int value) => value.abs() <= 0x1000000;
+  static final _float32Probe = Float32List(1);
+
+  /// Whether [value] survives a round trip through float32 unchanged.
+  static bool _fitsFloat32(num value) {
+    // every int up to 2^24 fits; larger ones only if they round-trip
+    if (value is int && value.abs() <= 0x1000000) return true;
+    if (value is double && value.isNaN) return true;
+    _float32Probe[0] = value.toDouble();
+    final stored = _float32Probe[0];
+    // int == double compares lossily; compare ints as ints
+    if (value is int) return stored.isFinite && stored.toInt() == value;
+    return stored == value;
+  }
+
+  // float64 mantissa holds ints exactly up to 2^53
+  static bool _fitsFloat64(int value) => value.abs() <= 0x20000000000000;
 
   static num? _cacheableNumber(Object? value) {
     if (value is int) return value;

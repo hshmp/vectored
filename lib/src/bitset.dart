@@ -129,6 +129,23 @@ final class Bitset {
     }
   }
 
+  /// Sets every flag of [source] in this bitset, starting at flag [start].
+  ///
+  /// Copies 32 flags per step instead of one at a time.
+  void orAt(int start, Bitset source) {
+    RangeError.checkValueInInterval(start, 0, length - source.length, 'start');
+    final shift = start & 31;
+    final first = start >> 5;
+    for (var i = 0; i < source._words.length; i++) {
+      final word = source._words[i];
+      if (word == 0) continue;
+      _words[first + i] |= (word << shift) & 0xFFFFFFFF;
+      if (shift != 0 && first + i + 1 < _words.length) {
+        _words[first + i + 1] |= word >> (32 - shift);
+      }
+    }
+  }
+
   /// Returns the index of the [n]th cleared flag, counting from zero.
   ///
   /// Skips whole words by popcount, so it costs one step per 32 flags.

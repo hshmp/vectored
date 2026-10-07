@@ -251,12 +251,18 @@ final class _CompareCondition extends _ColumnCondition {
 
   @override
   void _mark(Series<dynamic> series, Bitset out) {
+    final intTarget = _intTarget();
     switch (series) {
-      case IntSeries(:final tensor):
-        _markInts(tensor.buffer, tensor.offset, tensor.length, out);
+      case IntSeries(:final tensor) when intTarget != null:
+        _markInts(tensor.buffer, tensor.offset, tensor.length, intTarget, out);
       case FloatSeries(:final tensor):
         _markFloats(tensor.buffer, tensor.offset, tensor.length, out);
-      case ObjectSeries():
+      case LongSeries(:final tensor) when intTarget != null:
+        _markLongs(tensor.buffer, tensor.offset, tensor.length, intTarget, out);
+      case DoubleSeries(:final tensor):
+        _markDoubles(tensor.buffer, tensor.offset, tensor.length, out);
+      // int columns with a non-finite threshold; rare, so generic
+      case ObjectSeries() || IntSeries() || LongSeries():
         _markEach(series, out, (value) {
           if (value is! num) _wrongType('numeric');
           return _test(value, this.value);
@@ -266,9 +272,68 @@ final class _CompareCondition extends _ColumnCondition {
     }
   }
 
+  /// Returns an int threshold that selects the same whole numbers, so int
+  /// columns compare int to int; `null` for NaN, infinity or huge values.
+  int? _intTarget() {
+    final value = this.value;
+    if (value is int) return value;
+    final asDouble = value.toDouble();
+    if (!asDouble.isFinite || asDouble.abs() > 9e18) return null;
+    return switch (op) {
+      // x > 2.5 is x > 2; x <= 2.5 is x <= 2
+      _Compare.gt || _Compare.lte => asDouble.floor(),
+      // x >= 2.5 is x >= 3; x < 2.5 is x < 3
+      _Compare.gte || _Compare.lt => asDouble.ceil(),
+    };
+  }
+
+  void _markLongs(
+      Int64List data, int offset, int length, int target, Bitset out) {
+    switch (op) {
+      case _Compare.gt:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] > target) out.set(i);
+        }
+      case _Compare.gte:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] >= target) out.set(i);
+        }
+      case _Compare.lt:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] < target) out.set(i);
+        }
+      case _Compare.lte:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] <= target) out.set(i);
+        }
+    }
+  }
+
+  void _markDoubles(Float64List data, int offset, int length, Bitset out) {
+    final target = value.toDouble();
+    switch (op) {
+      case _Compare.gt:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] > target) out.set(i);
+        }
+      case _Compare.gte:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] >= target) out.set(i);
+        }
+      case _Compare.lt:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] < target) out.set(i);
+        }
+      case _Compare.lte:
+        for (var i = 0; i < length; i++) {
+          if (data[offset + i] <= target) out.set(i);
+        }
+    }
+  }
+
   // tight typed loops; op switch hoisted out of the row loop
-  void _markInts(Int32List data, int offset, int length, Bitset out) {
-    final target = value;
+  void _markInts(
+      Int32List data, int offset, int length, int target, Bitset out) {
     switch (op) {
       case _Compare.gt:
         for (var i = 0; i < length; i++) {
@@ -341,6 +406,19 @@ final class _EqualCondition extends _ColumnCondition {
         final data = tensor.buffer;
         final offset = tensor.offset;
         final target = _toFloat32(value);
+        for (var i = 0; i < tensor.length; i++) {
+          if (data[offset + i] == target) out.set(i);
+        }
+      case LongSeries(:final tensor) when value is num:
+        final data = tensor.buffer;
+        final offset = tensor.offset;
+        for (var i = 0; i < tensor.length; i++) {
+          if (data[offset + i] == value) out.set(i);
+        }
+      case DoubleSeries(:final tensor) when value is num:
+        final data = tensor.buffer;
+        final offset = tensor.offset;
+        final target = value.toDouble();
         for (var i = 0; i < tensor.length; i++) {
           if (data[offset + i] == target) out.set(i);
         }

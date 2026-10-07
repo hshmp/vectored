@@ -1,5 +1,7 @@
 import 'bitset.dart';
+import 'double_tensor.dart';
 import 'float_tensor.dart';
+import 'long_tensor.dart';
 import 'int_tensor.dart';
 import 'text_series.dart';
 
@@ -52,6 +54,27 @@ sealed class Series<T> {
       {List<Object>? index}) {
     final (values, nulls) = _split(data, 0);
     return IntSeries(name, IntTensor.fromList(values),
+        index: index, nulls: nulls);
+  }
+
+  /// Creates a full-precision float series from [data].
+  ///
+  /// Use this over [fromFloats] when values must stay exactly as written.
+  /// `null` entries are recorded in [nulls].
+  static DoubleSeries fromDoubles(String name, List<double?> data,
+      {List<Object>? index}) {
+    final (values, nulls) = _split(data, 0.0);
+    return DoubleSeries(name, DoubleTensor.fromList(values),
+        index: index, nulls: nulls);
+  }
+
+  /// Creates a 64-bit int series from [data], for timestamps and large ids.
+  ///
+  /// `null` entries are recorded in [nulls].
+  static LongSeries fromLongs(String name, List<int?> data,
+      {List<Object>? index}) {
+    final (values, nulls) = _split(data, 0);
+    return LongSeries(name, LongTensor.fromList(values),
         index: index, nulls: nulls);
   }
 
@@ -264,6 +287,146 @@ class IntSeries extends Series<int> {
   ///
   /// The [other] series must have the same length as this series.
   IntSeries sub_(IntSeries other) {
+    tensor.sub_(other.tensor);
+    _nulls = _unionNulls(_nulls, other._nulls);
+    return this;
+  }
+}
+
+/// full-precision float column; float64x2 simd
+class DoubleSeries extends Series<double> {
+  final DoubleTensor tensor;
+
+  DoubleSeries(super.name, this.tensor, {super.index, super.nulls}) {
+    _checkIndex(index, tensor.length);
+    _checkNulls();
+  }
+
+  @override
+  int get length => tensor.length;
+
+  @override
+  double operator [](int i) => tensor[i];
+
+  /// Returns the sum of non-null values.
+  double sum() => tensor.sum();
+
+  /// Returns the mean of non-null values.
+  double mean() =>
+      _nulls == null ? tensor.mean() : sum() / (length - nullCount);
+
+  /// Returns the smallest and largest non-null values.
+  (double min, double max) get bounds {
+    final nulls = _nulls;
+    if (nulls == null) return tensor.bounds;
+    double? low;
+    double? high;
+    for (var i = 0; i < length; i++) {
+      if (nulls[i]) continue;
+      final value = tensor[i];
+      if (low == null || value < low) low = value;
+      if (high == null || value > high) high = value;
+    }
+    return (low ?? 0.0, high ?? 0.0);
+  }
+
+  /// Copies selected values into a new typed series.
+  DoubleSeries take(List<int> indices) {
+    final output = DoubleTensor.vector(indices.length);
+    for (var i = 0; i < indices.length; i++) {
+      output[i] = tensor[indices[i]];
+    }
+    return DoubleSeries(name, output, nulls: _takeNulls(indices));
+  }
+
+  // alloc; null if either side null
+
+  DoubleSeries operator +(DoubleSeries other) =>
+      DoubleSeries(name, tensor + other.tensor,
+          index: index, nulls: _unionNulls(_nulls, other._nulls));
+
+  DoubleSeries operator -(DoubleSeries other) =>
+      DoubleSeries(name, tensor - other.tensor,
+          index: index, nulls: _unionNulls(_nulls, other._nulls));
+
+  DoubleSeries operator *(double scalar) =>
+      DoubleSeries(name, tensor * scalar, index: index, nulls: _nulls?.copy());
+
+  // in-place
+
+  /// Adds [other] to this series in-place and returns the mutated series.
+  DoubleSeries add_(DoubleSeries other) {
+    tensor.add_(other.tensor);
+    _nulls = _unionNulls(_nulls, other._nulls);
+    return this;
+  }
+
+  /// Subtracts [other] from this series in-place and returns the mutated series.
+  DoubleSeries sub_(DoubleSeries other) {
+    tensor.sub_(other.tensor);
+    _nulls = _unionNulls(_nulls, other._nulls);
+    return this;
+  }
+
+  /// Scales this series in-place by [scalar] and returns the mutated series.
+  DoubleSeries scale_(double scalar) {
+    tensor.scale_(scalar);
+    return this;
+  }
+}
+
+/// 64-bit int column for timestamps and large ids
+class LongSeries extends Series<int> {
+  final LongTensor tensor;
+
+  LongSeries(super.name, this.tensor, {super.index, super.nulls}) {
+    _checkIndex(index, tensor.length);
+    _checkNulls();
+  }
+
+  @override
+  int get length => tensor.length;
+
+  @override
+  int operator [](int i) => tensor[i];
+
+  /// Returns the sum of non-null values.
+  int sum() => tensor.sum();
+
+  /// Returns the mean of non-null values.
+  double mean() =>
+      _nulls == null ? tensor.mean() : sum() / (length - nullCount);
+
+  /// Copies selected values into a new typed series.
+  LongSeries take(List<int> indices) {
+    final output = LongTensor.vector(indices.length);
+    for (var i = 0; i < indices.length; i++) {
+      output[i] = tensor[indices[i]];
+    }
+    return LongSeries(name, output, nulls: _takeNulls(indices));
+  }
+
+  // alloc; null if either side null
+
+  LongSeries operator +(LongSeries other) =>
+      LongSeries(name, tensor + other.tensor,
+          index: index, nulls: _unionNulls(_nulls, other._nulls));
+
+  LongSeries operator -(LongSeries other) =>
+      LongSeries(name, tensor - other.tensor,
+          index: index, nulls: _unionNulls(_nulls, other._nulls));
+
+  // in-place
+
+  /// Adds [other] to this series in-place and returns the mutated series.
+  LongSeries add_(LongSeries other) {
+    tensor.add_(other.tensor);
+    _nulls = _unionNulls(_nulls, other._nulls);
+    return this;
+  }
+
+  /// Subtracts [other] from this series in-place and returns the mutated series.
+  LongSeries sub_(LongSeries other) {
     tensor.sub_(other.tensor);
     _nulls = _unionNulls(_nulls, other._nulls);
     return this;

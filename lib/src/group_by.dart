@@ -232,6 +232,24 @@ final class _SumAccumulator extends _Accumulator {
           _sums[id] += data[offset + row];
           _counts[id]++;
         }
+      case LongSeries(:final tensor):
+        final data = tensor.buffer;
+        final offset = tensor.offset;
+        for (var row = 0; row < ids.length; row++) {
+          final id = ids[row];
+          if (id < 0 || (nulls != null && nulls[row])) continue;
+          _sums[id] += data[offset + row];
+          _counts[id]++;
+        }
+      case DoubleSeries(:final tensor):
+        final data = tensor.buffer;
+        final offset = tensor.offset;
+        for (var row = 0; row < ids.length; row++) {
+          final id = ids[row];
+          if (id < 0 || (nulls != null && nulls[row])) continue;
+          _sums[id] += data[offset + row];
+          _counts[id]++;
+        }
       default:
         for (var row = 0; row < ids.length; row++) {
           final id = ids[row];

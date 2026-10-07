@@ -143,7 +143,19 @@ everyone.sum('age'); // 158
 Stacking is instant: the new table shares the rows of both originals instead
 of copying them, and edits to one table never leak into another.
 
-## Good to know
+## Exact numbers, any size
 
-Decimal numbers are stored with about 7 digits of precision to save memory and
-time. Very large whole numbers, such as timestamps, are kept exactly.
+Every number comes back exactly as you put it in. Vectored picks the most
+compact storage that keeps each column exact: small numbers get packed 32-bit
+storage for top speed, while timestamps, large ids and decimals like `0.1` get
+full 64-bit storage automatically.
+
+```dart
+final payments = DataFrame.fromColumns({
+  'at': [1700000000000, 1700000060000],
+  'amount': [0.1, 0.2],
+});
+
+payments['amount'].toList(); // [0.1, 0.2]
+payments.filter((c) => c('at').gt(1700000000000)).length; // 1
+```
