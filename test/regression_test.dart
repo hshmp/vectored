@@ -87,110 +87,122 @@ void main() {
   });
 
   group('DataFrame regressions', () {
+    final x = Column.ints('x');
+
     test('uncached sum over chunked owned columns is correct', () {
-      final left = DataFrame.fromColumns({
-        'x': [1, 2, 3],
-      }, chunkSize: 2);
-      final right = DataFrame.fromSeries([
-        Series.fromInts('x', [0]),
-      ]);
-      expect(left.concat(right).sum('x'), equals(6));
-      expect(left.concat(right).mean('x'), equals(1.5));
-    });
-
-    test('deleting non-integral float rows keeps stats consistent', () {
-      final frame = DataFrame.fromColumns({
-        'x': [0.1, 0.2, 0.3],
+      final left = DataFrame.of([
+        x.of([1, 2, 3])
+      ], chunkSize: 2);
+      final right = DataFrame.fromSeries({
+        x: Series.fromInts('x', [0]),
       });
-      frame.deleteRow(0);
-      expect(frame.length, equals(2));
-      expect(frame.min('x'), equals(frame['x'][0]));
-      expect(frame.sum('x'), closeTo(0.5, 1e-6));
+      expect(left.concat(right).sum(x), equals(6));
+      expect(left.concat(right).mean(x), equals(1.5));
     });
 
-    test('appended float rows can be deleted', () {
-      final frame = DataFrame.empty(['x']);
-      frame.appendRow({'x': 0.1});
-      frame.appendRow({'x': 0.7});
+    test('deleting non-integral decimal rows keeps stats consistent', () {
+      for (final decimals in [Column.floats('d'), Column.doubles('d')]) {
+        final frame = DataFrame.of([
+          decimals.of([0.1, 0.2, 0.3])
+        ]);
+        frame.deleteRow(0);
+        expect(frame.length, equals(2));
+        expect(frame.min(decimals), equals(frame.get(decimals, 0)));
+        expect(frame.sum(decimals), closeTo(0.5, 1e-6));
+      }
+    });
+
+    test('appended decimal rows can be deleted', () {
+      final d = Column.floats('d');
+      final frame = DataFrame([d]);
+      frame.add((row) => row.set(d, 0.1));
+      frame.add((row) => row.set(d, 0.7));
       frame.deleteRow(1);
-      expect(frame.max('x'), equals(frame['x'][0]));
+      expect(frame.max(d), equals(frame.get(d, 0)));
     });
 
     test('large integers survive storage and deletion', () {
-      final frame = DataFrame.fromColumns({
-        'ts': [1700000000000, 1700000000001, 5],
-      });
-      expect(frame['ts'][0], equals(1700000000000));
+      final ts = Column.longs('ts');
+      final frame = DataFrame.of([
+        ts.of([1700000000000, 1700000000001, 5])
+      ]);
+      expect(frame.get(ts, 0), equals(1700000000000));
       frame.deleteRow(0);
-      expect(frame.min('ts'), equals(5));
-      expect(frame.max('ts'), equals(1700000000001));
-      expect(frame.sum('ts'), equals(1700000000006));
+      expect(frame.min(ts), equals(5));
+      expect(frame.max(ts), equals(1700000000001));
+      expect(frame.sum(ts), equals(1700000000006));
     });
 
-    test('empty string columns are not treated as numeric', () {
-      final frame = DataFrame.fromColumns({
-        'name': <String>[],
-        'value': <int>[],
-      });
-      frame.appendRow({'name': 'a', 'value': 1});
-      expect(() => frame.sum('name'), throwsArgumentError);
-      expect(frame.sum('value'), equals(1));
+    test('empty frames start with zero totals', () {
+      final name = Column.strings('name');
+      final frame = DataFrame([name, x]);
+      expect(frame.sum(x), equals(0));
+      frame.add((row) => row
+        ..set(name, 'a')
+        ..set(x, 1));
+      expect(frame.sum(x), equals(1));
     });
 
-    test('string search skips nulls instead of throwing', () {
-      final frame = DataFrame.fromColumns({
-        'name': ['alpha', null, 'beta', 'alphabet'],
-        'id': [1, 2, 3, 4],
-      });
+    test('string search skips nulls', () {
+      final name = Column.strings('name').nullable;
+      final id = Column.ints('id');
+      final frame = DataFrame.of([
+        name.of(['alpha', null, 'beta', 'alphabet']),
+        id.of([1, 2, 3, 4]),
+      ]);
       expect(
-        frame.mask((c) => c('name').contains('alpha')).toList(),
+        frame.mask((c) => c(name).contains('alpha')).toList(),
         equals([true, false, false, true]),
       );
       expect(
-        frame.mask((c) => c('name').contains(RegExp('^b'))).toList(),
+        frame.mask((c) => c(name).contains(RegExp('^b'))).toList(),
         equals([false, false, true, false]),
       );
-      expect(frame.filter((c) => c('name').contains('alpha')).sum('id'),
-          equals(5));
-      expect(
-          frame.view((c) => c('name').contains('alpha')).sum('id'), equals(5));
+      expect(frame.filter((c) => c(name).contains('alpha')).sum(id), equals(5));
+      expect(frame.view((c) => c(name).contains('alpha')).sum(id), equals(5));
       expect(
         frame
-            .view((c) => c('name').contains('a'))
-            .filter((c) => c('name').contains('bet')),
+            .view((c) => c(name).contains('a'))
+            .filter((c) => c(name).contains('bet')),
         hasLength(2),
-      );
-      expect(
-        () => frame.mask((c) => c('id').contains('1')),
-        throwsArgumentError,
       );
     });
 
     test('filtered stats include every selected chunk', () {
-      final frame = DataFrame.fromColumns({
-        'tag': ['a', 'a', 'a', 'a'],
-        'value': [1, 2, 3, 4],
-      }, chunkSize: 2);
-      frame.appendRow({'tag': 'a', 'value': 5000000000});
-      final filtered = frame.filter((c) => c('tag').contains('a'));
-      expect(filtered.sum('value'), equals(5000000010));
-      expect(filtered.max('value'), equals(5000000000));
+      final tag = Column.strings('tag');
+      final big = Column.longs('big');
+      final frame = DataFrame.of([
+        tag.of(['a', 'a', 'a', 'a']),
+        big.of([1, 2, 3, 4]),
+      ], chunkSize: 2);
+      frame.add((row) => row
+        ..set(tag, 'a')
+        ..set(big, 5000000000));
+      final filtered = frame.filter((c) => c(tag).contains('a'));
+      expect(filtered.sum(big), equals(5000000010));
+      expect(filtered.max(big), equals(5000000000));
     });
 
     test('compact preserves column types and values', () {
-      final frame = DataFrame.fromColumns({
-        'label': ['a', 'b', 'c', 'd', 'e'],
-        'value': [1, 2, 3, 4, 5],
-        'score': [0.5, 1.5, 2.5, 3.5, 4.5],
-      }, chunkSize: 2);
+      final label = Column.strings('label');
+      final score = Column.floats('score');
+      final frame = DataFrame.of([
+        label.of(['a', 'b', 'c', 'd', 'e']),
+        x.of([1, 2, 3, 4, 5]),
+        score.of([0.5, 1.5, 2.5, 3.5, 4.5]),
+      ], chunkSize: 2);
       frame.deleteRow(1);
-      frame.appendRow({'label': 'f', 'value': 6, 'score': 5.5});
+      frame.add((row) => row
+        ..set(label, 'f')
+        ..set(x, 6)
+        ..set(score, 5.5));
       frame.compact();
       expect(frame.physicalLength, equals(5));
-      expect(frame['label'].toList(), equals(['a', 'c', 'd', 'e', 'f']));
-      expect(frame['value'].toList(), equals([1, 3, 4, 5, 6]));
-      expect(frame.sum('score'), closeTo(16.5, 1e-9));
-      expect(frame.mask((c) => c('label').contains('f')).count, equals(1));
+      expect(frame.column(label).toList(), equals(['a', 'c', 'd', 'e', 'f']));
+      expect(frame.column(x).toList(), equals([1, 3, 4, 5, 6]));
+      expect(frame.toSeries(score), isA<FloatSeries>());
+      expect(frame.sum(score), closeTo(16.5, 1e-9));
+      expect(frame.mask((c) => c(label).contains('f')).count, equals(1));
     });
   });
 }

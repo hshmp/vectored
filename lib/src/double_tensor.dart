@@ -18,6 +18,10 @@ class DoubleTensor {
       DoubleTensor._(Float64List(length), 0, length);
 
   /// Creates a vector holding [values].
+  /// Uses [data] directly as the backing store, without copying.
+  factory DoubleTensor.wrap(Float64List data) =>
+      DoubleTensor._(data, 0, data.length);
+
   factory DoubleTensor.fromList(List<double> values) =>
       DoubleTensor._(Float64List.fromList(values), 0, values.length);
 

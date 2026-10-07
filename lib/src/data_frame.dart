@@ -2,29 +2,36 @@ import 'dart:collection';
 import 'dart:typed_data';
 
 import 'bitset.dart';
+import 'double_tensor.dart';
+import 'float_tensor.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
 import 'series.dart';
+import 'text_series.dart';
 
 part 'condition.dart';
 part 'group_by.dart';
+part 'schema.dart';
 
-/// A mutable, chunked collection of named [Series] columns.
+/// A mutable, strongly typed table of [Column]s stored in chunks.
 ///
-/// Appends are buffered into column series, deletes are logical until
-/// [compact], and concatenation links series chunks without copying values.
+/// Every column has one fixed type, declared up front. Rows are appended
+/// through [add], checked against the schema, and written straight into
+/// typed buffers. Deletes are logical until [compact], and [concat] links
+/// chunks without copying values.
 class DataFrame {
-  final List<String> _columns;
+  Schema _schema;
   final int _chunkSize;
   final List<_FrameSegment> _chunks;
-  late final Map<String, List<Object?>> _pendingColumns = {
-    for (final column in _columns) column: <Object?>[],
-  };
+  List<_ColumnBuilder> _builders;
   int _pendingLength = 0;
+
   // deleted rows per segment id; absent when a segment has none
   final Map<int, Bitset> _deleted;
   int _deletedCount;
+
   final Map<String, _NumericStats> _numericStats;
   final Set<String> _uncacheableColumns;
-  final Set<String> _nonNumericColumns;
   final bool _aggregateCaching;
 
   // rows stored in chunks, excluding the pending buffer
@@ -33,106 +40,106 @@ class DataFrame {
   // live rows before each chunk; rebuilt lazily after edits
   Int32List? _livePrefix;
 
-  static int _nextRowId = 0;
+  RowBuilder? _rowBuilder;
+
+  static int _nextSegmentId = 0;
 
   DataFrame._(
-    this._columns,
+    this._schema,
     this._chunkSize,
     this._chunks,
     this._deleted,
     this._numericStats,
     this._uncacheableColumns,
-    this._nonNumericColumns,
     this._aggregateCaching,
-  )   : _deletedCount =
+  )   : _builders = [
+          for (final column in _schema) _ColumnBuilder.of(column, _chunkSize),
+        ],
+        _deletedCount =
             _deleted.values.fold(0, (total, rows) => total + rows.count),
         _storedRows = _chunks.fold(0, (total, chunk) => total + chunk.length);
 
-  /// Creates an empty frame with the named [columns].
-  factory DataFrame.empty(
-    List<String> columns, {
-    int chunkSize = 1024,
-  }) {
-    _validateColumns(columns);
+  /// Creates an empty frame with the given typed [columns].
+  ///
+  /// ```dart
+  /// final people = DataFrame([Column.ints('age'), Column.strings('name')]);
+  /// ```
+  factory DataFrame(List<Column<Object?>> columns, {int chunkSize = 1024}) {
     _validateChunkSize(chunkSize);
+    final schema = Schema._(columns);
     return DataFrame._(
-      List.unmodifiable(columns),
+      schema,
       chunkSize,
       [],
       {},
-      {},
-      {},
+      {
+        for (final column in schema)
+          if (column.kind.isNumeric) column.name: _NumericStats(),
+      },
       {},
       true,
     );
   }
 
-  /// Creates a frame from column-oriented [data].
+  /// Creates a frame from typed column [data] of equal length.
   ///
-  /// Each column is converted to its matching [Series] type. Values are
-  /// copied into frame-owned series chunks.
-  factory DataFrame.fromColumns(
-    Map<String, List<Object?>> data, {
-    int chunkSize = 1024,
-  }) {
-    final columns = data.keys.toList(growable: false);
-    _validateColumns(columns);
-    _validateChunkSize(chunkSize);
-
-    final rowCounts = data.values.map((values) => values.length).toSet();
-    if (rowCounts.length > 1) {
-      throw ArgumentError('All columns must have the same length');
-    }
-
-    return _fromOwnedColumns(
-      columns,
-      data,
+  /// ```dart
+  /// final people = DataFrame.of([
+  ///   age.of([36, 45]),
+  ///   name.of(['ada', 'grace']),
+  /// ]);
+  /// ```
+  factory DataFrame.of(List<ColumnData<Object?>> data, {int chunkSize = 1024}) {
+    final frame = DataFrame(
+      [for (final entry in data) entry.column],
       chunkSize: chunkSize,
     );
-  }
-
-  /// Creates a frame from existing [columns] without copying their series.
-  ///
-  /// Column names must be unique and all series must have equal lengths.
-  /// Mutations to the supplied series are visible through this frame.
-  factory DataFrame.fromSeries(
-    Iterable<Series<dynamic>> columns, {
-    int chunkSize = 1024,
-  }) {
-    final series = columns.toList(growable: false);
-    final names = series.map((column) => column.name).toList(growable: false);
-    _validateColumns(names);
-    _validateChunkSize(chunkSize);
-
-    final lengths = series.map((column) => column.length).toSet();
+    final lengths = {for (final entry in data) entry.values.length};
     if (lengths.length > 1) {
-      throw ArgumentError('All series must have the same length');
+      throw ArgumentError('All columns must have the same length');
     }
-
-    final frame = DataFrame._(
-      List.unmodifiable(names),
-      chunkSize,
-      [],
-      {},
-      {},
-      names.toSet(),
-      {
-        for (final column in series)
-          if (!_isNumericSeries(column)) column.name,
-      },
-      false,
-    );
-    if (series.isNotEmpty) {
-      frame._addChunk({for (final column in series) column.name: column});
-    }
+    frame._load([for (final entry in data) entry.values]);
     return frame;
   }
 
-  /// The number of rows that have not been deleted.
-  int get length => _physicalLength - _deletedCount;
+  /// Creates a frame over existing [series] without copying them.
+  ///
+  /// Each series must match its column's kind, such as an [IntSeries] for a
+  /// [Column.ints] column. Changes to the series stay visible through the
+  /// frame, so its aggregates are computed on demand instead of cached.
+  factory DataFrame.fromSeries(
+    Map<Column<Object?>, Series<Object?>> series, {
+    int chunkSize = 1024,
+  }) {
+    _validateChunkSize(chunkSize);
+    final schema = Schema._(series.keys.toList());
+    final lengths = {for (final values in series.values) values.length};
+    if (lengths.length > 1) {
+      throw ArgumentError('All series must have the same length');
+    }
+    for (final MapEntry(key: column, value: values) in series.entries) {
+      if (!_storesKind(values, column.kind)) {
+        throw ArgumentError.value(values.runtimeType, column.name,
+            'Series does not match column $column');
+      }
+      if (!column.isNullable && values.nullCount > 0) {
+        throw ArgumentError.value(
+            column.name, 'series', 'Column $column does not allow null');
+      }
+    }
+    final frame = DataFrame._(schema, chunkSize, [], {}, {}, {}, false);
+    frame._addChunk({
+      for (final MapEntry(key: column, value: values) in series.entries)
+        column.name: values,
+    });
+    return frame;
+  }
 
-  /// The declared column names in insertion order.
-  List<String> get columns => _columns;
+  /// The typed columns of this frame.
+  Schema get schema => _schema;
+
+  /// The number of rows that have not been deleted.
+  int get length => physicalLength - _deletedCount;
 
   /// The number of stored rows, including rows marked for deletion.
   int get physicalLength => _storedRows + _pendingLength;
@@ -140,87 +147,156 @@ class DataFrame {
   /// The number of stored chunks, including a pending append buffer.
   int get physicalChunkCount => _chunks.length + (_pendingLength == 0 ? 0 : 1);
 
-  int get _physicalLength => physicalLength;
+  // reading
 
-  /// Returns a lazy view of [name] over the frame's live rows.
-  DataFrameColumn operator [](String name) {
-    _requireColumn(name);
-    return DataFrameColumn._(this, name);
+  /// Returns the values of [column] over the live rows.
+  DataFrameColumn<T> column<T>(Column<T> column) {
+    _schema._indexOf(column);
+    return DataFrameColumn._(this, column);
   }
 
-  /// Returns the live row at logical index [index].
+  /// Returns the value of [column] in live row [row].
+  T get<T>(Column<T> column, int row) {
+    _schema._indexOf(column);
+    _flushPending();
+    final location = _locationAt(row);
+    return _chunks[location.chunk].columns[column.name]!.valueAt(location.row)
+        as T;
+  }
+
+  /// Returns live row [index] as a map from column name to value.
   Map<String, Object?> rowAt(int index) {
     _flushPending();
     final location = _locationAt(index);
     final chunk = _chunks[location.chunk];
     return Map.unmodifiable({
-      for (final column in _columns)
-        column: chunk.columns[column]!.valueAt(location.row),
+      for (final column in _schema)
+        column.name: chunk.columns[column.name]!.valueAt(location.row),
     });
   }
 
-  Object? _valueAt(String column, int index) {
+  /// Returns [column]'s live values as one contiguous typed series.
+  Series<Object?> toSeries(Column<Object?> column) {
+    _schema._indexOf(column);
     _flushPending();
-    final location = _locationAt(index);
-    return _chunks[location.chunk].columns[column]!.valueAt(location.row);
+    final pieces = <_Piece>[];
+    for (final chunk in _chunks) {
+      final deleted = _deleted[chunk.id];
+      pieces.add(_Piece(chunk,
+          deleted == null ? _allRows(chunk.length) : (~deleted).toIndices()));
+    }
+    return _gather(column, pieces);
   }
 
-  /// Returns a materialized [Series] containing this column's live values.
-  Series<dynamic> toSeries(String name) {
-    _requireColumn(name);
-    _flushPending();
-    return _seriesFromValues(name, [for (final value in this[name]) value]);
-  }
+  // editing
 
-  /// Appends [row] to the pending tail buffer.
+  /// Appends one row built by [fill].
   ///
-  /// [row] must provide every declared column and no others. Values are
-  /// converted to series when the buffer reaches [chunkSize] or is read;
-  /// cached aggregates are updated from the stored values at that point.
-  void appendRow(Map<String, Object?> row) {
-    _validateRow(row);
-    for (final column in _columns) {
-      _pendingColumns[column]!.add(row[column]);
+  /// Every non-nullable column must be set; nullable columns left unset are
+  /// stored as `null`. A row that fails validation is not added.
+  ///
+  /// ```dart
+  /// people.add((row) => row
+  ///   ..set(age, 36)
+  ///   ..set(name, 'ada'));
+  /// ```
+  void add(void Function(RowBuilder row) fill) {
+    final row = _rowBuilder ??= RowBuilder._(this);
+    final generation = ++row._generation;
+    fill(row);
+    for (var i = 0; i < _builders.length; i++) {
+      if (row._stamps[i] == generation) continue;
+      final column = _builders[i].column;
+      if (!column.isNullable) {
+        throw ArgumentError('Missing value for column $column');
+      }
+      _builders[i].stageNull();
+    }
+    for (final builder in _builders) {
+      builder.commit();
     }
     _pendingLength++;
-    if (_pendingLength >= _chunkSize) {
-      _flushPending();
-    }
+    if (_pendingLength >= _chunkSize) _flushPending();
   }
 
-  /// Appends a batch of [rows] using bounded series chunks.
-  void appendRows(Iterable<Map<String, Object?>> rows) {
-    for (final row in rows) {
-      appendRow(row);
-    }
-  }
-
-  /// Marks the live row at logical index [index] as deleted.
+  /// Marks live row [index] as deleted.
   ///
-  /// Row data remains in its series chunk until [compact] is called.
+  /// Row data stays in its chunk until [compact] is called.
   void deleteRow(int index) {
     _flushPending();
     final location = _locationAt(index);
     final chunk = _chunks[location.chunk];
     (_deleted[chunk.id] ??= Bitset(chunk.length)).set(location.row);
     _deletedCount++;
-    for (final column in _columns) {
-      final value = chunk.columns[column]!.valueAt(location.row);
-      final stats = _numericStats[column];
-      if (value is! num || stats == null) continue;
+    for (final column in _schema) {
+      final stats = _numericStats[column.name];
+      if (stats == null) continue;
+      final value = chunk.columns[column.name]!.valueAt(location.row);
+      if (value == null) continue;
 
       // extrema lost; row already marked deleted
-      if (!stats.remove(value)) {
-        _numericStats[column] = _rebuildNumericStats(column);
+      if (!stats.remove(value as num)) {
+        _numericStats[column.name] = _rebuildNumericStats(column.name);
       }
     }
     _livePrefix = null;
   }
 
+  /// Adds [column] to every row, filled with [fill].
+  ///
+  /// Returns the handle so it can be used straight away.
+  Column<T> addColumn<T>(Column<T> column, T fill) {
+    _flushPending();
+    final schema = Schema._([..._schema, column]);
+    for (var i = 0; i < _chunks.length; i++) {
+      final segment = _chunks[i];
+      final builder = _ColumnBuilder.of(column, segment.length);
+      builder.load(
+          List<Object?>.filled(segment.length, fill), 0, segment.length);
+      final series = builder.build();
+      // new chunk map; other frames may share the old one
+      _chunks[i] = _FrameSegment(
+        _SeriesChunk({...segment.columns, column.name: series}),
+        segment.id,
+      );
+    }
+    _schema = schema;
+    _builders = [..._builders, _ColumnBuilder.of(column, _chunkSize)];
+    _rowBuilder = null;
+    if (column.kind.isNumeric && _aggregateCaching) {
+      _numericStats[column.name] = _NumericStats();
+      for (final segment in _chunks) {
+        _recordColumnStats(
+            column.name, segment.columns[column.name]!, _deleted[segment.id]);
+      }
+    }
+    return column;
+  }
+
+  /// Removes [column] from every row.
+  void removeColumn(Column<Object?> column) {
+    final index = _schema._indexOf(column);
+    _flushPending();
+    _schema = Schema._([..._schema]..removeAt(index));
+    for (var i = 0; i < _chunks.length; i++) {
+      final segment = _chunks[i];
+      _chunks[i] = _FrameSegment(
+        _SeriesChunk({...segment.columns}..remove(column.name)),
+        segment.id,
+      );
+    }
+    _builders = [..._builders]..removeAt(index);
+    _rowBuilder = null;
+    _numericStats.remove(column.name);
+    _uncacheableColumns.remove(column.name);
+  }
+
+  // querying
+
   /// Returns one flag per live row: set where [where] selects the row.
   ///
   /// ```dart
-  /// final adults = frame.mask((c) => c('age').gte(18));
+  /// final adults = frame.mask((c) => c(age).gte(18));
   /// adults.count; // how many rows matched
   /// ```
   Bitset mask(Where where) {
@@ -247,8 +323,8 @@ class DataFrame {
   /// Returns a new frame with only the rows selected by [where].
   ///
   /// ```dart
-  /// frame.filter((c) => c('name').contains('lin'));
-  /// frame.filter((c) => c('name').contains(RegExp(r'^a')) | c('age').gt(60));
+  /// frame.filter((c) => c(name).contains('lin'));
+  /// frame.filter((c) => c(name).contains(RegExp(r'^a')) | c(age).gt(60));
   /// ```
   DataFrame filter(Where where) {
     final condition = _prepare(where);
@@ -275,19 +351,19 @@ class DataFrame {
         rows.add(_RowPointer(chunk, row));
       }
     }
-    return DataFrameView._(this, rows);
+    return DataFrameView._(this, _schema, rows);
   }
 
   /// Groups rows by the values of the [keys] columns.
   ///
   /// ```dart
-  /// frame.groupBy(['city']).agg((g) => [g.count(), g.mean('age')]);
+  /// frame.groupBy([city]).agg([Agg.count(), Agg.mean(age)]);
   /// ```
-  GroupBy groupBy(List<String> keys) {
+  GroupBy groupBy(List<Column<Object?>> keys) {
     if (keys.isEmpty) {
       throw ArgumentError.value(keys, 'keys', 'Group by at least one column');
     }
-    keys.forEach(_requireColumn);
+    keys.forEach(_schema._indexOf);
     return GroupBy._(this, List.unmodifiable(keys));
   }
 
@@ -314,291 +390,338 @@ class DataFrame {
     for (var start = 0; start < selectedRows.length; start += _chunkSize) {
       final end = (start + _chunkSize).clamp(0, selectedRows.length).toInt();
       final indices = selectedRows.sublist(start, end);
-      final columns = <String, Series<dynamic>>{
-        for (final column in _columns)
-          column: _takeSeries(source.columns[column]!, indices),
-      };
-      output.add(_FrameSegment(_SeriesChunk(columns), _newSegmentId()));
+      output.add(_FrameSegment(
+        _SeriesChunk({
+          for (final column in _schema)
+            column.name: _takeSeries(source.columns[column.name]!, indices),
+        }),
+        _newSegmentId(),
+      ));
     }
   }
 
+  /// Wraps already-typed [chunks] in a new frame with this frame's schema.
   DataFrame _fromSelectedChunks(List<_FrameSegment> chunks) {
     final stats = <String, _NumericStats>{};
     final uncacheable = <String>{};
-    final nonNumeric = <String>{};
-    for (final column in _columns) {
-      // no selected rows; fall back to the source column's type
-      final numeric = chunks.isEmpty
-          ? !_nonNumericColumns.contains(column) &&
-              (_chunks.isEmpty ||
-                  _isNumericSeries(_chunks.first.columns[column]!))
-          : chunks.every((chunk) => _isNumericSeries(chunk.columns[column]!));
-      if (!numeric) {
-        uncacheable.add(column);
-        nonNumeric.add(column);
-        continue;
-      }
-
+    for (final column in _schema) {
+      if (!column.kind.isNumeric) continue;
       final columnStats = _NumericStats(trackFrequencies: false);
       final cacheable = chunks.every(
-        (chunk) => _addSeriesToStats(columnStats, chunk.columns[column]!),
+        (chunk) => _addSeriesToStats(columnStats, chunk.columns[column.name]!),
       );
       if (cacheable) {
-        stats[column] = columnStats;
+        stats[column.name] = columnStats;
       } else {
-        uncacheable.add(column);
+        uncacheable.add(column.name);
       }
     }
     return DataFrame._(
-      _columns,
-      _chunkSize,
-      chunks,
-      {},
-      stats,
-      uncacheable,
-      nonNumeric,
-      true,
-    );
+        _schema, _chunkSize, chunks, {}, stats, uncacheable, true);
   }
 
-  static Series<dynamic> _takeSeries(
-      Series<dynamic> series, List<int> indices) {
-    return switch (series) {
-      IntSeries() => series.take(indices),
-      FloatSeries() => series.take(indices),
-      LongSeries() => series.take(indices),
-      DoubleSeries() => series.take(indices),
-      StringSeries() => series.take(indices),
-      BoolSeries() => series.take(indices),
-      ObjectSeries() => series.take(indices),
-    };
-  }
+  static Series<Object?> _takeSeries(
+          Series<Object?> series, List<int> indices) =>
+      switch (series) {
+        IntSeries() => series.take(indices),
+        FloatSeries() => series.take(indices),
+        LongSeries() => series.take(indices),
+        DoubleSeries() => series.take(indices),
+        StringSeries() => series.take(indices),
+        BoolSeries() => series.take(indices),
+        ObjectSeries() => series.take(indices),
+      };
 
-  /// Returns the sum of the numeric [column] over live rows.
+  // aggregates
+
+  /// Returns the sum of numeric [column] over live rows.
   ///
-  /// Owned frames return the running aggregate; shared external series are
-  /// scanned so mutations remain visible.
-  num sum(String column) {
-    _requireColumn(column);
+  /// Owned frames return the running total instantly; frames over shared
+  /// series are scanned so outside changes stay visible.
+  num sum(Column<num?> column) {
+    _schema._indexOf(column);
     _flushPending();
-    final cached = _aggregateCaching ? _numericStats[column] : null;
+    final cached = _aggregateCaching ? _numericStats[column.name] : null;
     if (cached != null) return cached.sum;
-    if (_aggregateCaching && _nonNumericColumns.contains(column)) {
-      throw ArgumentError.value(column, 'column', 'Column is not numeric');
-    }
-    num total = 0;
 
+    num total = 0;
     for (final chunk in _chunks) {
-      final values = chunk.columns[column]!;
-      final hasDeletedRows = _hasDeletedRows(chunk);
-      final typedSum = hasDeletedRows ? null : _typedSum(values);
-      if (typedSum != null) {
-        total += typedSum;
-      } else {
-        final deleted = _deleted[chunk.id];
-        for (var row = 0; row < chunk.length; row++) {
-          if (deleted != null && deleted[row]) continue;
-          final value = values.valueAt(row);
-          if (value == null) continue;
-          if (value is! num) {
-            throw ArgumentError.value(
-                column, 'column', 'Column is not numeric');
-          }
-          total += value;
-        }
+      final values = chunk.columns[column.name]!;
+      final deleted = _deleted[chunk.id];
+      if (deleted == null) {
+        total += _typedSum(values);
+        continue;
+      }
+      for (var row = 0; row < chunk.length; row++) {
+        if (deleted[row]) continue;
+        final value = values.valueAt(row);
+        if (value != null) total += value as num;
       }
     }
     return total;
   }
 
   /// Returns the number of live non-null values in numeric [column].
-  ///
-  /// Returns in O(1) for owned frames. Shared external series require a scan.
-  int count(String column) => _numericStatsFor(column).count;
+  int count(Column<num?> column) => _numericStatsFor(column).count;
 
-  /// Returns the mean of numeric [column], or `null` when it has no live rows.
-  ///
-  /// Owned frames use cached sum and count; shared Series are scanned.
-  double? mean(String column) {
+  /// Returns the mean of numeric [column], or `null` when it has no values.
+  double? mean(Column<num?> column) {
     final stats = _numericStatsFor(column);
     if (stats.count == 0) return null;
     return stats.sum / stats.count;
   }
 
-  /// Returns the minimum live value, or `null` when [column] is empty.
-  ///
-  /// Ordered value frequencies maintain the extrema across inserts/deletes.
-  num? min(String column) => _numericStatsFor(column).minimum;
+  /// Returns the smallest live value of [column], or `null` when empty.
+  T? min<T extends num?>(Column<T> column) =>
+      _numericStatsFor(column).minimum as T?;
 
-  /// Returns the maximum live value, or `null` when [column] is empty.
-  num? max(String column) => _numericStatsFor(column).maximum;
+  /// Returns the largest live value of [column], or `null` when empty.
+  T? max<T extends num?>(Column<T> column) =>
+      _numericStatsFor(column).maximum as T?;
 
-  /// Combines this frame and [other] by linking their series chunks.
+  // combining and compacting
+
+  /// Combines this frame and [other] by linking their chunks.
   ///
-  /// Both frames must have the same column names. Chunks are shared without
-  /// copying values; future appends and deletes remain local to each frame.
+  /// Both frames must declare the same columns. Nothing is copied, and later
+  /// edits to either frame stay local to it.
   DataFrame concat(DataFrame other) {
     _flushPending();
     other._flushPending();
-    if (!_sameSchema(other)) {
-      throw ArgumentError('Frames must have the same column names');
+    if (!_schema._sameColumns(other._schema)) {
+      throw ArgumentError(
+          'Frames must have the same columns: $_schema vs ${other._schema}');
     }
     final (leftChunks, leftDeletes) = _copySegmentsForConcat(this);
     final (rightChunks, rightDeletes) = _copySegmentsForConcat(other);
     final aggregateCaching = _aggregateCaching && other._aggregateCaching;
     final numericStats = <String, _NumericStats>{};
     if (aggregateCaching) {
-      for (final column in _columns) {
-        if (_uncacheableColumns.contains(column) ||
-            other._uncacheableColumns.contains(column)) {
-          continue;
-        }
-        final left = _numericStats[column];
-        final right = other._numericStats[column];
-        if (left != null || right != null) {
-          numericStats[column] = (left ?? _NumericStats()).copy()
-            ..merge(right ?? _NumericStats());
+      for (final column in _schema) {
+        final left = _numericStats[column.name];
+        final right = other._numericStats[column.name];
+        if (left != null && right != null) {
+          numericStats[column.name] = left.copy()..merge(right);
         }
       }
     }
     return DataFrame._(
-      _columns,
+      _schema,
       _chunkSize,
       [...leftChunks, ...rightChunks],
       {...leftDeletes, ...rightDeletes},
       numericStats,
-      {..._uncacheableColumns, ...other._uncacheableColumns},
-      {..._nonNumericColumns, ...other._nonNumericColumns},
+      {
+        ..._uncacheableColumns,
+        ...other._uncacheableColumns,
+        for (final column in _schema)
+          if (column.kind.isNumeric && !numericStats.containsKey(column.name))
+            column.name,
+      },
       aggregateCaching,
     );
   }
 
-  /// Rebuilds the frame from live rows and clears delete markers.
+  /// Drops deleted rows and merges small chunks to free memory.
   ///
-  /// This copies selected values into fresh series chunks and is useful when
-  /// deleted rows or many small chunks consume too much memory.
+  /// Chunks without deletes that are at least half full are kept as they
+  /// are. Only changed or small chunks are rebuilt, copying their live rows
+  /// straight between typed arrays. Values never change, so running totals
+  /// carry over untouched.
   void compact() {
     _flushPending();
-    if (_deletedCount == 0 && _chunks.length <= 1) return;
+    final output = <_FrameSegment>[];
+    final pieces = <_Piece>[];
+    var pendingRows = 0;
 
-    final values = [for (final _ in _columns) <Object?>[]];
+    void emit() {
+      if (pieces.isEmpty) return;
+      output.add(_FrameSegment(
+        _SeriesChunk({
+          for (final column in _schema) column.name: _gather(column, pieces),
+        }),
+        _newSegmentId(),
+      ));
+      pieces.clear();
+      pendingRows = 0;
+    }
+
     for (final chunk in _chunks) {
-      final sourceColumns = [
-        for (final column in _columns) chunk.columns[column]!,
-      ];
       final deleted = _deleted[chunk.id];
-      for (var row = 0; row < chunk.length; row++) {
-        if (deleted != null && deleted[row]) continue;
-        for (var index = 0; index < _columns.length; index++) {
-          values[index].add(sourceColumns[index].valueAt(row));
-        }
+      if (deleted == null && chunk.length * 2 >= _chunkSize) {
+        emit();
+        output.add(chunk);
+        continue;
+      }
+      var rows =
+          deleted == null ? _allRows(chunk.length) : (~deleted).toIndices();
+      while (rows.isNotEmpty) {
+        final room = _chunkSize - pendingRows;
+        final taken = rows.length <= room ? rows : rows.sublist(0, room);
+        pieces.add(_Piece(chunk, taken));
+        pendingRows += taken.length;
+        rows = rows.length <= room ? const [] : rows.sublist(room);
+        if (pendingRows == _chunkSize) emit();
       }
     }
-    final compacted = _fromOwnedColumns(
-      _columns,
-      _columnsToMap(values),
-      chunkSize: _chunkSize,
-      numericStats: {
-        for (final entry in _numericStats.entries)
-          entry.key: entry.value.copy(),
-      },
-      uncacheableColumns: _uncacheableColumns,
-      nonNumericColumns: _nonNumericColumns,
-    );
+    emit();
+
     _chunks
       ..clear()
-      ..addAll(compacted._chunks);
-    _storedRows = compacted._storedRows;
+      ..addAll(output);
+    _storedRows = output.fold(0, (total, chunk) => total + chunk.length);
     _deleted.clear();
     _deletedCount = 0;
-    _numericStats
-      ..clear()
-      ..addAll(compacted._numericStats);
-    _uncacheableColumns
-      ..clear()
-      ..addAll(compacted._uncacheableColumns);
-    _nonNumericColumns
-      ..clear()
-      ..addAll(compacted._nonNumericColumns);
     _livePrefix = null;
   }
 
-  /// Creates a frame from row-oriented [rows].
-  factory DataFrame.fromRows(
-    Iterable<Map<String, Object?>> rows, {
-    required List<String> columns,
-    int chunkSize = 1024,
-  }) {
-    final frame = DataFrame.empty(columns, chunkSize: chunkSize);
-    frame.appendRows(rows);
-    frame._flushPending();
-    return frame;
+  /// Copies the [pieces] rows of [column] into one typed series.
+  static Series<Object?> _gather(Column<Object?> column, List<_Piece> pieces) {
+    final name = column.name;
+    final total = pieces.fold(0, (count, piece) => count + piece.rows.length);
+    final nulls = _gatherNulls(name, pieces, total);
+    var at = 0;
+    switch (column.kind) {
+      case ColumnKind.ints:
+        final out = Int32List(total);
+        for (final piece in pieces) {
+          final tensor = (piece.series(name) as IntSeries).tensor;
+          final data = tensor.buffer;
+          final offset = tensor.offset;
+          for (final row in piece.rows) {
+            out[at++] = data[offset + row];
+          }
+        }
+        return IntSeries(name, IntTensor.wrap(out), nulls: nulls);
+      case ColumnKind.longs:
+        final out = Int64List(total);
+        for (final piece in pieces) {
+          final tensor = (piece.series(name) as LongSeries).tensor;
+          final data = tensor.buffer;
+          final offset = tensor.offset;
+          for (final row in piece.rows) {
+            out[at++] = data[offset + row];
+          }
+        }
+        return LongSeries(name, LongTensor.wrap(out), nulls: nulls);
+      case ColumnKind.floats:
+        final out = Float32List(total);
+        for (final piece in pieces) {
+          final tensor = (piece.series(name) as FloatSeries).tensor;
+          final data = tensor.buffer;
+          final offset = tensor.offset;
+          for (final row in piece.rows) {
+            out[at++] = data[offset + row];
+          }
+        }
+        return FloatSeries(name, FloatTensor.wrap(out), nulls: nulls);
+      case ColumnKind.doubles:
+        final out = Float64List(total);
+        for (final piece in pieces) {
+          final tensor = (piece.series(name) as DoubleSeries).tensor;
+          final data = tensor.buffer;
+          final offset = tensor.offset;
+          for (final row in piece.rows) {
+            out[at++] = data[offset + row];
+          }
+        }
+        return DoubleSeries(name, DoubleTensor.wrap(out), nulls: nulls);
+      case ColumnKind.strings:
+        final text = TextSeries.gather(name, [
+          for (final piece in pieces)
+            ((piece.series(name) as StringSeries).text, piece.rows),
+        ]);
+        return StringSeries.fromText(name, text, nulls: nulls);
+      case ColumnKind.bools:
+        final out = Bitset(total);
+        for (final piece in pieces) {
+          final values = (piece.series(name) as BoolSeries).values;
+          for (final row in piece.rows) {
+            if (values[row]) out.set(at);
+            at++;
+          }
+        }
+        return BoolSeries(name, out, nulls: nulls);
+    }
+  }
+
+  static Bitset? _gatherNulls(String name, List<_Piece> pieces, int total) {
+    if (pieces.every((piece) => piece.series(name).nulls == null)) return null;
+    final out = Bitset(total);
+    var at = 0;
+    for (final piece in pieces) {
+      final nulls = piece.series(name).nulls;
+      if (nulls == null) {
+        at += piece.rows.length;
+        continue;
+      }
+      for (final row in piece.rows) {
+        if (nulls[row]) out.set(at);
+        at++;
+      }
+    }
+    return out;
+  }
+
+  static List<int> _allRows(int length) =>
+      List<int>.generate(length, (row) => row, growable: false);
+
+  // internals
+
+  /// Writes column-ordered [values] through the typed builders, chunk by
+  /// chunk.
+  void _load(List<List<Object?>> values) {
+    final rowCount = values.isEmpty ? 0 : values.first.length;
+    for (var start = 0; start < rowCount; start += _chunkSize) {
+      final end = (start + _chunkSize).clamp(0, rowCount).toInt();
+      for (var i = 0; i < _builders.length; i++) {
+        _builders[i].load(values[i], start, end);
+      }
+      _pendingLength = end - start;
+      _flushPending();
+    }
   }
 
   void _flushPending() {
     if (_pendingLength == 0) return;
-    final series = <String, Series<dynamic>>{
-      for (final column in _columns)
-        column: _seriesFromValues(column, _pendingColumns[column]!),
+    final series = <String, Series<Object?>>{
+      for (final builder in _builders) builder.column.name: builder.build(),
     };
     _addChunk(series);
-    _recordChunkStats(series);
-    for (final values in _pendingColumns.values) {
-      values.clear();
-    }
+    series.forEach((name, values) => _recordColumnStats(name, values));
     _pendingLength = 0;
-    _livePrefix = null;
   }
 
-  /// Folds the stored values of a new chunk's [series] into the cached
-  /// aggregates, marking columns uncacheable or non-numeric as needed.
-  void _recordChunkStats(Map<String, Series<dynamic>> series) {
-    for (final column in _columns) {
-      final values = series[column]!;
-      if (!_isNumericSeries(values)) {
-        _nonNumericColumns.add(column);
-        _uncacheableColumns.add(column);
-        _numericStats.remove(column);
-        continue;
-      }
-      if (!_aggregateCaching || _uncacheableColumns.contains(column)) continue;
-
-      final stats = _numericStats[column] ??= _NumericStats();
-      if (!_addSeriesToStats(stats, values)) {
-        _uncacheableColumns.add(column);
-        _numericStats.remove(column);
-      }
+  /// Folds a chunk's stored [values] into [name]'s running totals, skipping
+  /// [deleted] rows.
+  void _recordColumnStats(String name, Series<Object?> values,
+      [Bitset? deleted]) {
+    if (!_aggregateCaching || _uncacheableColumns.contains(name)) return;
+    final stats = _numericStats[name];
+    if (stats == null) return;
+    if (!_addSeriesToStats(stats, values, deleted)) {
+      _uncacheableColumns.add(name);
+      _numericStats.remove(name);
     }
   }
 
-  /// Returns whether every value in [series] is a number.
-  static bool _isNumericSeries(Series<dynamic> series) => switch (series) {
-        IntSeries() || FloatSeries() || LongSeries() || DoubleSeries() => true,
-        ObjectSeries(:final data) =>
-          data.every((value) => value == null || value is num),
-        StringSeries() || BoolSeries() => false,
-      };
-
-  /// Adds every non-null stored value of numeric [series] to [stats].
+  /// Adds every non-null stored value of numeric [series] to [stats],
+  /// skipping [deleted] rows.
   ///
   /// Returns false when a value is not finite and cannot be cached.
-  static bool _addSeriesToStats(_NumericStats stats, Series<dynamic> series) {
+  static bool _addSeriesToStats(_NumericStats stats, Series<Object?> series,
+      [Bitset? deleted]) {
     for (var row = 0; row < series.length; row++) {
-      final raw = series.valueAt(row);
-      if (raw == null) continue;
-      final value = _cacheableNumber(raw);
-      if (value == null) return false;
-      stats.add(value);
+      if (deleted != null && deleted[row]) continue;
+      final value = series.valueAt(row);
+      if (value == null) continue;
+      if (value is double && !value.isFinite) return false;
+      stats.add(value as num);
     }
     return true;
   }
 
-  Map<String, List<Object?>> _columnsToMap(List<List<Object?>> values) => {
-        for (var index = 0; index < _columns.length; index++)
-          _columns[index]: values[index],
-      };
-
-  void _addChunk(Map<String, Series<dynamic>> series) {
+  void _addChunk(Map<String, Series<Object?>> series) {
     final segment = _FrameSegment(_SeriesChunk(series), _newSegmentId());
     _chunks.add(segment);
     _storedRows += segment.length;
@@ -606,9 +729,6 @@ class DataFrame {
   }
 
   /// Returns the live rows before each chunk, with the total at the end.
-  ///
-  /// One entry per chunk instead of one per row, so rebuilding after an
-  /// edit is cheap.
   Int32List _buildLivePrefix() {
     final prefix = Int32List(_chunks.length + 1);
     for (var i = 0; i < _chunks.length; i++) {
@@ -643,35 +763,30 @@ class DataFrame {
     return (chunk: low, row: deleted == null ? local : deleted.nthClear(local));
   }
 
-  _NumericStats _numericStatsFor(String column) {
-    _requireColumn(column);
+  _NumericStats _numericStatsFor(Column<Object?> column) {
+    _schema._indexOf(column);
     _flushPending();
     if (_aggregateCaching) {
-      final cached = _numericStats[column];
+      final cached = _numericStats[column.name];
       if (cached != null) return cached;
     }
-
     final stats = _NumericStats();
     for (final chunk in _chunks) {
-      final values = chunk.columns[column]!;
+      final values = chunk.columns[column.name]!;
       final deleted = _deleted[chunk.id];
       for (var row = 0; row < chunk.length; row++) {
         if (deleted != null && deleted[row]) continue;
         final value = values.valueAt(row);
-        if (value == null) continue;
-        if (value is! num) {
-          throw ArgumentError.value(column, 'column', 'Column is not numeric');
-        }
-        stats.add(value);
+        if (value != null) stats.add(value as num);
       }
     }
     return stats;
   }
 
-  _NumericStats _rebuildNumericStats(String column) {
+  _NumericStats _rebuildNumericStats(String name) {
     final stats = _NumericStats(trackFrequencies: false);
     for (final segment in _chunks) {
-      final values = segment.columns[column]!;
+      final values = segment.columns[name]!;
       final deleted = _deleted[segment.id];
       for (var row = 0; row < segment.length; row++) {
         if (deleted != null && deleted[row]) continue;
@@ -682,33 +797,7 @@ class DataFrame {
     return stats;
   }
 
-  void _validateRow(Map<String, Object?> row) {
-    final actual = row.keys.toSet();
-    final expected = _columns.toSet();
-    if (actual.length != row.length ||
-        actual.length != expected.length ||
-        !actual.containsAll(expected)) {
-      throw ArgumentError.value(
-        row.keys,
-        'row',
-        'Row keys must match the frame columns',
-      );
-    }
-  }
-
-  void _requireColumn(String name) {
-    if (!_columns.contains(name)) {
-      throw ArgumentError.value(name, 'name', 'Unknown column');
-    }
-  }
-
-  bool _hasDeletedRows(_FrameSegment chunk) => _deleted.containsKey(chunk.id);
-
-  bool _sameSchema(DataFrame other) =>
-      _columns.length == other._columns.length &&
-      _columns.toSet().containsAll(other._columns);
-
-  static int _newSegmentId() => _nextRowId++;
+  static int _newSegmentId() => _nextSegmentId++;
 
   static (List<_FrameSegment>, Map<int, Bitset>) _copySegmentsForConcat(
       DataFrame frame) {
@@ -723,150 +812,25 @@ class DataFrame {
     return (newSegments, deletes);
   }
 
-  /// Picks the most compact series type that keeps every value exact;
-  /// `null` entries become null flags.
-  ///
-  /// Whole numbers use int32 when they fit, otherwise int64. Decimals use
-  /// float32 when every value survives the round trip, otherwise float64.
-  /// Ints too large for float64 in a mixed column, and chunks that are
-  /// entirely `null`, fall back to an exact [ObjectSeries].
-  static Series<dynamic> _seriesFromValues(String name, List<Object?> values) {
-    final present = values.where((value) => value != null);
-    if (values.isNotEmpty && present.isEmpty) {
-      return Series.fromObjects(name, values);
-    }
-    if (present.every((value) => value is int)) {
-      if (present.every((value) => _fitsInt32(value as int))) {
-        return Series.fromInts(name, values.cast<int?>());
-      }
-      return Series.fromLongs(name, values.cast<int?>());
-    }
-    if (present.every((value) => value is num)) {
-      final doubles = [for (final value in values) (value as num?)?.toDouble()];
-      if (present.every((value) => _fitsFloat32(value as num))) {
-        return Series.fromFloats(name, doubles);
-      }
-      if (present
-          .every((value) => value is double || _fitsFloat64(value as int))) {
-        return Series.fromDoubles(name, doubles);
-      }
-      return Series.fromObjects(name, values);
-    }
-    if (present.every((value) => value is String)) {
-      return Series.fromStrings(name, values.cast<String?>());
-    }
-    if (present.every((value) => value is bool)) {
-      return Series.fromBools(name, values.cast<bool?>());
-    }
-    return Series.fromObjects(name, values);
-  }
-
-  /// Returns the typed fast-path sum of [values], or `null` when it has none.
-  static num? _typedSum(Series<dynamic> values) => switch (values) {
+  /// Returns the sum of a numeric series' stored values; nulls hold zero.
+  static num _typedSum(Series<Object?> values) => switch (values) {
         IntSeries() => values.sum(),
         FloatSeries() => values.sum(),
         LongSeries() => values.sum(),
         DoubleSeries() => values.sum(),
-        _ => null,
+        _ => throw StateError('Column ${values.name} is not numeric'),
       };
 
-  static DataFrame _fromOwnedColumns(
-    List<String> columns,
-    Map<String, List<Object?>> data, {
-    required int chunkSize,
-    Map<String, _NumericStats>? numericStats,
-    Set<String>? uncacheableColumns,
-    Set<String>? nonNumericColumns,
-  }) {
-    final frame = DataFrame.empty(columns, chunkSize: chunkSize);
-    if (numericStats == null) {
-      // empty columns; element type is the only hint
-      for (final column in columns) {
-        final values = data[column]!;
-        if (values.isNotEmpty) continue;
-        if (values is List<num>) {
-          frame._numericStats[column] = _NumericStats();
-        } else if (values is List<String> || values is List<bool>) {
-          frame._nonNumericColumns.add(column);
-          frame._uncacheableColumns.add(column);
-        }
-      }
-    } else {
-      frame._numericStats.addAll(numericStats);
-      frame._uncacheableColumns.addAll(uncacheableColumns ?? const {});
-      frame._nonNumericColumns.addAll(nonNumericColumns ?? const {});
-      for (final column in columns) {
-        if (!frame._numericStats.containsKey(column) &&
-            !frame._uncacheableColumns.contains(column)) {
-          frame._numericStats[column] = _NumericStats();
-        }
-      }
-    }
-
-    final rowCount = columns.isEmpty ? 0 : data[columns.first]!.length;
-    final wholeNumericColumns = <String, Series<dynamic>>{};
-    for (final column in columns) {
-      final values = data[column]!;
-      if (values.every((value) => value is num)) {
-        wholeNumericColumns[column] = _seriesFromValues(column, values);
-      }
-    }
-    for (var start = 0; start < rowCount; start += chunkSize) {
-      final end = (start + chunkSize).clamp(0, rowCount).toInt();
-      final series = <String, Series<dynamic>>{
-        for (final column in columns)
-          column: switch (wholeNumericColumns[column]) {
-            IntSeries(:final tensor) =>
-              IntSeries(column, tensor.slice(start, end)),
-            FloatSeries(:final tensor) =>
-              FloatSeries(column, tensor.slice(start, end)),
-            LongSeries(:final tensor) =>
-              LongSeries(column, tensor.slice(start, end)),
-            DoubleSeries(:final tensor) =>
-              DoubleSeries(column, tensor.slice(start, end)),
-            _ => _seriesFromValues(column, data[column]!.sublist(start, end)),
-          },
+  /// Whether [series] is the storage type for [kind].
+  static bool _storesKind(Series<Object?> series, ColumnKind kind) =>
+      switch (kind) {
+        ColumnKind.ints => series is IntSeries,
+        ColumnKind.longs => series is LongSeries,
+        ColumnKind.floats => series is FloatSeries,
+        ColumnKind.doubles => series is DoubleSeries,
+        ColumnKind.strings => series is StringSeries,
+        ColumnKind.bools => series is BoolSeries,
       };
-      frame._addChunk(series);
-      if (numericStats == null) frame._recordChunkStats(series);
-    }
-    return frame;
-  }
-
-  static bool _fitsInt32(int value) =>
-      value >= -0x80000000 && value <= 0x7fffffff;
-
-  static final _float32Probe = Float32List(1);
-
-  /// Whether [value] survives a round trip through float32 unchanged.
-  static bool _fitsFloat32(num value) {
-    // every int up to 2^24 fits; larger ones only if they round-trip
-    if (value is int && value.abs() <= 0x1000000) return true;
-    if (value is double && value.isNaN) return true;
-    _float32Probe[0] = value.toDouble();
-    final stored = _float32Probe[0];
-    // int == double compares lossily; compare ints as ints
-    if (value is int) return stored.isFinite && stored.toInt() == value;
-    return stored == value;
-  }
-
-  // float64 mantissa holds ints exactly up to 2^53
-  static bool _fitsFloat64(int value) => value.abs() <= 0x20000000000000;
-
-  static num? _cacheableNumber(Object? value) {
-    if (value is int) return value;
-    if (value is double && value.isFinite) return value;
-    return null;
-  }
-
-  static void _validateColumns(List<String> columns) {
-    if (columns.any((column) => column.isEmpty)) {
-      throw ArgumentError('Column names must not be empty');
-    }
-    if (columns.toSet().length != columns.length) {
-      throw ArgumentError('Column names must be unique');
-    }
-  }
 
   static void _validateChunkSize(int chunkSize) {
     if (chunkSize <= 0) {
@@ -875,45 +839,53 @@ class DataFrame {
   }
 }
 
-/// A lazy, indexed view of a [DataFrame] column.
-class DataFrameColumn extends IterableBase<Object?> {
-  final DataFrame _frame;
-  final String name;
+/// Some rows of one chunk, in order; a unit of work for [DataFrame.compact].
+final class _Piece {
+  final _FrameSegment segment;
+  final List<int> rows;
 
-  DataFrameColumn._(this._frame, this.name);
+  _Piece(this.segment, this.rows);
+
+  Series<Object?> series(String name) => segment.columns[name]!;
+}
+
+/// The live values of one [DataFrame] column, typed as [T].
+class DataFrameColumn<T> extends IterableBase<T> {
+  final DataFrame _frame;
+  final Column<T> _column;
+
+  DataFrameColumn._(this._frame, this._column);
 
   @override
   int get length => _frame.length;
 
   /// Returns the value at live row [index].
-  Object? operator [](int index) => _frame._valueAt(name, index);
+  T operator [](int index) => _frame.get(_column, index);
 
   @override
-  Iterator<Object?> get iterator {
+  Iterator<T> get iterator {
     _frame._flushPending();
-    return _ColumnIterator(_frame, name);
+    return _ColumnIterator<T>(_frame, _column.name);
   }
 }
 
 /// Walks a column chunk by chunk, skipping deleted rows.
-///
-/// Reads each stored value directly instead of locating rows one at a time.
-final class _ColumnIterator implements Iterator<Object?> {
+final class _ColumnIterator<T> implements Iterator<T> {
   final List<_FrameSegment> _chunks;
   final Map<int, Bitset> _deleted;
   final String _name;
   int _chunkIndex = -1;
   int _row = 0;
-  Series<dynamic>? _series;
+  Series<Object?>? _series;
   Bitset? _chunkDeleted;
-  Object? _current;
+  T? _current;
 
   _ColumnIterator(DataFrame frame, this._name)
       : _chunks = frame._chunks,
         _deleted = frame._deleted;
 
   @override
-  Object? get current => _current;
+  T get current => _current as T;
 
   @override
   bool moveNext() {
@@ -923,7 +895,7 @@ final class _ColumnIterator implements Iterator<Object?> {
         final row = _row++;
         final deleted = _chunkDeleted;
         if (deleted != null && deleted[row]) continue;
-        _current = series.valueAt(row);
+        _current = series.valueAt(row) as T;
         return true;
       }
       if (++_chunkIndex >= _chunks.length) {
@@ -939,7 +911,7 @@ final class _ColumnIterator implements Iterator<Object?> {
 }
 
 final class _SeriesChunk {
-  final Map<String, Series<dynamic>> columns;
+  final Map<String, Series<Object?>> columns;
 
   _SeriesChunk(this.columns);
 
@@ -952,7 +924,7 @@ final class _FrameSegment {
 
   _FrameSegment(this.data, this.id);
 
-  Map<String, Series<dynamic>> get columns => data.columns;
+  Map<String, Series<Object?>> get columns => data.columns;
   int get length => data.length;
 }
 
@@ -963,57 +935,63 @@ final class _RowPointer {
   const _RowPointer(this.segment, this.row);
 }
 
-/// A non-materialized snapshot of selected DataFrame row pointers.
+/// A non-copying snapshot of selected [DataFrame] rows.
 ///
-/// Column reads and aggregation operate on the original Series storage.
+/// Reads and totals go straight to the source frame's storage. The view
+/// keeps the schema and rows it was created with.
 class DataFrameView extends IterableBase<Map<String, Object?>> {
   final DataFrame _frame;
+  final Schema _schema;
   final List<_RowPointer> _rows;
 
-  DataFrameView._(this._frame, List<_RowPointer> rows)
+  DataFrameView._(this._frame, this._schema, List<_RowPointer> rows)
       : _rows = List.unmodifiable(rows);
 
-  /// The columns retained from the source frame.
-  List<String> get columns => _frame.columns;
+  /// The typed columns of the selected rows.
+  Schema get schema => _schema;
 
   @override
   int get length => _rows.length;
 
-  /// Returns a lazy view of [name] over selected rows.
-  DataFrameViewColumn operator [](String name) {
-    _frame._requireColumn(name);
-    return DataFrameViewColumn._(this, name);
+  /// Returns the values of [column] over the selected rows.
+  DataFrameViewColumn<T> column<T>(Column<T> column) {
+    _schema._indexOf(column);
+    return DataFrameViewColumn._(this, column);
   }
 
-  /// Returns selected row [index] as a named map.
+  /// Returns the value of [column] in selected row [row].
+  T get<T>(Column<T> column, int row) {
+    _schema._indexOf(column);
+    final pointer = _rows[row];
+    return pointer.segment.columns[column.name]!.valueAt(pointer.row) as T;
+  }
+
+  /// Returns selected row [index] as a map from column name to value.
   Map<String, Object?> rowAt(int index) {
     final pointer = _rows[index];
     return Map.unmodifiable({
-      for (final column in columns)
-        column: pointer.segment.columns[column]!.valueAt(pointer.row),
+      for (final column in _schema)
+        column.name: pointer.segment.columns[column.name]!.valueAt(pointer.row),
     });
   }
 
   /// Sums the non-null values of numeric [column] in the selected rows.
-  num sum(String column) => _numeric(column).$1;
+  num sum(Column<num?> column) => _numeric(column).$1;
 
   /// Returns the mean of numeric [column], or `null` when it has no values.
-  double? mean(String column) {
+  double? mean(Column<num?> column) {
     final (total, count) = _numeric(column);
     return count == 0 ? null : total / count;
   }
 
-  (num, int) _numeric(String column) {
-    _frame._requireColumn(column);
+  (num, int) _numeric(Column<num?> column) {
+    _schema._indexOf(column);
     num total = 0;
     var count = 0;
     for (final pointer in _rows) {
-      final value = pointer.segment.columns[column]!.valueAt(pointer.row);
+      final value = pointer.segment.columns[column.name]!.valueAt(pointer.row);
       if (value == null) continue;
-      if (value is! num) {
-        throw ArgumentError.value(column, 'column', 'Column is not numeric');
-      }
-      total += value;
+      total += value as num;
       count++;
     }
     return (total, count);
@@ -1023,7 +1001,7 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
   DataFrameView filter(Where where) {
     final condition = where(const Columns._()).._validate(_frame);
     final selected = <_FrameSegment, Bitset>{};
-    return DataFrameView._(_frame, [
+    return DataFrameView._(_frame, _schema, [
       for (final pointer in _rows)
         if (selected.putIfAbsent(pointer.segment,
             () => condition._evaluate(pointer.segment))[pointer.row])
@@ -1031,7 +1009,7 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
     ]);
   }
 
-  /// Materializes this view into independent typed Series chunks.
+  /// Copies the selected rows into an independent [DataFrame].
   DataFrame materialize() {
     final chunks = <_FrameSegment>[];
     _FrameSegment? segment;
@@ -1062,25 +1040,22 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
   }
 }
 
-/// A lazy column view over [DataFrameView] row pointers.
-class DataFrameViewColumn extends IterableBase<Object?> {
+/// The values of one column over a [DataFrameView]'s rows, typed as [T].
+class DataFrameViewColumn<T> extends IterableBase<T> {
   final DataFrameView _view;
-  final String name;
+  final Column<T> _column;
 
-  DataFrameViewColumn._(this._view, this.name);
+  DataFrameViewColumn._(this._view, this._column);
 
   @override
   int get length => _view.length;
 
-  Object? operator [](int index) {
-    final pointer = _view._rows[index];
-    return pointer.segment.columns[name]!.valueAt(pointer.row);
-  }
+  T operator [](int index) => _view.get(_column, index);
 
   @override
-  Iterator<Object?> get iterator => _iterate().iterator;
+  Iterator<T> get iterator => _iterate().iterator;
 
-  Iterable<Object?> _iterate() sync* {
+  Iterable<T> _iterate() sync* {
     for (var index = 0; index < length; index++) {
       yield this[index];
     }
@@ -1098,7 +1073,6 @@ final class _NumericStats {
   _NumericStats({bool trackFrequencies = true})
       : _tracksFrequencies = trackFrequencies;
 
-  bool get tracksFrequencies => _tracksFrequencies;
   num? get minimum => _minimum;
   num? get maximum => _maximum;
 

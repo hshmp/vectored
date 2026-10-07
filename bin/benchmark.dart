@@ -596,14 +596,16 @@ void _benchmarkDataFrame(
     rowCount,
     (row) => {'label': labels[row], 'value': values[row]},
   );
-  final frame = DataFrame.fromColumns(
-    {'label': labels, 'value': values},
+  final label = Column.strings('label');
+  final value = Column.ints('value');
+  final frame = DataFrame.of(
+    [label.of(labels), value.of(values)],
     chunkSize: 1024,
   );
-  final scanFrame = DataFrame.fromSeries([
-    Series.fromInts('value', values),
-  ]);
-  final cachedFrame = DataFrame.fromColumns({'value': values});
+  final scanFrame = DataFrame.fromSeries({
+    value: Series.fromInts('value', values),
+  });
+  final cachedFrame = DataFrame.of([value.of(values)]);
 
   IntTensor? listMask;
   Bitset? frameMask;
@@ -615,7 +617,7 @@ void _benchmarkDataFrame(
       }
       listMask = mask;
     },
-    () => frameMask = frame.mask((c) => c('label').contains(pattern)),
+    () => frameMask = frame.mask((c) => c(label).contains(pattern)),
     trials: trials,
   );
 
@@ -633,7 +635,7 @@ void _benchmarkDataFrame(
 
   final (listSumStats, frameSumStats) = benchmarkPair(
     scanListSum,
-    () => frameSum = scanFrame.sum('value'),
+    () => frameSum = scanFrame.sum(value),
     trials: trials,
     iterations: 10000,
   );
@@ -646,7 +648,7 @@ void _benchmarkDataFrame(
   num cachedFrameSum = 0;
   final (listCachedSumStats, frameCachedSumStats) = benchmarkPair(
     scanListSum,
-    () => cachedFrameSum = cachedFrame.sum('value'),
+    () => cachedFrameSum = cachedFrame.sum(value),
     trials: trials,
     iterations: 10000,
   );
@@ -662,11 +664,11 @@ void _benchmarkDataFrame(
             Map<String, Object?>.from(row),
       ];
     },
-    () => frameFiltered = frame.filter((c) => c('label').contains(pattern)),
+    () => frameFiltered = frame.filter((c) => c(label).contains(pattern)),
     trials: trials,
   );
   final viewFilterStats = benchmark(
-    () => frameView = frame.view((c) => c('label').contains(pattern)),
+    () => frameView = frame.view((c) => c(label).contains(pattern)),
     trials: trials,
   );
   List<String>? columnFilteredLabels;
@@ -683,7 +685,7 @@ void _benchmarkDataFrame(
       columnFilteredLabels = selectedLabels;
       columnFilteredValues = selectedValues;
     },
-    () => frameFiltered = frame.filter((c) => c('label').contains(pattern)),
+    () => frameFiltered = frame.filter((c) => c(label).contains(pattern)),
     trials: trials,
   );
 
@@ -706,7 +708,7 @@ void _benchmarkDataFrame(
   }
   final expectedCount = listFiltered!.length;
   if (frameFiltered!.length != expectedCount ||
-      frameFiltered!.sum('value') !=
+      frameFiltered!.sum(value) !=
           listFiltered!.fold<num>(
             0,
             (total, row) => total + (row['value'] as int),
@@ -714,16 +716,18 @@ void _benchmarkDataFrame(
     throw StateError('DataFrame filter result mismatch');
   }
   if (frameView!.length != expectedCount ||
-      frameView!.sum('value') !=
+      frameView!.sum(value) !=
           listFiltered!.fold<num>(
             0,
             (total, row) => total + (row['value'] as int),
           )) {
     throw StateError('DataFrame filter view result mismatch');
   }
+  final filteredLabels = frameFiltered!.column(label).toList();
+  final filteredValues = frameFiltered!.column(value).toList();
   for (int row = 0; row < expectedCount; row++) {
-    if (frameFiltered!['label'][row] != listFiltered![row]['label'] ||
-        frameFiltered!['value'][row] != listFiltered![row]['value']) {
+    if (filteredLabels[row] != listFiltered![row]['label'] ||
+        filteredValues[row] != listFiltered![row]['value']) {
       throw StateError('DataFrame filtered row mismatch at row $row');
     }
   }
@@ -734,8 +738,8 @@ void _benchmarkDataFrame(
     throw StateError('Columnar filter benchmark produced an invalid result');
   }
   for (int row = 0; row < expectedCount; row++) {
-    if (columnFilteredLabels![row] != frameFiltered!['label'][row] ||
-        columnFilteredValues![row] != frameFiltered!['value'][row]) {
+    if (columnFilteredLabels![row] != filteredLabels[row] ||
+        columnFilteredValues![row] != filteredValues[row]) {
       throw StateError('Columnar filter result mismatch at row $row');
     }
   }
@@ -893,11 +897,10 @@ List<String> _benchmarkCachedAggregates(
   double frameChecksum = 0;
   double listChecksum = 0;
 
+  final value = Column.ints('value');
+
   void resetFrame() {
-    frame = DataFrame.fromColumns(
-      {'value': initial},
-      chunkSize: 1024,
-    );
+    frame = DataFrame.of([value.of(initial)], chunkSize: 1024);
   }
 
   void resetList() {
@@ -909,8 +912,8 @@ List<String> _benchmarkCachedAggregates(
     for (int edit = 0; edit < editCount; edit++) {
       frame!
         ..deleteRow(0)
-        ..appendRow({'value': rowCount + edit});
-      checksum += frame!.mean('value')!;
+        ..add((row) => row.set(value, rowCount + edit));
+      checksum += frame!.mean(value)!;
     }
     frameChecksum = checksum;
   }
@@ -980,13 +983,10 @@ List<String> _benchmarkCachedAggregates(
   final (compactMean, compactStdDev) = benchmark(
     () => fragmented!.compact(),
     setup: () {
-      fragmented = DataFrame.fromColumns(
-        {'value': initial},
-        chunkSize: 1024,
-      );
+      fragmented = DataFrame.of([value.of(initial)], chunkSize: 1024);
       for (int row = 0; row < editCount * 5; row++) {
         fragmented!.deleteRow(0);
-        fragmented!.appendRow({'value': rowCount + row});
+        fragmented!.add((r) => r.set(value, rowCount + row));
       }
       rowsBeforeCompaction = fragmented!.length;
       physicalRowsBeforeCompaction = fragmented!.physicalLength;

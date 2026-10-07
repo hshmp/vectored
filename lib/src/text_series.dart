@@ -243,6 +243,36 @@ class TextSeries {
     return result;
   }
 
+  /// Joins the given rows of several series into one, copying raw bytes.
+  ///
+  /// Each piece is a source series and the rows to take from it, in order.
+  static TextSeries gather(String name, List<(TextSeries, List<int>)> pieces) {
+    var rowCount = 0;
+    var byteCount = 0;
+    for (final (source, rows) in pieces) {
+      rowCount += rows.length;
+      for (final row in rows) {
+        byteCount += source.byteLength(row);
+      }
+    }
+
+    final bytes = Uint8List(byteCount);
+    final offsets = Int32List(rowCount + 1);
+    var outRow = 0;
+    var outByte = 0;
+    for (final (source, rows) in pieces) {
+      for (final row in rows) {
+        final start = source._offsets[row];
+        final end = source._offsets[row + 1];
+        offsets[outRow++] = outByte;
+        bytes.setRange(outByte, outByte + end - start, source._bytes, start);
+        outByte += end - start;
+      }
+    }
+    offsets[rowCount] = outByte;
+    return TextSeries._(name, bytes, offsets);
+  }
+
   /// Returns a new series containing the rows at [indices].
   TextSeries take(List<int> indices) {
     final offsets = Int32List(indices.length + 1);

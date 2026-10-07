@@ -41,6 +41,14 @@ void main() {
       expect(() => bits.nthClear(cleared.length), throwsRangeError);
     });
 
+    test('copies a prefix with a clean tail', () {
+      final bits = Bitset.filled(70, true);
+      final head = bits.prefix(33);
+      expect(head.length, equals(33));
+      expect(head.count, equals(33));
+      expect(bits.prefix(0).count, isZero);
+    });
+
     test('combines with and, or and andNot', () {
       final a = Bitset.fromBools([true, true, false, false]);
       final b = Bitset.fromBools([true, false, true, false]);
@@ -53,12 +61,13 @@ void main() {
 
   group('row lookup', () {
     test('every read path agrees with a list under random edits', () {
+      final v = Column.ints('v');
       final random = Random(7);
       final reference = [for (var i = 0; i < 500; i++) i];
-      final frame = DataFrame.fromColumns({'v': reference}, chunkSize: 37);
+      final frame = DataFrame.of([v.of(reference)], chunkSize: 37);
       for (var step = 0; step < 400; step++) {
         if (random.nextInt(3) == 0) {
-          frame.appendRow({'v': 1000 + step});
+          frame.add((row) => row.set(v, 1000 + step));
           reference.add(1000 + step);
         } else {
           final index = random.nextInt(reference.length);
@@ -68,13 +77,13 @@ void main() {
       }
 
       expect(frame.length, equals(reference.length));
-      expect(frame['v'].toList(), equals(reference));
+      expect(frame.column(v).toList(), equals(reference));
       for (var i = 0; i < reference.length; i += 7) {
-        expect(frame['v'][i], equals(reference[i]));
+        expect(frame.column(v)[i], equals(reference[i]));
         expect(frame.rowAt(i), equals({'v': reference[i]}));
       }
       frame.compact();
-      expect(frame['v'].toList(), equals(reference));
+      expect(frame.column(v).toList(), equals(reference));
     });
   });
 
@@ -104,190 +113,250 @@ void main() {
     });
 
     test('frames store nullable columns as typed series', () {
-      final frame = DataFrame.fromColumns({
-        'n': [1, null, 3],
-        'f': [true, null, false],
-        's': ['a', 'b', null],
-      });
-      expect(frame.toSeries('n'), isA<IntSeries>());
-      expect(frame.toSeries('f'), isA<BoolSeries>());
-      expect(frame.toSeries('s'), isA<StringSeries>());
-      expect(frame['n'].toList(), equals([1, null, 3]));
+      final n = Column.ints('n').nullable;
+      final f = Column.bools('f').nullable;
+      final s = Column.strings('s').nullable;
+      final frame = DataFrame.of([
+        n.of([1, null, 3]),
+        f.of([true, null, false]),
+        s.of(['a', 'b', null]),
+      ]);
+      expect(frame.toSeries(n), isA<IntSeries>());
+      expect(frame.toSeries(f), isA<BoolSeries>());
+      expect(frame.toSeries(s), isA<StringSeries>());
+      expect(frame.column(n).toList(), equals([1, null, 3]));
       expect(frame.rowAt(1), equals({'n': null, 'f': null, 's': 'b'}));
-      expect(frame.count('n'), equals(2));
-      expect(frame.mean('n'), equals(2.0));
-      expect(frame.min('n'), equals(1));
+      expect(frame.count(n), equals(2));
+      expect(frame.mean(n), equals(2.0));
+      expect(frame.min(n), equals(1));
 
       frame.deleteRow(1);
-      expect(frame.sum('n'), equals(4));
+      expect(frame.sum(n), equals(4));
       frame.compact();
-      expect(frame['s'].toList(), equals(['a', null]));
+      expect(frame.column(s).toList(), equals(['a', null]));
+    });
+
+    test('unset nullable columns are stored as null', () {
+      final n = Column.ints('n');
+      final note = Column.strings('note').nullable;
+      final frame = DataFrame([n, note]);
+      frame.add((row) => row.set(n, 1));
+      frame.add((row) => row
+        ..set(n, 2)
+        ..set(note, 'hi'));
+      expect(frame.column(note).toList(), equals([null, 'hi']));
     });
 
     test('views skip nulls in totals', () {
-      final frame = DataFrame.fromColumns({
-        'tag': ['x', 'x', 'y'],
-        'v': [2, null, 6],
-      });
-      final view = frame.view((c) => c('tag').eq('x'));
-      expect(view.sum('v'), equals(2));
-      expect(view.mean('v'), equals(2.0));
-      expect(view['v'].toList(), equals([2, null]));
+      final tag = Column.strings('tag');
+      final v = Column.ints('v').nullable;
+      final frame = DataFrame.of([
+        tag.of(['x', 'x', 'y']),
+        v.of([2, null, 6]),
+      ]);
+      final view = frame.view((c) => c(tag).eq('x'));
+      expect(view.sum(v), equals(2));
+      expect(view.mean(v), equals(2.0));
+      expect(view.column(v).toList(), equals([2, null]));
     });
   });
 
   group('conditions', () {
+    final name = Column.strings('name').nullable;
+    final age = Column.ints('age').nullable;
+    final score = Column.floats('score');
+    final admin = Column.bools('admin').nullable;
     late DataFrame people;
 
     setUp(() {
-      people = DataFrame.fromColumns({
-        'name': ['ada', 'grace', 'linus', 'barbara', null],
-        'age': [36, 45, 29, 52, null],
-        'score': [0.1, 0.5, 0.9, 0.3, 0.7],
-        'admin': [true, false, false, true, null],
-      }, chunkSize: 2);
+      people = DataFrame.of([
+        name.of(['ada', 'grace', 'linus', 'barbara', null]),
+        age.of([36, 45, 29, 52, null]),
+        score.of([0.1, 0.5, 0.9, 0.3, 0.7]),
+        admin.of([true, false, false, true, null]),
+      ], chunkSize: 2);
     });
 
-    List<Object?> names(DataFrame frame) => frame['name'].toList();
+    List<String?> names(DataFrame frame) => frame.column(name).toList();
 
     test('text matching by literal, regex and anchors', () {
-      expect(names(people.filter((c) => c('name').contains('a'))),
+      expect(names(people.filter((c) => c(name).contains('a'))),
           equals(['ada', 'grace', 'barbara']));
-      expect(names(people.filter((c) => c('name').contains(RegExp(r'a$')))),
+      expect(names(people.filter((c) => c(name).contains(RegExp(r'a$')))),
           equals(['ada', 'barbara']));
-      expect(names(people.filter((c) => c('name').startsWith('gr'))),
+      expect(names(people.filter((c) => c(name).startsWith('gr'))),
           equals(['grace']));
-      expect(names(people.filter((c) => c('name').endsWith('us'))),
+      expect(names(people.filter((c) => c(name).endsWith('us'))),
           equals(['linus']));
-      expect(names(people.filter((c) => c('name').eq('ada'))), equals(['ada']));
+      expect(names(people.filter((c) => c(name).eq('ada'))), equals(['ada']));
     });
 
     test('a pattern variable swaps literal and regex search', () {
-      List<Object?> search(Pattern pattern) =>
-          names(people.filter((c) => c('name').contains(pattern)));
+      List<String?> search(Pattern pattern) =>
+          names(people.filter((c) => c(name).contains(pattern)));
       expect(search('ra'), equals(['grace', 'barbara']));
       expect(search(RegExp(r'^[gl]')), equals(['grace', 'linus']));
     });
 
     test('numeric comparisons on ints and floats', () {
-      expect(names(people.filter((c) => c('age').gt(40))),
+      expect(names(people.filter((c) => c(age).gt(40))),
           equals(['grace', 'barbara']));
-      expect(names(people.filter((c) => c('age').lte(36))),
+      expect(names(people.filter((c) => c(age).lte(36))),
           equals(['ada', 'linus']));
-      expect(names(people.filter((c) => c('age').between(29, 36))),
+      expect(names(people.filter((c) => c(age).between(29, 36))),
           equals(['ada', 'linus']));
       // stored float32 0.1 is not greater than 0.1
-      expect(people.filter((c) => c('score').gt(0.1)).length, equals(4));
-      expect(people.filter((c) => c('score').eq(0.3)).length, equals(1));
-      expect(people.filter((c) => c('score').gte(0.5)).length, equals(3));
+      expect(people.filter((c) => c(score).gt(0.1)).length, equals(4));
+      expect(people.filter((c) => c(score).eq(0.3)).length, equals(1));
+      expect(people.filter((c) => c(score).gte(0.5)).length, equals(3));
     });
 
     test('combining with and, or and not', () {
       expect(
-        names(people.filter((c) =>
-            c('age').gt(30) & c('name').contains('a') & ~c('admin').isTrue)),
+        names(people.filter(
+            (c) => c(age).gt(30) & c(name).contains('a') & ~c(admin).isTrue)),
         equals(['grace']),
       );
       expect(
-        names(
-            people.filter((c) => c('name').eq('ada') | c('name').eq('linus'))),
+        names(people.filter((c) => c(name).eq('ada') | c(name).eq('linus'))),
         equals(['ada', 'linus']),
       );
     });
 
     test('nulls, booleans, membership and custom tests', () {
-      expect(people.filter((c) => c('name').isNull).length, equals(1));
-      expect(people.filter((c) => c('age').isNotNull).length, equals(4));
-      expect(people.filter((c) => c('age').eq(null)).length, equals(1));
-      expect(names(people.filter((c) => c('admin').isTrue)),
+      expect(people.filter((c) => c(name).isNull).length, equals(1));
+      expect(people.filter((c) => c(age).isNotNull).length, equals(4));
+      expect(people.filter((c) => c(age).eq(null)).length, equals(1));
+      expect(names(people.filter((c) => c(admin).isTrue)),
           equals(['ada', 'barbara']));
-      expect(names(people.filter((c) => c('admin').isFalse)),
+      expect(names(people.filter((c) => c(admin).isFalse)),
           equals(['grace', 'linus']));
-      expect(names(people.filter((c) => c('name').neq('ada'))),
+      expect(names(people.filter((c) => c(name).neq('ada'))),
           equals(['grace', 'linus', 'barbara']));
-      expect(names(people.filter((c) => c('age').isIn([29, 52]))),
+      expect(names(people.filter((c) => c(age).isIn([29, 52]))),
           equals(['linus', 'barbara']));
-      expect(people.filter((c) => c('name').isIn(['ada', null])).length,
-          equals(2));
       expect(
-        names(people.filter(
-            (c) => c('name').satisfies((v) => (v as String).length == 5))),
+          people.filter((c) => c(name).isIn(['ada', null])).length, equals(2));
+      expect(
+        names(people.filter((c) => c(name).satisfies((v) => v!.length == 5))),
         equals(['grace', 'linus']),
       );
     });
 
     test('mask, view and filter agree and skip deleted rows', () {
       people.deleteRow(0);
-      Condition hasA(Columns c) => c('name').contains('a');
+      Condition hasA(Columns c) => c(name).contains('a');
       expect(people.mask(hasA).toList(), equals([true, false, true, false]));
       expect(people.view(hasA).length, equals(2));
       expect(names(people.filter(hasA)), equals(['grace', 'barbara']));
       expect(
-        people.view(hasA).filter((c) => c('age').gt(50))['name'].toList(),
+        people.view(hasA).filter((c) => c(age).gt(50)).column(name).toList(),
         equals(['barbara']),
       );
     });
 
-    test('rejects unknown columns and mismatched types', () {
-      expect(() => people.filter((c) => c('nope').eq(1)), throwsArgumentError);
-      expect(() => people.filter((c) => c('age').contains('3')),
+    test('rejects handles that do not match the frame', () {
+      expect(() => people.filter((c) => c(Column.ints('nope')).eq(1)),
           throwsArgumentError);
-      expect(() => people.filter((c) => c('name').gt(3)), throwsArgumentError);
-      expect(() => people.filter((c) => c('age').isTrue), throwsArgumentError);
+      // same name, but the frame declares it nullable
+      expect(() => people.filter((c) => c(Column.ints('age')).gt(3)),
+          throwsArgumentError);
+      expect(() => people.filter((c) => c(Column.longs('age').nullable).gt(3)),
+          throwsArgumentError);
     });
 
     test('filter results keep typed columns and cached totals', () {
-      final adults = people.filter((c) => c('age').gte(36));
-      expect(adults.toSeries('age'), isA<IntSeries>());
-      expect(adults.toSeries('admin'), isA<BoolSeries>());
-      expect(adults.sum('age'), equals(133));
-      expect(adults.max('age'), equals(52));
+      final adults = people.filter((c) => c(age).gte(36));
+      expect(adults.toSeries(age), isA<IntSeries>());
+      expect(adults.toSeries(admin), isA<BoolSeries>());
+      expect(adults.sum(age), equals(133));
+      expect(adults.max(age), equals(52));
+    });
+  });
+
+  group('columns can be added and removed', () {
+    test('new columns get typed handles and fill values', () {
+      final id = Column.ints('id');
+      final frame = DataFrame.of([
+        id.of([1, 2, 3])
+      ], chunkSize: 2);
+      final shared = frame.concat(DataFrame.of([
+        id.of([4])
+      ]));
+      frame.deleteRow(0);
+
+      final score = frame.addColumn(Column.doubles('score'), 0.5);
+      final note = frame.addColumn(Column.strings('note').nullable, null);
+      expect(frame.schema.toString(),
+          equals('{id: int, score: double, note: String?}'));
+      expect(frame.column(score).toList(), equals([0.5, 0.5]));
+      expect(frame.column(note).toList(), equals([null, null]));
+      expect(frame.sum(score), equals(1.0));
+
+      frame.add((row) => row
+        ..set(id, 9)
+        ..set(score, 2.0));
+      expect(frame.column(score).toList(), equals([0.5, 0.5, 2.0]));
+      expect(() => frame.add((row) => row.set(id, 10)), throwsArgumentError);
+
+      // other frames sharing the chunks keep their own schema
+      expect(shared.schema.names, equals(['id']));
+      expect(shared.column(id).toList(), equals([1, 2, 3, 4]));
+
+      frame.removeColumn(score);
+      expect(frame.schema.names, equals(['id', 'note']));
+      expect(() => frame.column(score), throwsArgumentError);
+      expect(frame.rowAt(2), equals({'id': 9, 'note': null}));
     });
   });
 
   group('groupBy', () {
+    final region = Column.strings('region').nullable;
+    final rep = Column.strings('rep');
+    final units = Column.ints('units').nullable;
+    final price = Column.floats('price');
     late DataFrame sales;
 
     setUp(() {
-      sales = DataFrame.fromColumns({
-        'region': ['north', 'south', 'north', 'east', 'south', null],
-        'rep': ['ann', 'bob', 'ann', 'cid', 'dee', 'eve'],
-        'units': [10, 4, null, 7, 6, 1],
-        'price': [2.5, 3.0, 1.5, 4.0, 2.0, 1.0],
-      }, chunkSize: 4);
+      sales = DataFrame.of([
+        region.of(['north', 'south', 'north', 'east', 'south', null]),
+        rep.of(['ann', 'bob', 'ann', 'cid', 'dee', 'eve']),
+        units.of([10, 4, null, 7, 6, 1]),
+        price.of([2.5, 3.0, 1.5, 4.0, 2.0, 1.0]),
+      ], chunkSize: 4);
     });
 
     test('aggregates per group in first-seen order', () {
-      final result = sales.groupBy(['region']).agg((g) => [
-            g.count(),
-            g.sum('units'),
-            g.mean('units'),
-            g.min('price'),
-            g.max('price'),
-          ]);
-      expect(result.columns, [
-        'region',
-        'count',
-        'units_sum',
-        'units_mean',
-        'price_min',
-        'price_max',
-      ]);
+      final count = Agg.count();
+      final total = Agg.sum(units);
+      final average = Agg.mean(units);
+      final cheapest = Agg.min(price);
+      final dearest = Agg.max(price);
+      final result = sales
+          .groupBy([region]).agg([count, total, average, cheapest, dearest]);
       expect(
-          result['region'].toList(), equals(['north', 'south', 'east', null]));
-      expect(result['count'].toList(), equals([2, 2, 1, 1]));
-      expect(result['units_sum'].toList(), equals([10, 10, 7, 1]));
-      expect(result['units_mean'].toList(), equals([10.0, 5.0, 7.0, 1.0]));
-      expect(result['price_min'].toList(), equals([1.5, 2.0, 4.0, 1.0]));
-      expect(result['price_max'].toList(), equals([2.5, 3.0, 4.0, 1.0]));
+        result.schema.toString(),
+        equals('{region: String?, count: int, units_sum: long, '
+            'units_mean: double?, price_min: float, price_max: float}'),
+      );
+      expect(result.column(region).toList(),
+          equals(['north', 'south', 'east', null]));
+      expect(result.column(count.column).toList(), equals([2, 2, 1, 1]));
+      expect(result.column(total.column).toList(), equals([10, 10, 7, 1]));
+      expect(result.column(average.column).toList(),
+          equals([10.0, 5.0, 7.0, 1.0]));
+      expect(result.column(cheapest.column).toList(),
+          equals([1.5, 2.0, 4.0, 1.0]));
+      expect(
+          result.column(dearest.column).toList(), equals([2.5, 3.0, 4.0, 1.0]));
     });
 
     test('groups by several keys with first, last and custom names', () {
-      final result = sales.groupBy(['region', 'rep']).agg((g) => [
-            g.count(as: 'n'),
-            g.first('units', as: 'firstUnits'),
-            g.last('price'),
-          ]);
+      final result = sales.groupBy([region, rep]).agg([
+        Agg.count(as: 'n'),
+        Agg.first(units, as: 'firstUnits'),
+        Agg.last(price),
+      ]);
       expect(result.length, equals(5));
       expect(
         result.rowAt(0),
@@ -301,33 +370,40 @@ void main() {
       );
     });
 
+    test('sums decimals into doubles', () {
+      final total = Agg.sum(price);
+      final result = sales.groupBy([region]).agg([total]);
+      expect(
+          result.column(total.column).toList(), equals([4.0, 5.0, 4.0, 1.0]));
+    });
+
     test('skips deleted rows and works on filtered frames', () {
       sales.deleteRow(0);
-      final counts = sales.groupBy(['region']).count();
+      final counts = sales.groupBy([region]).count();
       // first row was north; south is now seen first
+      expect(counts.column(region).toList(),
+          equals(['south', 'north', 'east', null]));
       expect(
-          counts['region'].toList(), equals(['south', 'north', 'east', null]));
-      expect(counts['count'].toList(), equals([2, 1, 1, 1]));
+          counts.column(Column.ints('count')).toList(), equals([2, 1, 1, 1]));
 
+      final total = Agg.sum(units);
       final south = sales
-          .filter((c) => c('region').eq('south'))
-          .groupBy(['rep']).agg((g) => [g.sum('units')]);
-      expect(south['units_sum'].toList(), equals([4, 6]));
+          .filter((c) => c(region).eq('south'))
+          .groupBy([rep]).agg([total]);
+      expect(south.column(total.column).toList(), equals([4, 6]));
     });
 
     test('rejects bad requests', () {
       expect(() => sales.groupBy([]), throwsArgumentError);
-      expect(() => sales.groupBy(['nope']), throwsArgumentError);
       expect(
-        () => sales.groupBy(['region']).agg((g) => [g.sum('nope')]),
+          () => sales.groupBy([Column.strings('nope')]), throwsArgumentError);
+      expect(
+        () => sales.groupBy([region]).agg([Agg.sum(Column.ints('nope'))]),
         throwsArgumentError,
       );
+      expect(() => sales.groupBy([region]).agg([]), throwsArgumentError);
       expect(
-        () => sales.groupBy(['region']).agg((g) => [g.sum('rep')]),
-        throwsArgumentError,
-      );
-      expect(
-        () => sales.groupBy(['region']).agg((g) => [g.count(), g.count()]),
+        () => sales.groupBy([region]).agg([Agg.count(), Agg.count()]),
         throwsArgumentError,
       );
     });

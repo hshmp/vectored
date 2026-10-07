@@ -26,6 +26,10 @@ class IntTensor {
   }
 
   /// Creates a tensor from the values in [values].
+  /// Uses [data] directly as the backing store, without copying.
+  factory IntTensor.wrap(Int32List data) =>
+      IntTensor._(data, [data.length], [1], 0);
+
   factory IntTensor.fromList(List<int> values, {bool tracked = false}) {
     return IntTensor._(
       Int32List.fromList(values),

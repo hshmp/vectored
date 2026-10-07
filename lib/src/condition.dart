@@ -5,94 +5,98 @@ part of 'data_frame.dart';
 /// Used by [DataFrame.filter], [DataFrame.view] and [DataFrame.mask]:
 ///
 /// ```dart
-/// frame.filter((c) => c('age').gt(30) & c('name').contains('a'));
+/// frame.filter((c) => c(age).gt(30) & c(name).contains('a'));
 /// ```
 typedef Where = Condition Function(Columns c);
 
-/// Looks up columns by name inside a [Where] callback.
+/// Turns typed [Column] handles into condition builders inside a [Where].
 final class Columns {
   const Columns._();
 
-  /// Returns a reference to the column called [name].
-  Col call(String name) => Col._(name);
+  /// Returns a condition builder for [column].
+  ///
+  /// Only the methods that suit the column's type are offered: number
+  /// comparisons on numeric columns, text matching on text columns and
+  /// [FlagConditions.isTrue] on boolean columns.
+  ColumnRef<T> call<T>(Column<T> column) => ColumnRef._(column);
 }
 
-/// A column reference whose methods build row conditions.
+/// Builds row conditions for one typed column.
 ///
 /// Every condition except [isNull] skips rows that hold no value.
-final class Col {
-  /// The referenced column name.
-  final String name;
+final class ColumnRef<T> {
+  /// The referenced column.
+  final Column<T> column;
 
-  const Col._(this.name);
+  const ColumnRef._(this.column);
 
-  // text
+  /// Rows equal to [value]; `eq(null)` is the same as [isNull].
+  Condition eq(T value) =>
+      value == null ? isNull : _EqualCondition(column, value);
 
+  /// Rows that hold a value other than [value].
+  Condition neq(T value) =>
+      value == null ? isNotNull : ~_EqualCondition(column, value) & isNotNull;
+
+  /// Rows whose value is one of [values]; include `null` to keep nulls.
+  Condition isIn(Iterable<T> values) => _InCondition(column, values.toSet());
+
+  /// Rows that hold no value.
+  Condition get isNull => _NullCondition(column);
+
+  /// Rows that hold a value.
+  Condition get isNotNull => ~_NullCondition(column);
+
+  /// Rows whose value passes [test]; the slow but flexible escape hatch.
+  ///
+  /// [test] only sees rows that hold a value.
+  Condition satisfies(bool Function(T value) test) =>
+      _TestCondition(column, (value) => test(value as T));
+}
+
+/// Comparisons for numeric columns.
+extension NumberConditions on ColumnRef<num?> {
+  /// Rows greater than [value].
+  Condition gt(num value) => _CompareCondition(column, _Compare.gt, value);
+
+  /// Rows greater than or equal to [value].
+  Condition gte(num value) => _CompareCondition(column, _Compare.gte, value);
+
+  /// Rows less than [value].
+  Condition lt(num value) => _CompareCondition(column, _Compare.lt, value);
+
+  /// Rows less than or equal to [value].
+  Condition lte(num value) => _CompareCondition(column, _Compare.lte, value);
+
+  /// Rows from [low] to [high], inclusive.
+  Condition between(num low, num high) => gte(low) & lte(high);
+}
+
+/// Matching for text columns.
+extension TextConditions on ColumnRef<String?> {
   /// Rows whose text contains [pattern].
   ///
   /// Pass a [String] for a fast literal search or a [RegExp] for a pattern,
   /// just like [String.contains].
   Condition contains(Pattern pattern) =>
-      _TextCondition(name, _TextOp.contains, pattern);
+      _TextCondition(column, _TextOp.contains, pattern);
 
   /// Rows whose text starts with [prefix].
   Condition startsWith(String prefix) =>
-      _TextCondition(name, _TextOp.startsWith, prefix);
+      _TextCondition(column, _TextOp.startsWith, prefix);
 
   /// Rows whose text ends with [suffix].
   Condition endsWith(String suffix) =>
-      _TextCondition(name, _TextOp.endsWith, suffix);
+      _TextCondition(column, _TextOp.endsWith, suffix);
+}
 
-  // equality
+/// Tests for boolean columns.
+extension FlagConditions on ColumnRef<bool?> {
+  /// Rows that are `true`.
+  Condition get isTrue => _FlagCondition(column, true);
 
-  /// Rows equal to [value]; `eq(null)` is the same as [isNull].
-  Condition eq(Object? value) =>
-      value == null ? isNull : _EqualCondition(name, value);
-
-  /// Rows that hold a value other than [value].
-  Condition neq(Object? value) =>
-      value == null ? isNotNull : ~_EqualCondition(name, value) & isNotNull;
-
-  /// Rows whose value is one of [values]; include `null` to keep nulls.
-  Condition isIn(Iterable<Object?> values) =>
-      _InCondition(name, values.toSet());
-
-  // numbers
-
-  /// Rows greater than [value].
-  Condition gt(num value) => _CompareCondition(name, _Compare.gt, value);
-
-  /// Rows greater than or equal to [value].
-  Condition gte(num value) => _CompareCondition(name, _Compare.gte, value);
-
-  /// Rows less than [value].
-  Condition lt(num value) => _CompareCondition(name, _Compare.lt, value);
-
-  /// Rows less than or equal to [value].
-  Condition lte(num value) => _CompareCondition(name, _Compare.lte, value);
-
-  /// Rows from [low] to [high], inclusive.
-  Condition between(num low, num high) => gte(low) & lte(high);
-
-  // nulls and flags
-
-  /// Rows that hold no value.
-  Condition get isNull => _NullCondition(name);
-
-  /// Rows that hold a value.
-  Condition get isNotNull => ~_NullCondition(name);
-
-  /// Rows of a boolean column that are `true`.
-  Condition get isTrue => _FlagCondition(name, true);
-
-  /// Rows of a boolean column that are `false`.
-  Condition get isFalse => _FlagCondition(name, false);
-
-  // custom
-
-  /// Rows whose value passes [test]; the slow but flexible escape hatch.
-  Condition satisfies(bool Function(Object value) test) =>
-      _TestCondition(name, test);
+  /// Rows that are `false`.
+  Condition get isFalse => _FlagCondition(column, false);
 }
 
 /// A row selection built inside a [Where] callback.
@@ -166,16 +170,16 @@ final class _NotCondition extends Condition {
 
 /// A condition on one column's values; null rows never match.
 sealed class _ColumnCondition extends Condition {
-  final String column;
+  final Column<Object?> column;
 
   const _ColumnCondition(this.column);
 
   @override
-  void _validate(DataFrame frame) => frame._requireColumn(column);
+  void _validate(DataFrame frame) => frame._schema._indexOf(column);
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
-    final series = chunk.columns[column]!;
+    final series = chunk.columns[column.name]!;
     final out = Bitset(series.length);
     _mark(series, out);
     final nulls = series.nulls;
@@ -195,8 +199,8 @@ sealed class _ColumnCondition extends Condition {
     }
   }
 
-  Never _wrongType(String expected) =>
-      throw ArgumentError.value(column, 'column', 'Column is not $expected');
+  Never _wrongType(String expected) => throw ArgumentError.value(
+      column.name, 'column', 'Column is not $expected');
 }
 
 enum _TextOp { contains, startsWith, endsWith }
@@ -456,16 +460,16 @@ final class _InCondition extends _ColumnCondition {
 }
 
 final class _NullCondition extends Condition {
-  final String column;
+  final Column<Object?> column;
 
   const _NullCondition(this.column);
 
   @override
-  void _validate(DataFrame frame) => frame._requireColumn(column);
+  void _validate(DataFrame frame) => frame._schema._indexOf(column);
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
-    final series = chunk.columns[column]!;
+    final series = chunk.columns[column.name]!;
     final nulls = series.nulls;
     if (nulls != null) return nulls.copy();
     final out = Bitset(series.length);

@@ -19,6 +19,9 @@ class LongTensor {
       LongTensor._(Int64List(length), 0, length);
 
   /// Creates a vector holding [values].
+  /// Uses [data] directly as the backing store, without copying.
+  factory LongTensor.wrap(Int64List data) => LongTensor._(data, 0, data.length);
+
   factory LongTensor.fromList(List<int> values) =>
       LongTensor._(Int64List.fromList(values), 0, values.length);
 

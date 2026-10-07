@@ -6,108 +6,127 @@ part of 'data_frame.dart';
 /// first seen, and rows whose key is `null` form a group of their own.
 final class GroupBy {
   final DataFrame _frame;
-  final List<String> _keys;
+  final List<Column<Object?>> _keys;
 
   GroupBy._(this._frame, this._keys);
 
-  /// Returns one row per group with the key columns and the results of
-  /// the aggregations built by [build].
+  /// Returns one row per group: the key columns, then one column per agg.
+  ///
+  /// Read the results with the same key handles and each agg's [Agg.column]:
   ///
   /// ```dart
-  /// frame.groupBy(['city']).agg((g) => [g.count(), g.mean('age')]);
+  /// final average = Agg.mean(salary);
+  /// final byTeam = staff.groupBy([team]).agg([Agg.count(), average]);
+  /// byTeam.get(average.column, 0);
   /// ```
-  DataFrame agg(List<Agg> Function(Aggs g) build) {
-    final aggs = build(const Aggs._());
+  DataFrame agg(List<Agg<Object?>> aggs) {
     if (aggs.isEmpty) {
-      throw ArgumentError.value(aggs, 'build', 'Return at least one agg');
+      throw ArgumentError.value(aggs, 'aggs', 'Ask for at least one agg');
     }
     for (final agg in aggs) {
-      if (agg.column case final column?) _frame._requireColumn(column);
+      if (agg.source case final source?) _frame._schema._indexOf(source);
     }
+    final output = DataFrame(
+      [..._keys, for (final agg in aggs) agg.column],
+      chunkSize: _frame._chunkSize,
+    );
 
     final frame = _frame.._flushPending();
     final groups = _GroupIndex(_keys.length);
     final accumulators = [for (final agg in aggs) agg._accumulator()];
+    final keyNames = [for (final key in _keys) key.name];
 
     for (final chunk in frame._chunks) {
-      final ids = groups.assign(chunk, _keys, frame._deleted[chunk.id]);
+      final ids = groups.assign(chunk, keyNames, frame._deleted[chunk.id]);
       for (var i = 0; i < aggs.length; i++) {
-        final column = aggs[i].column;
+        final source = aggs[i].source;
         accumulators[i].add(
-          column == null ? null : chunk.columns[column]!,
+          source == null ? null : chunk.columns[source.name]!,
           ids,
           groups.length,
         );
       }
     }
 
-    final output = <String, List<Object?>>{
-      for (var k = 0; k < _keys.length; k++) _keys[k]: groups.keyColumn(k),
-    };
-    for (var i = 0; i < aggs.length; i++) {
-      final name = aggs[i].name;
-      if (output.containsKey(name)) {
-        throw ArgumentError.value(name, 'as', 'Duplicate output column');
-      }
-      output[name] = accumulators[i].finish(groups.length);
-    }
-    return DataFrame.fromColumns(output, chunkSize: frame._chunkSize);
+    output._load([
+      for (var k = 0; k < _keys.length; k++) groups.keyColumn(k),
+      for (final accumulator in accumulators) accumulator.finish(groups.length),
+    ]);
+    return output;
   }
 
   /// Returns one row per group with the key columns and a `count` column.
-  DataFrame count() => agg((g) => [g.count()]);
-}
-
-/// Builds aggregations inside a [GroupBy.agg] callback.
-///
-/// Each method names its output `column_op` (for example `age_mean`) unless
-/// [as] is given. Null values are skipped.
-final class Aggs {
-  const Aggs._();
-
-  /// The number of rows in each group.
-  Agg count({String as = 'count'}) => Agg._(_AggOp.count, null, as);
-
-  /// The sum of [column] in each group.
-  Agg sum(String column, {String? as}) => Agg._(_AggOp.sum, column, as);
-
-  /// The mean of [column] in each group, or `null` when it has no values.
-  Agg mean(String column, {String? as}) => Agg._(_AggOp.mean, column, as);
-
-  /// The smallest value of [column] in each group.
-  Agg min(String column, {String? as}) => Agg._(_AggOp.min, column, as);
-
-  /// The largest value of [column] in each group.
-  Agg max(String column, {String? as}) => Agg._(_AggOp.max, column, as);
-
-  /// The first value of [column] seen in each group.
-  Agg first(String column, {String? as}) => Agg._(_AggOp.first, column, as);
-
-  /// The last value of [column] seen in each group.
-  Agg last(String column, {String? as}) => Agg._(_AggOp.last, column, as);
+  DataFrame count() => agg([Agg.count()]);
 }
 
 enum _AggOp { count, sum, mean, min, max, first, last }
 
-/// One aggregation requested from [Aggs].
-final class Agg {
+/// One aggregation for [GroupBy.agg], with a typed [column] for its result.
+///
+/// The result column is named `source_op` (for example `age_mean`) unless
+/// `as` is given. Null values are skipped.
+final class Agg<T> {
   final _AggOp _op;
 
-  /// The input column, or `null` for [Aggs.count].
-  final String? column;
+  /// The column being aggregated, or `null` for [Agg.count].
+  final Column<Object?>? source;
 
-  /// The output column name.
-  final String name;
+  /// The result column; use it to read the grouped frame.
+  final Column<T> column;
 
-  Agg._(this._op, this.column, String? as)
-      : name = as ?? '${column}_${_op.name}';
+  Agg._(this._op, this.source, this.column);
+
+  /// The number of rows in each group.
+  static Agg<int> count({String as = 'count'}) =>
+      Agg._(_AggOp.count, null, Column.ints(as));
+
+  /// The sum of [source] in each group.
+  ///
+  /// Whole-number columns sum into a long column, decimals into a double.
+  static Agg<num> sum(Column<num?> source, {String? as}) {
+    final kind =
+        source.kind == ColumnKind.ints || source.kind == ColumnKind.longs
+            ? ColumnKind.longs
+            : ColumnKind.doubles;
+    return Agg._(_AggOp.sum, source,
+        Column<num>._(as ?? '${source.name}_sum', kind, false));
+  }
+
+  /// The mean of [source] in each group, or `null` when it has no values.
+  static Agg<double?> mean(Column<num?> source, {String? as}) => Agg._(
+      _AggOp.mean,
+      source,
+      Column.doubles(as ?? '${source.name}_mean').nullable);
+
+  /// The smallest value of [source] in each group.
+  static Agg<T> min<T extends Comparable<Object>?>(Column<T> source,
+          {String? as}) =>
+      Agg._(_AggOp.min, source, _like(source, as ?? '${source.name}_min'));
+
+  /// The largest value of [source] in each group.
+  static Agg<T> max<T extends Comparable<Object>?>(Column<T> source,
+          {String? as}) =>
+      Agg._(_AggOp.max, source, _like(source, as ?? '${source.name}_max'));
+
+  /// The first value of [source] seen in each group.
+  static Agg<T> first<T>(Column<T> source, {String? as}) =>
+      Agg._(_AggOp.first, source, _like(source, as ?? '${source.name}_first'));
+
+  /// The last value of [source] seen in each group.
+  static Agg<T> last<T>(Column<T> source, {String? as}) =>
+      Agg._(_AggOp.last, source, _like(source, as ?? '${source.name}_last'));
+
+  /// A result column with [source]'s kind and nullability.
+  static Column<T> _like<T>(Column<T> source, String name) =>
+      Column<T>._(name, source.kind, source.isNullable);
 
   _Accumulator _accumulator() => switch (_op) {
         _AggOp.count => _CountAccumulator(),
-        _AggOp.sum => _SumAccumulator(column!, mean: false),
-        _AggOp.mean => _SumAccumulator(column!, mean: true),
-        _AggOp.min => _ExtremeAccumulator(column!, keepSmaller: true),
-        _AggOp.max => _ExtremeAccumulator(column!, keepSmaller: false),
+        _AggOp.sum => _SumAccumulator(source!,
+            mean: false, decimals: column.kind == ColumnKind.doubles),
+        _AggOp.mean => _SumAccumulator(source!, mean: true, decimals: true),
+        _AggOp.min => _ExtremeAccumulator(source!.name, keepSmaller: true),
+        _AggOp.max => _ExtremeAccumulator(source!.name, keepSmaller: false),
         _AggOp.first => _PickAccumulator(keepFirst: true),
         _AggOp.last => _PickAccumulator(keepFirst: false),
       };
@@ -197,17 +216,20 @@ final class _CountAccumulator extends _Accumulator {
 }
 
 final class _SumAccumulator extends _Accumulator {
-  final String column;
+  final Column<Object?> column;
   final bool mean;
+
+  // decimal results start from 0.0 so empty groups stay doubles
+  final bool decimals;
   final List<num> _sums = [];
   final List<int> _counts = [];
 
-  _SumAccumulator(this.column, {required this.mean});
+  _SumAccumulator(this.column, {required this.mean, required this.decimals});
 
   @override
   void add(Series<dynamic>? values, Int32List ids, int groupCount) {
     while (_sums.length < groupCount) {
-      _sums.add(0);
+      _sums.add(decimals ? 0.0 : 0);
       _counts.add(0);
     }
     final series = values!;

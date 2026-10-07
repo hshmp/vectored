@@ -129,6 +129,14 @@ final class Bitset {
     }
   }
 
+  /// Returns a copy of the first [length] flags.
+  Bitset prefix(int length) {
+    RangeError.checkValueInInterval(length, 0, this.length, 'length');
+    final words = Uint32List.fromList(
+        Uint32List.sublistView(_words, 0, _wordCount(length)));
+    return Bitset._(length, words).._clearTail();
+  }
+
   /// Sets every flag of [source] in this bitset, starting at flag [start].
   ///
   /// Copies 32 flags per step instead of one at a time.

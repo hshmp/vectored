@@ -1,3 +1,6 @@
+import 'package:vectored/src/long_tensor.dart';
+
+import 'src/double_tensor.dart';
 import 'src/float_tensor.dart';
 import 'src/int_tensor.dart';
 
@@ -14,3 +17,5 @@ export 'src/console_table.dart';
 
 typedef TensorF = FloatTensor;
 typedef TensorI = IntTensor;
+typedef TensorD = DoubleTensor;
+typedef TensorL = LongTensor;

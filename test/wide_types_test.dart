@@ -87,7 +87,6 @@ void main() {
   group('int columns with any threshold', () {
     test('fractional, infinite and NaN thresholds match a list', () {
       final values = [-3, -1, 0, 2, 3, 5000000000];
-      final frame = DataFrame.fromColumns({'x': values}, chunkSize: 4);
       final thresholds = [
         2.5,
         -2.5,
@@ -98,24 +97,33 @@ void main() {
         double.nan,
         4999999999.5,
       ];
-      for (final t in thresholds) {
-        List<Object?> pick(Condition Function(Col) build) =>
-            frame.filter((c) => build(c('x')))['x'].toList();
-        expect(pick((x) => x.gt(t)), equals(values.where((v) => v > t)),
-            reason: 'gt $t');
-        expect(pick((x) => x.gte(t)), equals(values.where((v) => v >= t)),
-            reason: 'gte $t');
-        expect(pick((x) => x.lt(t)), equals(values.where((v) => v < t)),
-            reason: 'lt $t');
-        expect(pick((x) => x.lte(t)), equals(values.where((v) => v <= t)),
-            reason: 'lte $t');
+      final narrow = [-3, -1, 0, 2, 3];
+      for (final (column, data) in [
+        (Column.longs('x'), values),
+        (Column.ints('x'), narrow),
+      ]) {
+        final frame = DataFrame.of([column.of(data)], chunkSize: 4);
+        for (final t in thresholds) {
+          List<int> pick(Condition Function(ColumnRef<int>) build) =>
+              frame.filter((c) => build(c(column))).column(column).toList();
+          expect(pick((x) => x.gt(t)), equals(data.where((v) => v > t)),
+              reason: '${column.kind} gt $t');
+          expect(pick((x) => x.gte(t)), equals(data.where((v) => v >= t)),
+              reason: '${column.kind} gte $t');
+          expect(pick((x) => x.lt(t)), equals(data.where((v) => v < t)),
+              reason: '${column.kind} lt $t');
+          expect(pick((x) => x.lte(t)), equals(data.where((v) => v <= t)),
+              reason: '${column.kind} lte $t');
+        }
       }
     });
 
     test('masks copy whole words at unaligned chunk offsets', () {
-      final values = [for (var i = 0; i < 300; i++) i];
-      final frame = DataFrame.fromColumns({'x': values}, chunkSize: 37);
-      final mask = frame.mask((c) => c('x').gt(100) & c('x').lt(250));
+      final x = Column.ints('x');
+      final frame = DataFrame.of([
+        x.of([for (var i = 0; i < 300; i++) i])
+      ], chunkSize: 37);
+      final mask = frame.mask((c) => c(x).gt(100) & c(x).lt(250));
       expect(mask.toIndices(), equals([for (var i = 101; i < 250; i++) i]));
 
       final bits = Bitset(70)..orAt(5, Bitset.filled(40, true));
@@ -124,53 +132,89 @@ void main() {
     });
   });
 
-  group('DataFrame storage picks the smallest exact type', () {
-    test('per column kind', () {
-      final frame = DataFrame.fromColumns({
-        'small': [1, 2, 3],
-        'ts': [1700000000000, 1700000000500, 1700000001000],
-        'half': [0.5, 1.25, 2.0],
-        'money': [0.1, 0.2, 0.3],
-        'mixed': [1, 2.5, 16777217],
-        'huge': [1, 2.5, 9007199254740993],
-      });
-      expect(frame.toSeries('small'), isA<IntSeries>());
-      expect(frame.toSeries('ts'), isA<LongSeries>());
-      expect(frame.toSeries('half'), isA<FloatSeries>());
-      expect(frame.toSeries('money'), isA<DoubleSeries>());
-      expect(frame.toSeries('mixed'), isA<DoubleSeries>());
-      expect(frame.toSeries('huge'), isA<ObjectSeries>());
-      expect(frame['money'].toList(), equals([0.1, 0.2, 0.3]));
-      expect(frame['huge'][2], equals(9007199254740993));
+  group('declared column types are enforced', () {
+    test('each kind stores into its own series type', () {
+      final small = Column.ints('small');
+      final ts = Column.longs('ts');
+      final half = Column.floats('half');
+      final money = Column.doubles('money');
+      final frame = DataFrame.of([
+        small.of([1, 2, 3]),
+        ts.of([1700000000000, 1700000000500, 1700000001000]),
+        half.of([0.5, 1.25, 2.0]),
+        money.of([0.1, 0.2, 0.3]),
+      ]);
+      expect(frame.toSeries(small), isA<IntSeries>());
+      expect(frame.toSeries(ts), isA<LongSeries>());
+      expect(frame.toSeries(half), isA<FloatSeries>());
+      expect(frame.toSeries(money), isA<DoubleSeries>());
+      expect(frame.column(money).toList(), equals([0.1, 0.2, 0.3]));
+      expect(frame.get(ts, 2), equals(1700000001000));
+    });
+
+    test('values that do not fit are rejected, never converted', () {
+      final small = Column.ints('small');
+      expect(
+          () => DataFrame.of([
+                small.of([1, 5000000000])
+              ]),
+          throwsArgumentError);
+
+      final frame = DataFrame([small]);
+      expect(() => frame.add((row) => row.set(small, -5000000000)),
+          throwsArgumentError);
+      frame.add((row) => row.set(small, 0x7fffffff));
+      expect(frame.column(small).toList(), equals([0x7fffffff]));
+    });
+
+    test('floats keep 32-bit precision, doubles keep full precision', () {
+      final f = Column.floats('f');
+      final d = Column.doubles('d');
+      final frame = DataFrame.of([
+        f.of([0.1]),
+        d.of([0.1])
+      ]);
+      expect(frame.get(f, 0), isNot(equals(0.1)));
+      expect(frame.get(f, 0), closeTo(0.1, 1e-7));
+      expect(frame.get(d, 0), equals(0.1));
     });
 
     test('timestamps filter, group, total and edit at full width', () {
       const t0 = 1700000000000;
-      final events = DataFrame.fromColumns({
-        'ts': [t0, t0 + 1000, t0 + 2000, t0 + 3000],
-        'kind': ['a', 'b', 'a', 'b'],
-        'amount': [0.1, 0.2, 0.3, 0.4],
-      }, chunkSize: 3);
+      final ts = Column.longs('ts');
+      final kind = Column.strings('kind');
+      final amount = Column.doubles('amount');
+      final events = DataFrame.of([
+        ts.of([t0, t0 + 1000, t0 + 2000, t0 + 3000]),
+        kind.of(['a', 'b', 'a', 'b']),
+        amount.of([0.1, 0.2, 0.3, 0.4]),
+      ], chunkSize: 3);
 
-      expect(events.filter((c) => c('ts').gt(t0 + 500)).length, equals(3));
-      expect(events.filter((c) => c('ts').eq(t0 + 2000))['kind'].toList(),
+      expect(events.filter((c) => c(ts).gt(t0 + 500)).length, equals(3));
+      expect(events.filter((c) => c(ts).eq(t0 + 2000)).column(kind).toList(),
           equals(['a']));
-      expect(events.filter((c) => c('amount').gte(0.3)).length, equals(2));
-      expect(events.filter((c) => c('amount').eq(0.1)).length, equals(1));
-      expect(events.max('ts'), equals(t0 + 3000));
+      expect(events.filter((c) => c(amount).gte(0.3)).length, equals(2));
+      expect(events.filter((c) => c(amount).eq(0.1)).length, equals(1));
+      expect(events.max(ts), equals(t0 + 3000));
 
-      final byKind =
-          events.groupBy(['kind']).agg((g) => [g.sum('amount'), g.max('ts')]);
-      expect(byKind['amount_sum'].toList(), equals([0.1 + 0.3, 0.2 + 0.4]));
-      expect(byKind['ts_max'].toList(), equals([t0 + 2000, t0 + 3000]));
+      final total = Agg.sum(amount);
+      final latest = Agg.max(ts);
+      final byKind = events.groupBy([kind]).agg([total, latest]);
+      expect(
+          byKind.column(total.column).toList(), equals([0.1 + 0.3, 0.2 + 0.4]));
+      expect(byKind.column(latest.column).toList(),
+          equals([t0 + 2000, t0 + 3000]));
 
       events.deleteRow(0);
-      events.appendRow({'ts': t0 + 9000, 'kind': 'c', 'amount': 0.7});
-      expect(events.min('ts'), equals(t0 + 1000));
-      expect(events.sum('amount'), equals(0.2 + 0.3 + 0.4 + 0.7));
+      events.add((row) => row
+        ..set(ts, t0 + 9000)
+        ..set(kind, 'c')
+        ..set(amount, 0.7));
+      expect(events.min(ts), equals(t0 + 1000));
+      expect(events.sum(amount), equals(0.2 + 0.3 + 0.4 + 0.7));
       events.compact();
-      expect(events.toSeries('ts'), isA<LongSeries>());
-      expect(events['ts'].toList(),
+      expect(events.toSeries(ts), isA<LongSeries>());
+      expect(events.column(ts).toList(),
           equals([t0 + 1000, t0 + 2000, t0 + 3000, t0 + 9000]));
     });
   });

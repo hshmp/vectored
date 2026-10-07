@@ -18,6 +18,10 @@ class FloatTensor {
   }
 
   /// Creates a tensor from the values in [values].
+  /// Uses [data] directly as the backing store, without copying.
+  factory FloatTensor.wrap(Float32List data) =>
+      FloatTensor._(data, [data.length], [1], 0);
+
   factory FloatTensor.fromList(List<double> values) {
     return FloatTensor._(Float32List.fromList(values), [values.length], [1], 0);
   }

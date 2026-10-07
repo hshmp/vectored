@@ -444,6 +444,12 @@ class StringSeries extends Series<String> {
 
   StringSeries._(super.name, this._text, {super.nulls});
 
+  /// Wraps packed [text] without re-encoding it.
+  StringSeries.fromText(super.name, TextSeries text, {super.nulls})
+      : _text = text {
+    _checkNulls();
+  }
+
   @override
   int get length => _text.length;
 
