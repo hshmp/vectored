@@ -1,0 +1,375 @@
+part of 'data_frame.dart';
+
+/// A sorted index over one column, kept up to date as the frame changes.
+///
+/// Created by [DataFrame.index]. Ordered questions such as the lowest or
+/// highest rows, a value range, or the whole column in order are answered
+/// from the index without sorting the frame again, and every answer is a
+/// zero-copy [DataFrameView].
+///
+/// ```dart
+/// final byPrice = frame.index(price);
+/// byPrice.highest(10);        // the 10 most expensive rows
+/// byPrice.between(5.0, 20.0); // every row priced 5 to 20, in order
+/// ```
+///
+/// The index works like a log-structured merge tree: a large sorted main run
+/// plus a small sorted run for newly added rows, folded together once the
+/// small run grows. Deleted rows are skipped when read and purged in bulk.
+/// Rows without a value are not indexed.
+final class SortedIndex<T> {
+  final DataFrame _frame;
+
+  /// The indexed column.
+  final Column<T> column;
+
+  _Run _main = _Run();
+  _Run _fresh = _Run();
+  bool _freshSorted = true;
+  int _layout = -1;
+  int _deletedBaseline = 0;
+
+  SortedIndex._(this._frame, this.column);
+
+  /// Every indexed row in order, smallest first unless [descending].
+  DataFrameView ordered({bool descending = false}) {
+    _refresh();
+    return _view(_walk(0, _main.length, 0, _fresh.length, descending, null));
+  }
+
+  /// The [count] rows with the smallest values, smallest first.
+  DataFrameView lowest(int count) {
+    RangeError.checkNotNegative(count, 'count');
+    _refresh();
+    return _view(_walk(0, _main.length, 0, _fresh.length, false, count));
+  }
+
+  /// The [count] rows with the largest values, largest first.
+  DataFrameView highest(int count) {
+    RangeError.checkNotNegative(count, 'count');
+    _refresh();
+    return _view(_walk(0, _main.length, 0, _fresh.length, true, count));
+  }
+
+  /// Every row whose value lies from [low] to [high] inclusive, in order.
+  ///
+  /// Found by binary search, so the cost depends on how many rows match,
+  /// not on the size of the frame.
+  DataFrameView between(T low, T high) {
+    if (low == null || high == null) {
+      throw ArgumentError('between needs two values; nulls are not indexed');
+    }
+    _refresh();
+    final lowKey = _probe(low);
+    final highKey = _probe(high);
+    return _view(_walk(
+      _bound(_main, lowKey, false),
+      _bound(_main, highKey, true),
+      _bound(_fresh, lowKey, false),
+      _bound(_fresh, highKey, true),
+      false,
+      null,
+    ));
+  }
+
+  // maintenance
+
+  /// Brings the index up to date with the frame before a query.
+  void _refresh() {
+    _frame._flushPending();
+    if (_layout != _frame._layout) {
+      _rebuild();
+      return;
+    }
+    if (!_freshSorted) {
+      _fresh = _fresh.sorted(this);
+      _freshSorted = true;
+    }
+    final threshold = _main.length >> 3;
+    if (_fresh.length > (threshold < 256 ? 256 : threshold)) {
+      _main = _Run.merge(_main, _fresh, this);
+      _fresh = _Run();
+    }
+    final deletes = _frame._deletedCount - _deletedBaseline;
+    if (deletes > 64 && deletes * 4 > _main.length + _fresh.length) {
+      _main = _main.withoutDeleted(_frame);
+      _fresh = _fresh.withoutDeleted(_frame);
+      _deletedBaseline = _frame._deletedCount;
+    }
+  }
+
+  /// Indexes every live row from scratch.
+  void _rebuild() {
+    _frame._flushPending();
+    final run = _Run();
+    for (final chunk in _frame._chunks) {
+      run.addChunk(chunk, column, _frame._deleted[chunk.id]);
+    }
+    _main = run.sorted(this);
+    _fresh = _Run();
+    _freshSorted = true;
+    _layout = _frame._layout;
+    _deletedBaseline = _frame._deletedCount;
+  }
+
+  /// Notes a chunk the frame just added.
+  void _onChunkAdded(_FrameSegment chunk) {
+    if (_layout != _frame._layout) return;
+    _fresh.addChunk(chunk, column, null);
+    _freshSorted = false;
+  }
+
+  // ordering
+
+  /// Orders entry [i] of run [a] against entry [j] of run [b].
+  int _compare(_Run a, int i, _Run b, int j) {
+    final keyA = a.keys[i];
+    final keyB = b.keys[j];
+    if (keyA != keyB) return keyA < keyB ? -1 : 1;
+    if (column.kind != ColumnKind.strings) return 0;
+    final (textA, rowA) = _text(a, i);
+    final (textB, rowB) = _text(b, j);
+    return _compareBytes(
+        textA.bytes,
+        textA.offsets[rowA],
+        textA.offsets[rowA + 1],
+        textB.bytes,
+        textB.offsets[rowB],
+        textB.offsets[rowB + 1]);
+  }
+
+  (TextSeries, int) _text(_Run run, int i) {
+    final segment = _frame._segment(run.segments[i]);
+    return ((segment.columns[column.name] as StringSeries).text, run.rows[i]);
+  }
+
+  /// A query value as a key, plus its bytes for text tie-breaks.
+  (int, Uint8List?) _probe(Object value) {
+    final key = _KeyCodec.of(column.kind, value);
+    return (
+      key,
+      column.kind == ColumnKind.strings ? utf8.encode(value as String) : null,
+    );
+  }
+
+  /// Returns the first entry of [run] above (when [after]) or at least
+  /// [probe].
+  int _bound(_Run run, (int, Uint8List?) probe, bool after) {
+    final (key, bytes) = probe;
+    var low = 0;
+    var high = run.length;
+    while (low < high) {
+      final middle = (low + high) >> 1;
+      var order =
+          run.keys[middle] < key ? -1 : (run.keys[middle] > key ? 1 : 0);
+      if (order == 0 && bytes != null) {
+        final (text, row) = _text(run, middle);
+        order = _compareBytes(text.bytes, text.offsets[row],
+            text.offsets[row + 1], bytes, 0, bytes.length);
+      }
+      if (order < 0 || (after && order == 0)) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low;
+  }
+
+  /// Merges main entries `[mainStart, mainEnd)` with fresh entries
+  /// `[freshStart, freshEnd)` in order, skipping deleted rows.
+  ///
+  /// Rows with equal values always come out in the order they were added,
+  /// in both directions, matching [DataFrame.sort].
+  List<_RowPointer> _walk(int mainStart, int mainEnd, int freshStart,
+      int freshEnd, bool descending, int? limit) {
+    final out = <_RowPointer>[];
+    bool full() => limit != null && out.length >= limit;
+
+    void emit(_Run run, int at) {
+      if (full()) return;
+      final segmentId = run.segments[at];
+      final row = run.rows[at];
+      final deleted = _frame._deleted[segmentId];
+      if (deleted != null && deleted[row]) return;
+      out.add(_RowPointer(_frame._segment(segmentId), row));
+    }
+
+    if (!descending) {
+      var m = mainStart;
+      var f = freshStart;
+      while (!full() && (m < mainEnd || f < freshEnd)) {
+        // main entries are older, so they go first on a tie
+        if (f >= freshEnd ||
+            (m < mainEnd && _compare(_main, m, _fresh, f) <= 0)) {
+          emit(_main, m++);
+        } else {
+          emit(_fresh, f++);
+        }
+      }
+      return out;
+    }
+
+    // largest first, one block of equal values at a time; each block is
+    // replayed forwards so ties keep their insertion order
+    var m = mainEnd - 1;
+    var f = freshEnd - 1;
+    while (!full() && (m >= mainStart || f >= freshStart)) {
+      final fromMain = f < freshStart ||
+          (m >= mainStart && _compare(_main, m, _fresh, f) >= 0);
+      final (run, at) = fromMain ? (_main, m) : (_fresh, f);
+      var mainBlock = m;
+      while (
+          mainBlock >= mainStart && _compare(_main, mainBlock, run, at) == 0) {
+        mainBlock--;
+      }
+      var freshBlock = f;
+      while (freshBlock >= freshStart &&
+          _compare(_fresh, freshBlock, run, at) == 0) {
+        freshBlock--;
+      }
+      for (var i = mainBlock + 1; i <= m; i++) {
+        emit(_main, i);
+      }
+      for (var i = freshBlock + 1; i <= f; i++) {
+        emit(_fresh, i);
+      }
+      m = mainBlock;
+      f = freshBlock;
+    }
+    return out;
+  }
+
+  DataFrameView _view(List<_RowPointer> rows) =>
+      DataFrameView._(_frame, _frame._schema, rows);
+}
+
+/// Index entries in parallel arrays: sort key, segment id and row.
+final class _Run {
+  Int64List keys;
+  Int32List segments;
+  Int32List rows;
+  int length;
+
+  _Run()
+      : keys = Int64List(0),
+        segments = Int32List(0),
+        rows = Int32List(0),
+        length = 0;
+
+  _Run._(this.keys, this.segments, this.rows, this.length);
+
+  /// Appends the live, non-null rows of [chunk].
+  void addChunk(_FrameSegment chunk, Column<Object?> column, Bitset? deleted) {
+    final series = chunk.columns[column.name]!;
+    final nulls = series.nulls;
+    final chunkKeys = _chunkKeys(series);
+    _reserve(length + chunk.length);
+    for (var row = 0; row < chunk.length; row++) {
+      if (deleted != null && deleted[row]) continue;
+      if (nulls != null && nulls[row]) continue;
+      keys[length] = chunkKeys[row];
+      segments[length] = chunk.id;
+      rows[length] = row;
+      length++;
+    }
+  }
+
+  void _reserve(int size) {
+    if (keys.length >= size) return;
+    var capacity = keys.isEmpty ? 64 : keys.length;
+    while (capacity < size) {
+      capacity *= 2;
+    }
+    keys = Int64List(capacity)..setRange(0, length, keys);
+    segments = Int32List(capacity)..setRange(0, length, segments);
+    rows = Int32List(capacity)..setRange(0, length, rows);
+  }
+
+  /// Returns these entries in index order.
+  _Run sorted(SortedIndex<Object?> index) {
+    final identity = Int32List(length);
+    for (var i = 0; i < length; i++) {
+      identity[i] = i;
+    }
+    final view = Int64List.sublistView(keys, 0, length);
+    if (index.column.kind != ColumnKind.strings) {
+      return _permuted(_radixSort(identity, view));
+    }
+
+    // text: resolve each entry's chunk once, then radix-sort byte slices
+    final texts = <TextSeries>[];
+    final textIndex = <int, int>{};
+    final textOf = Int32List(length);
+    for (var i = 0; i < length; i++) {
+      textOf[i] = textIndex.putIfAbsent(segments[i], () {
+        final segment = index._frame._segment(segments[i]);
+        texts.add((segment.columns[index.column.name] as StringSeries).text);
+        return texts.length - 1;
+      });
+    }
+    final refiner = _TextRefiner(
+        texts, textOf, Int32List.sublistView(rows, 0, length),
+        descending: false);
+    return _permuted(refiner.sort(identity, view, null));
+  }
+
+  _Run _permuted(Int32List order) {
+    final out = _Run._(Int64List(order.length), Int32List(order.length),
+        Int32List(order.length), order.length);
+    for (var i = 0; i < order.length; i++) {
+      final from = order[i];
+      out.keys[i] = keys[from];
+      out.segments[i] = segments[from];
+      out.rows[i] = rows[from];
+    }
+    return out;
+  }
+
+  /// Merges two sorted runs into one.
+  static _Run merge(_Run a, _Run b, SortedIndex<Object?> index) {
+    final out = _Run._(
+        Int64List(a.length + b.length),
+        Int32List(a.length + b.length),
+        Int32List(a.length + b.length),
+        a.length + b.length);
+    var i = 0;
+    var j = 0;
+    var at = 0;
+    void take(_Run run, int from) {
+      out.keys[at] = run.keys[from];
+      out.segments[at] = run.segments[from];
+      out.rows[at] = run.rows[from];
+      at++;
+    }
+
+    while (i < a.length && j < b.length) {
+      if (index._compare(a, i, b, j) <= 0) {
+        take(a, i++);
+      } else {
+        take(b, j++);
+      }
+    }
+    while (i < a.length) {
+      take(a, i++);
+    }
+    while (j < b.length) {
+      take(b, j++);
+    }
+    return out;
+  }
+
+  /// Returns these entries without rows the [frame] has deleted.
+  _Run withoutDeleted(DataFrame frame) {
+    final out = _Run().._reserve(length);
+    for (var i = 0; i < length; i++) {
+      final deleted = frame._deleted[segments[i]];
+      if (deleted != null && deleted[rows[i]]) continue;
+      out.keys[out.length] = keys[i];
+      out.segments[out.length] = segments[i];
+      out.rows[out.length] = rows[i];
+      out.length++;
+    }
+    return out;
+  }
+}

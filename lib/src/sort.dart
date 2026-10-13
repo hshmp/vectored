@@ -1,0 +1,774 @@
+part of 'data_frame.dart';
+
+/// One column to sort by, with its direction and where nulls go.
+///
+/// Build one from a column handle:
+///
+/// ```dart
+/// frame.sort([price.desc, name.asc]);
+/// frame.sort([email.asc.nullsFirst]);
+/// ```
+final class SortKey {
+  /// The column to sort by.
+  final Column<Object?> column;
+
+  /// Whether larger values come first.
+  final bool descending;
+
+  /// Whether rows without a value come before the others.
+  final bool placesNullsFirst;
+
+  const SortKey._(this.column, this.descending, this.placesNullsFirst);
+
+  /// The same key, with rows that hold no value placed first.
+  SortKey get nullsFirst => SortKey._(column, descending, true);
+
+  @override
+  String toString() => '${column.name} ${descending ? 'desc' : 'asc'}'
+      '${placesNullsFirst ? ' nulls first' : ''}';
+}
+
+// order-preserving 64-bit keys
+
+const int _signBit = 1 << 63;
+
+/// Turns a value into a 64-bit int whose signed order matches the value
+/// order, so every column type sorts with the same integer code.
+///
+/// Whole numbers map to themselves. Decimals use their IEEE bits with the
+/// magnitude bits flipped for negatives; `-0.0` sorts with `0.0` and NaN
+/// sorts after infinity. Text uses its first 8 UTF-8 bytes, big-endian,
+/// and needs a full byte comparison when two prefixes tie.
+final class _KeyCodec {
+  static final ByteData _scratch = ByteData(8);
+
+  static int ofDouble(double value) {
+    if (value == 0) value = 0.0;
+    // positive quiet NaN; double.nan may carry the sign bit
+    if (value.isNaN) return _nanKey;
+    _scratch.setFloat64(0, value);
+    final bits = _scratch.getInt64(0);
+    return bits >= 0 ? bits : bits ^ 0x7FFFFFFFFFFFFFFF;
+  }
+
+  static int ofBytes(Uint8List bytes, int start, int end) {
+    var key = 0;
+    for (var i = 0; i < 8; i++) {
+      key = (key << 8) | (start + i < end ? bytes[start + i] : 0);
+    }
+    // unsigned byte order to signed int order
+    return key ^ _signBit;
+  }
+
+  /// Returns the key of [value] stored in a column of [kind].
+  static int of(ColumnKind kind, Object value) => switch (kind) {
+        ColumnKind.ints || ColumnKind.longs => value as int,
+        ColumnKind.floats => ofDouble(_toFloat32(value as double)),
+        ColumnKind.doubles => ofDouble(value as double),
+        ColumnKind.bools => (value as bool) ? 1 : 0,
+        ColumnKind.strings => () {
+            final bytes = utf8.encode(value as String);
+            return ofBytes(bytes, 0, bytes.length);
+          }(),
+      };
+}
+
+/// Compares two UTF-8 byte ranges in byte order, shorter first on a tie.
+int _compareBytes(
+    Uint8List a, int aStart, int aEnd, Uint8List b, int bStart, int bEnd) {
+  final aLength = aEnd - aStart;
+  final bLength = bEnd - bStart;
+  final shared = aLength < bLength ? aLength : bLength;
+  for (var i = 0; i < shared; i++) {
+    final difference = a[aStart + i] - b[bStart + i];
+    if (difference != 0) return difference;
+  }
+  return aLength - bLength;
+}
+
+/// The live rows of a frame, numbered 0 to [length] - 1.
+final class _RowSet {
+  final List<_FrameSegment> chunks;
+  final Int32List chunkOf;
+  final Int32List rowOf;
+
+  // rows of chunk c are numbered up to chunkEnds[c], exclusive
+  final Int32List chunkEnds;
+
+  _RowSet._(this.chunks, this.chunkOf, this.rowOf, this.chunkEnds);
+
+  factory _RowSet.live(DataFrame frame) {
+    frame._flushPending();
+    final chunks = frame._chunks;
+    final total = frame.length;
+    final chunkOf = Int32List(total);
+    final rowOf = Int32List(total);
+    final chunkEnds = Int32List(chunks.length);
+    var at = 0;
+    for (var c = 0; c < chunks.length; c++) {
+      final chunk = chunks[c];
+      final deleted = frame._deleted[chunk.id];
+      for (var row = 0; row < chunk.length; row++) {
+        if (deleted != null && deleted[row]) continue;
+        chunkOf[at] = c;
+        rowOf[at] = row;
+        at++;
+      }
+      chunkEnds[c] = at;
+    }
+    return _RowSet._(List.of(chunks), chunkOf, rowOf, chunkEnds);
+  }
+
+  int get length => chunkOf.length;
+}
+
+/// Returns the order-preserving key of every row of [series], ignoring
+/// nulls. Text keys cover bytes `depth` to `depth + 7` of each row.
+///
+/// One typed loop per storage type; decimals are read as raw bits through
+/// an integer view of the same buffer.
+Int64List _chunkKeys(Series<Object?> series, {int depth = 0}) {
+  final keys = Int64List(series.length);
+  switch (series) {
+    case IntSeries(:final tensor):
+      final data = tensor.buffer;
+      final offset = tensor.offset;
+      for (var i = 0; i < keys.length; i++) {
+        keys[i] = data[offset + i];
+      }
+    case LongSeries(:final tensor):
+      final data = tensor.buffer;
+      final offset = tensor.offset;
+      for (var i = 0; i < keys.length; i++) {
+        keys[i] = data[offset + i];
+      }
+    case DoubleSeries(:final tensor):
+      final data = tensor.buffer;
+      final offset = tensor.offset;
+      final bits =
+          data.buffer.asInt64List(data.offsetInBytes + offset * 8, keys.length);
+      for (var i = 0; i < keys.length; i++) {
+        final value = data[offset + i];
+        if (value == 0) continue; // 0.0 and -0.0 share key 0
+        if (value.isNaN) {
+          keys[i] = _nanKey;
+          continue;
+        }
+        final b = bits[i];
+        keys[i] = b >= 0 ? b : b ^ 0x7FFFFFFFFFFFFFFF;
+      }
+    case FloatSeries(:final tensor):
+      final data = tensor.buffer;
+      final offset = tensor.offset;
+      for (var i = 0; i < keys.length; i++) {
+        keys[i] = _KeyCodec.ofDouble(data[offset + i]);
+      }
+    case BoolSeries(:final values):
+      for (var i = 0; i < keys.length; i++) {
+        if (values[i]) keys[i] = 1;
+      }
+    case StringSeries(:final text):
+      final bytes = text.bytes;
+      final offsets = text.offsets;
+      for (var i = 0; i < keys.length; i++) {
+        keys[i] = _KeyCodec.ofBytes(bytes, offsets[i] + depth, offsets[i + 1]);
+      }
+    case ObjectSeries():
+      throw StateError('Cannot sort object columns');
+  }
+  return keys;
+}
+
+const int _nanKey = 0x7FF8000000000000;
+
+/// One sort key's normalized values over a [_RowSet].
+final class _SortColumn {
+  final SortKey key;
+  final Int64List keys;
+  final Bitset? nulls;
+
+  // text tie-breaks
+  final List<TextSeries>? _texts;
+  final _RowSet _rows;
+
+  _SortColumn._(this.key, this.keys, this.nulls, this._texts, this._rows);
+
+  factory _SortColumn.of(SortKey key, _RowSet rows) {
+    final name = key.column.name;
+    final keys = Int64List(rows.length);
+    Bitset? nulls;
+    final isText = key.column.kind == ColumnKind.strings;
+    final texts = isText ? <TextSeries>[] : null;
+    var at = 0;
+    for (var c = 0; c < rows.chunks.length; c++) {
+      final series = rows.chunks[c].columns[name]!;
+      if (texts != null) texts.add((series as StringSeries).text);
+      final end = rows.chunkEnds[c];
+      if (at == end) continue;
+      final chunkKeys = _chunkKeys(series);
+      final seriesNulls = series.nulls;
+      for (; at < end; at++) {
+        final row = rows.rowOf[at];
+        if (seriesNulls != null && seriesNulls[row]) {
+          (nulls ??= Bitset(rows.length)).set(at);
+          continue;
+        }
+        // ~x reverses signed order
+        keys[at] = key.descending ? ~chunkKeys[row] : chunkKeys[row];
+      }
+    }
+    return _SortColumn._(key, keys, nulls, texts, rows);
+  }
+
+  bool get isText => _texts != null;
+
+  /// Orders rows [a] and [b] by this key alone.
+  int compare(int a, int b) {
+    final nulls = this.nulls;
+    if (nulls != null) {
+      final aNull = nulls[a];
+      final bNull = nulls[b];
+      if (aNull || bNull) {
+        if (aNull && bNull) return 0;
+        return aNull == key.placesNullsFirst ? -1 : 1;
+      }
+    }
+    final keyA = keys[a];
+    final keyB = keys[b];
+    if (keyA != keyB) return keyA < keyB ? -1 : 1;
+    final texts = _texts;
+    if (texts == null) return 0;
+    final order = _compareText(a, b);
+    return key.descending ? -order : order;
+  }
+
+  /// Sorts [order] by this text key; see [_TextRefiner.sort].
+  Int32List sortText(Int32List order) {
+    final nulls = this.nulls;
+    var sorted = _TextRefiner(_texts!, _rows.chunkOf, _rows.rowOf,
+            descending: key.descending)
+        .sort(order, keys, nulls);
+    if (nulls != null) {
+      sorted = _partitionNulls(sorted, nulls, key.placesNullsFirst);
+    }
+    return sorted;
+  }
+
+  late final _TextRefiner _ascendingText =
+      _TextRefiner(_texts!, _rows.chunkOf, _rows.rowOf, descending: false);
+
+  int _compareText(int a, int b) => _ascendingText.compare(a, b);
+}
+
+/// Sorts entries by text with a byte-wise MSD radix sort.
+///
+/// Entry `i` is row `rowOf[i]` of `texts[textOf[i]]`. Plain arrays only, so
+/// the same code serves frame sorts and index builds.
+final class _TextRefiner {
+  final List<TextSeries> texts;
+  final Int32List textOf;
+  final Int32List rowOf;
+  final bool descending;
+
+  _TextRefiner(this.texts, this.textOf, this.rowOf, {required this.descending});
+
+  /// Orders entries [a] and [b] by their full bytes.
+  int compare(int a, int b) {
+    final textA = texts[textOf[a]];
+    final textB = texts[textOf[b]];
+    final rowA = rowOf[a];
+    final rowB = rowOf[b];
+    final order = _compareBytes(
+      textA.bytes,
+      textA.offsets[rowA],
+      textA.offsets[rowA + 1],
+      textB.bytes,
+      textB.offsets[rowB],
+      textB.offsets[rowB + 1],
+    );
+    return descending ? -order : order;
+  }
+
+  /// Sorts [order] by text, stably.
+  ///
+  /// The first pass radix-sorts by [prefixes] (bytes 0 to 7, already
+  /// reversed when descending); each run that still ties is re-sorted by
+  /// the next 8 bytes, until runs are settled. Entries in [skip] are left
+  /// unrefined. Only ties deeper than 64 bytes fall back to comparisons.
+  Int32List sort(Int32List order, Int64List prefixes, Bitset? skip) {
+    final sorted = _radixSort(order, prefixes);
+    var start = 0;
+    while (start < sorted.length) {
+      final first = sorted[start];
+      final skipped = skip != null && skip[first];
+      var end = start + 1;
+      while (end < sorted.length &&
+          prefixes[sorted[end]] == prefixes[first] &&
+          (skip != null && skip[sorted[end]]) == skipped) {
+        end++;
+      }
+      if (!skipped && end - start > 1) _refine(sorted, start, end, 8);
+      start = end;
+    }
+    return sorted;
+  }
+
+  /// Re-sorts `order[start, end)`, whose entries tie on bytes before
+  /// [depth].
+  void _refine(Int32List order, int start, int end, int depth) {
+    if (depth > 64) {
+      // deep ties are rare; finish them with comparisons
+      final run = _mergeSort(Int32List.sublistView(order, start, end), compare);
+      order.setRange(start, end, run);
+      return;
+    }
+    final count = end - start;
+    final runKeys = Int64List(count);
+    final local = Int32List(count);
+    var anyLonger = false;
+    for (var i = 0; i < count; i++) {
+      final entry = order[start + i];
+      final text = texts[textOf[entry]];
+      final row = rowOf[entry];
+      final from = text.offsets[row] + depth;
+      final to = text.offsets[row + 1];
+      if (to > from) anyLonger = true;
+      final next = _KeyCodec.ofBytes(text.bytes, from, to);
+      runKeys[i] = descending ? ~next : next;
+      local[i] = i;
+    }
+    if (!anyLonger) return; // every entry ended here; they are equal
+    final settled = _radixSort(local, runKeys);
+    final entries =
+        Int32List.fromList(Int32List.sublistView(order, start, end));
+    for (var i = 0; i < count; i++) {
+      order[start + i] = entries[settled[i]];
+    }
+    var runStart = 0;
+    while (runStart < count) {
+      var runEnd = runStart + 1;
+      while (runEnd < count &&
+          runKeys[settled[runEnd]] == runKeys[settled[runStart]]) {
+        runEnd++;
+      }
+      if (runEnd - runStart > 1) {
+        _refine(order, start + runStart, start + runEnd, depth + 8);
+      }
+      runStart = runEnd;
+    }
+  }
+}
+
+/// Returns the row order that sorts [rows] by [keys], stably.
+///
+/// Keys are applied least significant first. Number and flag keys use an
+/// LSD radix sort on their 64-bit keys; text keys use an MSD radix sort
+/// over 8-byte slices. Both are stable, so earlier keys win and equal rows
+/// keep their original order.
+Int32List _sortedOrder(List<_SortColumn> keys, int length) {
+  var order = Int32List(length);
+  for (var i = 0; i < length; i++) {
+    order[i] = i;
+  }
+  for (final key in keys.reversed) {
+    if (key.isText) {
+      order = key.sortText(order);
+    } else {
+      order = _radixSort(order, key.keys);
+      final nulls = key.nulls;
+      if (nulls != null) {
+        order = _partitionNulls(order, nulls, key.key.placesNullsFirst);
+      }
+    }
+  }
+  return order;
+}
+
+/// Returns the [count] rows with the smallest [keys], smallest first, ties
+/// in row order. A bounded max-heap on raw keys; no comparator calls.
+Int32List _topByKeys(Int64List keys, int count) {
+  final length = keys.length;
+  if (count >= length) {
+    final all = Int32List(length);
+    for (var i = 0; i < length; i++) {
+      all[i] = i;
+    }
+    return _radixSort(all, keys);
+  }
+  if (count <= 0) return Int32List(0);
+
+  // a row ranks after another on a larger key, or an equal key and later row
+  final heap = Int32List(count);
+  final heapKeys = Int64List(count);
+  var size = 0;
+  bool after(int keyA, int rowA, int keyB, int rowB) =>
+      keyA > keyB || (keyA == keyB && rowA > rowB);
+
+  for (var row = 0; row < length; row++) {
+    final key = keys[row];
+    if (size == count) {
+      if (!after(heapKeys[0], heap[0], key, row)) continue;
+      // replace the worst and sift down
+      var at = 0;
+      while (true) {
+        final left = 2 * at + 1;
+        if (left >= size) break;
+        final right = left + 1;
+        var worst = left;
+        if (right < size &&
+            after(heapKeys[right], heap[right], heapKeys[left], heap[left])) {
+          worst = right;
+        }
+        if (!after(heapKeys[worst], heap[worst], key, row)) break;
+        heap[at] = heap[worst];
+        heapKeys[at] = heapKeys[worst];
+        at = worst;
+      }
+      heap[at] = row;
+      heapKeys[at] = key;
+    } else {
+      var at = size++;
+      while (at > 0) {
+        final parent = (at - 1) >> 1;
+        if (!after(key, row, heapKeys[parent], heap[parent])) break;
+        heap[at] = heap[parent];
+        heapKeys[at] = heapKeys[parent];
+        at = parent;
+      }
+      heap[at] = row;
+      heapKeys[at] = key;
+    }
+  }
+  // heap rows are distinct and ascending row order breaks ties, so a
+  // stable radix sort of the row-ordered survivors gives the final order
+  final rows = Int32List.fromList(heap)..sort();
+  return _radixSort(rows, keys);
+}
+
+/// Stable LSD radix sort of [order] by `keys[order[i]]`, one byte per pass.
+///
+/// Keys are first shifted down by their minimum, which keeps their order
+/// (even when the subtraction wraps) and leaves only the bytes that
+/// actually vary. A column of codes from 0 to 4999 needs two passes, not
+/// eight.
+Int32List _radixSort(Int32List order, Int64List keys) {
+  final length = order.length;
+  if (length < 2) return order;
+
+  var sourceKeys = Int64List(length);
+  var low = keys[order[0]];
+  var high = low;
+  for (var i = 0; i < length; i++) {
+    final key = keys[order[i]];
+    sourceKeys[i] = key;
+    if (key < low) low = key;
+    if (key > high) high = key;
+  }
+  if (low == high) return order;
+
+  // high - low wraps negative only when the spread needs all 64 bits
+  final spread = high - low;
+  final passes = spread > 0 ? (spread.bitLength + 7) >> 3 : 8;
+  for (var i = 0; i < length; i++) {
+    sourceKeys[i] -= low;
+  }
+
+  var source = order;
+  var target = Int32List(length);
+  var targetKeys = Int64List(length);
+  final counts = Int32List(256);
+  for (var pass = 0; pass < passes; pass++) {
+    final shift = pass * 8;
+    counts.fillRange(0, 256, 0);
+    for (var i = 0; i < length; i++) {
+      counts[(sourceKeys[i] >> shift) & 0xFF]++;
+    }
+    var position = 0;
+    for (var b = 0; b < 256; b++) {
+      final count = counts[b];
+      counts[b] = position;
+      position += count;
+    }
+    for (var i = 0; i < length; i++) {
+      final key = sourceKeys[i];
+      final at = counts[(key >> shift) & 0xFF]++;
+      target[at] = source[i];
+      targetKeys[at] = key;
+    }
+    final rows = source;
+    source = target;
+    target = rows;
+    final swapKeys = sourceKeys;
+    sourceKeys = targetKeys;
+    targetKeys = swapKeys;
+  }
+  return source;
+}
+
+/// Moves rows flagged in [nulls] to the front or back, keeping order.
+Int32List _partitionNulls(Int32List order, Bitset nulls, bool first) {
+  final out = Int32List(order.length);
+  var at = 0;
+  for (final pass in first ? const [true, false] : const [false, true]) {
+    for (final row in order) {
+      if (nulls[row] == pass) out[at++] = row;
+    }
+  }
+  return out;
+}
+
+/// Stable bottom-up merge sort of [order] with [compare].
+Int32List _mergeSort(Int32List order, int Function(int a, int b) compare) {
+  final length = order.length;
+  var source = Int32List.fromList(order);
+  var target = Int32List(length);
+
+  // insertion sort small runs, then merge them
+  const run = 32;
+  for (var start = 0; start < length; start += run) {
+    final end = start + run < length ? start + run : length;
+    for (var i = start + 1; i < end; i++) {
+      final value = source[i];
+      var j = i - 1;
+      while (j >= start && compare(source[j], value) > 0) {
+        source[j + 1] = source[j];
+        j--;
+      }
+      source[j + 1] = value;
+    }
+  }
+  for (var width = run; width < length; width *= 2) {
+    for (var start = 0; start < length; start += 2 * width) {
+      final middle = start + width < length ? start + width : length;
+      final end = start + 2 * width < length ? start + 2 * width : length;
+      var left = start;
+      var right = middle;
+      var at = start;
+      while (left < middle && right < end) {
+        target[at++] = compare(source[right], source[left]) < 0
+            ? source[right++]
+            : source[left++];
+      }
+      while (left < middle) {
+        target[at++] = source[left++];
+      }
+      while (right < end) {
+        target[at++] = source[right++];
+      }
+    }
+    final swap = source;
+    source = target;
+    target = swap;
+  }
+  return source;
+}
+
+/// Returns the [count] first rows under [compare], in order, using a
+/// bounded heap instead of a full sort.
+Int32List _topRows(int length, int count, int Function(int a, int b) compare) {
+  if (count <= 0) return Int32List(0);
+  if (count >= length) {
+    final all = Int32List(length);
+    for (var i = 0; i < length; i++) {
+      all[i] = i;
+    }
+    return _mergeSort(all, compare);
+  }
+
+  // max-heap of the best rows so far; ties keep the earlier row
+  int order(int a, int b) {
+    final result = compare(a, b);
+    return result != 0 ? result : a - b;
+  }
+
+  final heap = Int32List(count);
+  var size = 0;
+
+  void siftUp(int at) {
+    while (at > 0) {
+      final parent = (at - 1) >> 1;
+      if (order(heap[at], heap[parent]) <= 0) return;
+      final swap = heap[at];
+      heap[at] = heap[parent];
+      heap[parent] = swap;
+      at = parent;
+    }
+  }
+
+  void siftDown(int at) {
+    while (true) {
+      final left = 2 * at + 1;
+      if (left >= size) return;
+      final right = left + 1;
+      var largest = left;
+      if (right < size && order(heap[right], heap[left]) > 0) largest = right;
+      if (order(heap[largest], heap[at]) <= 0) return;
+      final swap = heap[at];
+      heap[at] = heap[largest];
+      heap[largest] = swap;
+      at = largest;
+    }
+  }
+
+  for (var row = 0; row < length; row++) {
+    if (size < count) {
+      heap[size++] = row;
+      siftUp(size - 1);
+    } else if (order(row, heap[0]) < 0) {
+      heap[0] = row;
+      siftDown(0);
+    }
+  }
+  return _mergeSort(heap, order);
+}
+
+/// Copies rows of one column from many source chunks in any order.
+///
+/// The typed source arrays are collected once, so each output chunk is a
+/// single loop of direct loads.
+sealed class _Gatherer {
+  final String name;
+  final List<Bitset?> _nulls;
+  final bool _anyNulls;
+
+  _Gatherer(this.name, List<Series<Object?>> sources)
+      : _nulls = [for (final source in sources) source.nulls],
+        _anyNulls = sources.any((source) => source.nulls != null);
+
+  factory _Gatherer.of(Column<Object?> column, List<Series<Object?>> sources) =>
+      switch (column.kind) {
+        ColumnKind.ints => _IntGatherer(column.name, sources),
+        ColumnKind.longs => _LongGatherer(column.name, sources),
+        ColumnKind.floats => _FloatGatherer(column.name, sources),
+        ColumnKind.doubles => _DoubleGatherer(column.name, sources),
+        ColumnKind.strings => _TextGatherer(column.name, sources),
+        ColumnKind.bools => _FlagGatherer(column.name, sources),
+      };
+
+  /// Returns a series whose row `i` is row `rowOf[i]` of source
+  /// `sourceOf[i]`.
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf);
+
+  Bitset? _gatherNulls(Int32List sourceOf, Int32List rowOf) {
+    if (!_anyNulls) return null;
+    final out = Bitset(sourceOf.length);
+    for (var i = 0; i < sourceOf.length; i++) {
+      final nulls = _nulls[sourceOf[i]];
+      if (nulls != null && nulls[rowOf[i]]) out.set(i);
+    }
+    return out;
+  }
+}
+
+final class _IntGatherer extends _Gatherer {
+  final List<Int32List> _data;
+  final Int32List _offsets;
+
+  _IntGatherer(super.name, super.sources)
+      : _data = [for (final s in sources) (s as IntSeries).tensor.buffer],
+        _offsets = Int32List.fromList(
+            [for (final s in sources) (s as IntSeries).tensor.offset]);
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
+    final out = Int32List(sourceOf.length);
+    for (var i = 0; i < out.length; i++) {
+      final source = sourceOf[i];
+      out[i] = _data[source][_offsets[source] + rowOf[i]];
+    }
+    return IntSeries(name, IntTensor.wrap(out),
+        nulls: _gatherNulls(sourceOf, rowOf));
+  }
+}
+
+final class _LongGatherer extends _Gatherer {
+  final List<Int64List> _data;
+  final Int32List _offsets;
+
+  _LongGatherer(super.name, super.sources)
+      : _data = [for (final s in sources) (s as LongSeries).tensor.buffer],
+        _offsets = Int32List.fromList(
+            [for (final s in sources) (s as LongSeries).tensor.offset]);
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
+    final out = Int64List(sourceOf.length);
+    for (var i = 0; i < out.length; i++) {
+      final source = sourceOf[i];
+      out[i] = _data[source][_offsets[source] + rowOf[i]];
+    }
+    return LongSeries(name, LongTensor.wrap(out),
+        nulls: _gatherNulls(sourceOf, rowOf));
+  }
+}
+
+final class _FloatGatherer extends _Gatherer {
+  final List<Float32List> _data;
+  final Int32List _offsets;
+
+  _FloatGatherer(super.name, super.sources)
+      : _data = [for (final s in sources) (s as FloatSeries).tensor.buffer],
+        _offsets = Int32List.fromList(
+            [for (final s in sources) (s as FloatSeries).tensor.offset]);
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
+    final out = Float32List(sourceOf.length);
+    for (var i = 0; i < out.length; i++) {
+      final source = sourceOf[i];
+      out[i] = _data[source][_offsets[source] + rowOf[i]];
+    }
+    return FloatSeries(name, FloatTensor.wrap(out),
+        nulls: _gatherNulls(sourceOf, rowOf));
+  }
+}
+
+final class _DoubleGatherer extends _Gatherer {
+  final List<Float64List> _data;
+  final Int32List _offsets;
+
+  _DoubleGatherer(super.name, super.sources)
+      : _data = [for (final s in sources) (s as DoubleSeries).tensor.buffer],
+        _offsets = Int32List.fromList(
+            [for (final s in sources) (s as DoubleSeries).tensor.offset]);
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
+    final out = Float64List(sourceOf.length);
+    for (var i = 0; i < out.length; i++) {
+      final source = sourceOf[i];
+      out[i] = _data[source][_offsets[source] + rowOf[i]];
+    }
+    return DoubleSeries(name, DoubleTensor.wrap(out),
+        nulls: _gatherNulls(sourceOf, rowOf));
+  }
+}
+
+final class _TextGatherer extends _Gatherer {
+  final List<TextSeries> _texts;
+
+  _TextGatherer(super.name, super.sources)
+      : _texts = [for (final s in sources) (s as StringSeries).text];
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) =>
+      StringSeries.fromText(
+          name, TextSeries.gatherRows(name, _texts, sourceOf, rowOf),
+          nulls: _gatherNulls(sourceOf, rowOf));
+}
+
+final class _FlagGatherer extends _Gatherer {
+  final List<Bitset> _flags;
+
+  _FlagGatherer(super.name, super.sources)
+      : _flags = [for (final s in sources) (s as BoolSeries).values];
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
+    final out = Bitset(sourceOf.length);
+    for (var i = 0; i < sourceOf.length; i++) {
+      if (_flags[sourceOf[i]][rowOf[i]]) out.set(i);
+    }
+    return BoolSeries(name, out, nulls: _gatherNulls(sourceOf, rowOf));
+  }
+}

@@ -12,7 +12,9 @@ import 'text_series.dart';
 
 part 'condition.dart';
 part 'group_by.dart';
+part 'index.dart';
 part 'schema.dart';
+part 'sort.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
 ///
@@ -33,7 +35,16 @@ class DataFrame {
 
   final Map<String, _NumericStats> _numericStats;
   final Set<String> _uncacheableColumns;
+
+  // numeric columns whose running totals are kept current
+  final Set<String> _tracked;
   final bool _aggregateCaching;
+
+  final List<SortedIndex<Object?>> _indexes = [];
+
+  // bumped when chunks are rebuilt, so indexes know to start over
+  int _layout = 0;
+  Map<int, _FrameSegment>? _segmentsById;
 
   // rows stored in chunks, excluding the pending buffer
   int _storedRows;
@@ -52,6 +63,7 @@ class DataFrame {
     this._deleted,
     this._numericStats,
     this._uncacheableColumns,
+    this._tracked,
     this._aggregateCaching,
   )   : _builders = [
           for (final column in _schema) _ColumnBuilder.of(column, _chunkSize),
@@ -62,23 +74,43 @@ class DataFrame {
 
   /// Creates an empty frame with the given typed [columns].
   ///
+  /// Every numeric column keeps running totals for instant [sum], [mean],
+  /// [min], [max] and [count], unless you list only some of them in
+  /// [tracked]. Untracked columns are summed by scanning when asked, and
+  /// skip the small bookkeeping cost on every edit.
+  ///
   /// ```dart
   /// final people = DataFrame([Column.ints('age'), Column.strings('name')]);
   /// ```
-  factory DataFrame(List<Column<Object?>> columns, {int chunkSize = 1024}) {
+  factory DataFrame(
+    List<Column<Object?>> columns, {
+    int chunkSize = 1024,
+    Iterable<Column<num?>>? tracked,
+  }) {
     _validateChunkSize(chunkSize);
     final schema = Schema._(columns);
+    final names = <String>{};
+    if (tracked == null) {
+      names.addAll([
+        for (final column in schema)
+          if (column.kind.isNumeric) column.name,
+      ]);
+    } else {
+      for (final column in tracked) {
+        schema._indexOf(column);
+        names.add(column.name);
+      }
+    }
     return DataFrame._(
       schema,
       chunkSize,
       [],
       {},
       {
-        for (final column in schema)
-          if (column.kind.isNumeric)
-            column.name: _NumericStats(trackFrequencies: false),
+        for (final name in names) name: _NumericStats(trackFrequencies: false),
       },
       {},
+      names,
       true,
     );
   }
@@ -91,10 +123,15 @@ class DataFrame {
   ///   name.of(['ada', 'grace']),
   /// ]);
   /// ```
-  factory DataFrame.of(List<ColumnData<Object?>> data, {int chunkSize = 1024}) {
+  factory DataFrame.of(
+    List<ColumnData<Object?>> data, {
+    int chunkSize = 1024,
+    Iterable<Column<num?>>? tracked,
+  }) {
     final frame = DataFrame(
       [for (final entry in data) entry.column],
       chunkSize: chunkSize,
+      tracked: tracked,
     );
     final lengths = {for (final entry in data) entry.values.length};
     if (lengths.length > 1) {
@@ -129,7 +166,7 @@ class DataFrame {
             column.name, 'series', 'Column $column does not allow null');
       }
     }
-    final frame = DataFrame._(schema, chunkSize, [], {}, {}, {}, false);
+    final frame = DataFrame._(schema, chunkSize, [], {}, {}, {}, {}, false);
     frame._addChunk({
       for (final MapEntry(key: column, value: values) in series.entries)
         column.name: values,
@@ -247,8 +284,9 @@ class DataFrame {
 
   /// Adds [column] to every row, filled with [fill].
   ///
+  /// A numeric column keeps running totals unless [track] is false.
   /// Returns the handle so it can be used straight away.
-  Column<T> addColumn<T>(Column<T> column, T fill) {
+  Column<T> addColumn<T>(Column<T> column, T fill, {bool track = true}) {
     _flushPending();
     final schema = Schema._([..._schema, column]);
     for (var i = 0; i < _chunks.length; i++) {
@@ -266,12 +304,9 @@ class DataFrame {
     _schema = schema;
     _builders = [..._builders, _ColumnBuilder.of(column, _chunkSize)];
     _rowBuilder = null;
-    if (column.kind.isNumeric && _aggregateCaching) {
-      _numericStats[column.name] = _NumericStats(trackFrequencies: false);
-      for (final segment in _chunks) {
-        _recordColumnStats(
-            column.name, segment.columns[column.name]!, _deleted[segment.id]);
-      }
+    _segmentsById = null;
+    if (column.kind.isNumeric && _aggregateCaching && track) {
+      _startTracking(column.name);
     }
     return column;
   }
@@ -290,9 +325,174 @@ class DataFrame {
     }
     _builders = [..._builders]..removeAt(index);
     _rowBuilder = null;
+    _segmentsById = null;
+    _numericStats.remove(column.name);
+    _uncacheableColumns.remove(column.name);
+    _tracked.remove(column.name);
+    _indexes.removeWhere((index) => index.column.name == column.name);
+  }
+
+  // tracking
+
+  /// Starts keeping [column]'s running totals current on every edit.
+  ///
+  /// Counts the live rows once now; afterwards [sum], [mean], [min], [max]
+  /// and [count] answer instantly.
+  void track(Column<num?> column) {
+    _schema._indexOf(column);
+    if (!_aggregateCaching) {
+      throw StateError('Frames over shared series cannot track totals');
+    }
+    _flushPending();
+    if (_tracked.contains(column.name)) return;
+    _startTracking(column.name);
+  }
+
+  /// Stops keeping [column]'s running totals; they are computed on demand.
+  void untrack(Column<num?> column) {
+    _schema._indexOf(column);
+    _tracked.remove(column.name);
     _numericStats.remove(column.name);
     _uncacheableColumns.remove(column.name);
   }
+
+  /// Whether [column]'s running totals are kept current.
+  bool isTracked(Column<num?> column) {
+    _schema._indexOf(column);
+    return _tracked.contains(column.name);
+  }
+
+  void _startTracking(String name) {
+    _tracked.add(name);
+    _uncacheableColumns.remove(name);
+    _numericStats[name] = _NumericStats(trackFrequencies: false);
+    for (final segment in _chunks) {
+      _recordColumnStats(name, segment.columns[name]!, _deleted[segment.id]);
+    }
+  }
+
+  // sorting and indexing
+
+  /// Returns a new frame with the rows ordered by [keys].
+  ///
+  /// The first key decides, later keys break ties, and rows that tie on
+  /// every key keep their original order.
+  ///
+  /// ```dart
+  /// frame.sort([price.desc, name.asc]);
+  /// ```
+  DataFrame sort(List<SortKey> keys) {
+    final rows = _sortRows(keys);
+    final columns = [for (final key in keys) _SortColumn.of(key, rows)];
+    return _gatherFrame(rows, _sortedOrder(columns, rows.length),
+        sameRows: true);
+  }
+
+  /// Returns the first [count] rows in the order of [keys].
+  ///
+  /// Much cheaper than sorting everything: a bounded heap keeps only the
+  /// best rows seen so far.
+  ///
+  /// ```dart
+  /// frame.top(10, [price.desc]); // the 10 most expensive rows
+  /// ```
+  DataFrame top(int count, List<SortKey> keys) {
+    RangeError.checkNotNegative(count, 'count');
+    final rows = _sortRows(keys);
+    final columns = [for (final key in keys) _SortColumn.of(key, rows)];
+    // one number key without nulls: heap straight on the raw keys
+    if (columns case [final only] when !only.isText && only.nulls == null) {
+      return _gatherFrame(rows, _topByKeys(only.keys, count), sameRows: false);
+    }
+    final order = _topRows(rows.length, count, (a, b) {
+      for (final column in columns) {
+        final result = column.compare(a, b);
+        if (result != 0) return result;
+      }
+      return 0;
+    });
+    return _gatherFrame(rows, order, sameRows: false);
+  }
+
+  /// Returns a sorted index over [column], kept current as rows are added
+  /// and deleted. Asking again for the same column returns the same index.
+  SortedIndex<T> index<T>(Column<T> column) {
+    _schema._indexOf(column);
+    if (!_aggregateCaching) {
+      throw StateError('Frames over shared series cannot keep indexes');
+    }
+    for (final index in _indexes) {
+      if (index.column == column) return index as SortedIndex<T>;
+    }
+    final index = SortedIndex<T>._(this, column);
+    _indexes.add(index);
+    return index;
+  }
+
+  /// Stops maintaining the index over [column].
+  void dropIndex(Column<Object?> column) {
+    _schema._indexOf(column);
+    _indexes.removeWhere((index) => index.column == column);
+  }
+
+  _RowSet _sortRows(List<SortKey> keys) {
+    if (keys.isEmpty) throw ArgumentError('Sort by at least one column');
+    for (final key in keys) {
+      _schema._indexOf(key.column);
+    }
+    return _RowSet.live(this);
+  }
+
+  /// Copies [rows] into a new frame in [order].
+  ///
+  /// When [sameRows], the result holds exactly this frame's live rows, so
+  /// running totals are copied rather than recounted.
+  DataFrame _gatherFrame(_RowSet rows, Int32List order,
+      {required bool sameRows}) {
+    final chunks = <_FrameSegment>[];
+    // source arrays are looked up once per column, not once per chunk
+    final gatherers = {
+      for (final column in _schema)
+        column.name: _Gatherer.of(column, [
+          for (final chunk in rows.chunks) chunk.columns[column.name]!,
+        ]),
+    };
+    for (var start = 0; start < order.length; start += _chunkSize) {
+      final end =
+          start + _chunkSize < order.length ? start + _chunkSize : order.length;
+      final sourceOf = Int32List(end - start);
+      final rowOf = Int32List(end - start);
+      for (var i = start; i < end; i++) {
+        sourceOf[i - start] = rows.chunkOf[order[i]];
+        rowOf[i - start] = rows.rowOf[order[i]];
+      }
+      chunks.add(_FrameSegment(
+        _SeriesChunk({
+          for (final column in _schema)
+            column.name: gatherers[column.name]!.build(sourceOf, rowOf),
+        }),
+        _newSegmentId(),
+      ));
+    }
+    if (!sameRows) return _fromSelectedChunks(chunks);
+    return DataFrame._(
+      _schema,
+      _chunkSize,
+      chunks,
+      {},
+      {
+        for (final MapEntry(:key, :value) in _numericStats.entries)
+          key: value.copy(),
+      },
+      {..._uncacheableColumns},
+      {..._tracked},
+      _aggregateCaching,
+    );
+  }
+
+  /// Returns the chunk with segment [id].
+  _FrameSegment _segment(int id) =>
+      (_segmentsById ??= {for (final chunk in _chunks) chunk.id: chunk})[id]!;
 
   // querying
 
@@ -408,7 +608,7 @@ class DataFrame {
     final stats = <String, _NumericStats>{};
     final uncacheable = <String>{};
     for (final column in _schema) {
-      if (!column.kind.isNumeric) continue;
+      if (!_tracked.contains(column.name)) continue;
       final columnStats = _NumericStats(trackFrequencies: false);
       final cacheable = chunks.every(
         (chunk) => _addSeriesToStats(columnStats, chunk.columns[column.name]!),
@@ -419,8 +619,8 @@ class DataFrame {
         uncacheable.add(column.name);
       }
     }
-    return DataFrame._(
-        _schema, _chunkSize, chunks, {}, stats, uncacheable, true);
+    return DataFrame._(_schema, _chunkSize, chunks, {}, stats, uncacheable,
+        {..._tracked}, true);
   }
 
   static Series<Object?> _takeSeries(
@@ -498,9 +698,12 @@ class DataFrame {
     final (leftChunks, leftDeletes) = _copySegmentsForConcat(this);
     final (rightChunks, rightDeletes) = _copySegmentsForConcat(other);
     final aggregateCaching = _aggregateCaching && other._aggregateCaching;
+    final tracked =
+        aggregateCaching ? _tracked.intersection(other._tracked) : <String>{};
     final numericStats = <String, _NumericStats>{};
     if (aggregateCaching) {
       for (final column in _schema) {
+        if (!tracked.contains(column.name)) continue;
         final left = _numericStats[column.name];
         final right = other._numericStats[column.name];
         if (left != null && right != null) {
@@ -517,10 +720,10 @@ class DataFrame {
       {
         ..._uncacheableColumns,
         ...other._uncacheableColumns,
-        for (final column in _schema)
-          if (column.kind.isNumeric && !numericStats.containsKey(column.name))
-            column.name,
+        for (final name in tracked)
+          if (!numericStats.containsKey(name)) name,
       },
+      tracked,
       aggregateCaching,
     );
   }
@@ -576,6 +779,8 @@ class DataFrame {
     _deleted.clear();
     _deletedCount = 0;
     _livePrefix = null;
+    _segmentsById = null;
+    _layout++;
   }
 
   /// Copies the [pieces] rows of [column] into one typed series.
@@ -729,6 +934,10 @@ class DataFrame {
     _chunks.add(segment);
     _storedRows += segment.length;
     _livePrefix = null;
+    _segmentsById = null;
+    for (final index in _indexes) {
+      index._onChunkAdded(segment);
+    }
   }
 
   /// Returns the live rows before each chunk, with the total at the end.

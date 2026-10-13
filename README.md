@@ -11,6 +11,10 @@ rebuild the table and never wait for a recount.
 - **Answers that are always ready:** `sum`, `mean`, `min`, `max` and `count`
   are kept current as you edit, so they come back instantly however big the
   table grows.
+- **Live sorted indexes:** ask for the top 10, a price range or the whole
+  table in order at any time, even while rows keep changing. The index stays
+  sorted as you edit, so answers come back in microseconds instead of after a
+  full re-sort.
 - **Mistakes caught before you run:** every column has a declared type, so
   your editor flags a wrong value, a misspelled filter or a text search on a
   number column while you type.
@@ -30,6 +34,7 @@ rebuild the table and never wait for a recount.
 |---|---|---|---|---|
 | Add and delete rows without rebuilding | ✅ | ❌ | ❌ | ❌ |
 | Totals stay current as you edit | ✅ | ❌ | ❌ | ❌ |
+| Sorted indexes stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Column mistakes caught before running | ✅ | ❌ | ❌ | ❌ |
 | Stack tables without copying | ✅ | ❌ | ✅ | ❌ |
 | Group by | ✅ | ✅ | ✅ | ❌ |
@@ -89,6 +94,19 @@ every edit, so they're just as fast with a million rows as with three. After
 lots of deletes, call `people.compact()` now and then to free up memory. It
 only rebuilds the parts of the table that changed.
 
+Every number column keeps instant totals by default. If you append huge
+volumes and only need totals for some columns, list just those:
+
+```dart
+final reading = Column.doubles('reading');
+final sensor = Column.ints('sensor');
+
+final log = DataFrame([sensor, reading], tracked: [reading]);
+```
+
+Untracked columns still answer `sum`, `mean`, `min` and `max`; they work it out
+when you ask. Switch any time with `track` and `untrack`.
+
 ## Filtering
 
 Describe the rows you want, and type `c(name).` to see every option for that
@@ -117,6 +135,47 @@ faster.
 ```dart
 people.view((c) => c(age).gt(30)).sum(age); // 88
 ```
+
+## Sorting
+
+```dart
+people.sort([age.desc]).column(name).toList(); // [barbara, ada, linus]
+people.top(1, [age.asc]).column(name).toList(); // [linus]
+```
+
+Sort by several columns by listing them, most important first, and use
+`.nullsFirst` to put missing values at the top. Rows that tie keep their
+original order. `top` finds the first few rows without sorting the rest.
+
+## Live sorted indexes
+
+An index keeps a column sorted while you edit. Ask for the highest, lowest
+or a range of values at any time and get the answer straight away, with no
+re-sort. It's perfect for leaderboards, price ladders and time ranges.
+
+```dart
+final player = Column.strings('player');
+final points = Column.ints('points');
+
+final board = DataFrame.of([
+  player.of(['ann', 'bo', 'cy']),
+  points.of([30, 75, 50]),
+]);
+
+final leaders = board.index(points);
+leaders.highest(2).column(player).toList(); // [bo, cy]
+
+board.add((row) => row
+  ..set(player, 'di')
+  ..set(points, 90));
+board.deleteRow(1); // bo leaves
+
+leaders.highest(2).column(player).toList(); // [di, cy]
+leaders.between(40, 95).column(player).toList(); // [cy, di]
+```
+
+Results are lightweight views that point at the table's rows, so nothing is
+copied.
 
 ## Grouping
 

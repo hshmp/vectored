@@ -280,6 +280,30 @@ class TextSeries {
     return TextSeries._(name, bytes, offsets);
   }
 
+  /// Builds a series whose row `i` is row `rowOf[i]` of
+  /// `sources[sourceOf[i]]`, copying raw bytes in any order.
+  static TextSeries gatherRows(String name, List<TextSeries> sources,
+      Int32List sourceOf, Int32List rowOf) {
+    final count = sourceOf.length;
+    var byteCount = 0;
+    for (var i = 0; i < count; i++) {
+      byteCount += sources[sourceOf[i]].byteLength(rowOf[i]);
+    }
+    final bytes = Uint8List(byteCount);
+    final offsets = Int32List(count + 1);
+    var at = 0;
+    for (var i = 0; i < count; i++) {
+      final source = sources[sourceOf[i]];
+      final start = source._offsets[rowOf[i]];
+      final end = source._offsets[rowOf[i] + 1];
+      offsets[i] = at;
+      bytes.setRange(at, at + end - start, source._bytes, start);
+      at += end - start;
+    }
+    offsets[count] = at;
+    return TextSeries._(name, bytes, offsets);
+  }
+
   /// Returns a new series containing the rows at [indices].
   TextSeries take(List<int> indices) {
     final offsets = Int32List(indices.length + 1);
