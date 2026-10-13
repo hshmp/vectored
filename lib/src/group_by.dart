@@ -4,6 +4,11 @@ part of 'data_frame.dart';
 ///
 /// Created by [DataFrame.groupBy]. Groups appear in the order their keys are
 /// first seen, and rows whose key is `null` form a group of their own.
+///
+/// Grouping is hash aggregation: each key column turns its values into dense
+/// group ids through a typed hash table (text is hashed from its raw UTF-8
+/// bytes, never decoded), several keys fold into one id, and every
+/// aggregation is a tight loop over typed arrays indexed by group id.
 final class GroupBy {
   final DataFrame _frame;
   final List<Column<Object?>> _keys;
@@ -32,25 +37,28 @@ final class GroupBy {
     );
 
     final frame = _frame.._flushPending();
-    final groups = _GroupIndex(_keys.length);
+    final encoder = _GroupEncoder(_keys);
     final accumulators = [for (final agg in aggs) agg._accumulator()];
-    final keyNames = [for (final key in _keys) key.name];
 
-    for (final chunk in frame._chunks) {
-      final ids = groups.assign(chunk, keyNames, frame._deleted[chunk.id]);
+    for (var c = 0; c < frame._chunks.length; c++) {
+      final chunk = frame._chunks[c];
+      final ids = encoder.encode(chunk, frame._deleted[chunk.id]);
       for (var i = 0; i < aggs.length; i++) {
         final source = aggs[i].source;
         accumulators[i].add(
           source == null ? null : chunk.columns[source.name]!,
           ids,
-          groups.length,
+          encoder.groupCount,
+          c,
         );
       }
     }
 
+    final groups = encoder.groupCount;
     output._load([
-      for (var k = 0; k < _keys.length; k++) groups.keyColumn(k),
-      for (final accumulator in accumulators) accumulator.finish(groups.length),
+      ...encoder.keyColumns(),
+      for (final accumulator in accumulators)
+        accumulator.finish(groups, frame._chunks),
     ]);
     return output;
   }
@@ -84,10 +92,7 @@ final class Agg<T> {
   ///
   /// Whole-number columns sum into a long column, decimals into a double.
   static Agg<num> sum(Column<num?> source, {String? as}) {
-    final kind =
-        source.kind == ColumnKind.ints || source.kind == ColumnKind.longs
-            ? ColumnKind.longs
-            : ColumnKind.doubles;
+    final kind = _isWhole(source.kind) ? ColumnKind.longs : ColumnKind.doubles;
     return Agg._(_AggOp.sum, source,
         Column<num>._(as ?? '${source.name}_sum', kind, false));
   }
@@ -120,183 +125,751 @@ final class Agg<T> {
   static Column<T> _like<T>(Column<T> source, String name) =>
       Column<T>._(name, source.kind, source.isNullable);
 
+  static bool _isWhole(ColumnKind kind) =>
+      kind == ColumnKind.ints || kind == ColumnKind.longs;
+
   _Accumulator _accumulator() => switch (_op) {
         _AggOp.count => _CountAccumulator(),
-        _AggOp.sum => _SumAccumulator(source!,
-            mean: false, decimals: column.kind == ColumnKind.doubles),
-        _AggOp.mean => _SumAccumulator(source!, mean: true, decimals: true),
-        _AggOp.min => _ExtremeAccumulator(source!.name, keepSmaller: true),
-        _AggOp.max => _ExtremeAccumulator(source!.name, keepSmaller: false),
-        _AggOp.first => _PickAccumulator(keepFirst: true),
-        _AggOp.last => _PickAccumulator(keepFirst: false),
+        _AggOp.sum =>
+          _SumAccumulator(whole: _isWhole(source!.kind), mean: false),
+        _AggOp.mean =>
+          _SumAccumulator(whole: _isWhole(source!.kind), mean: true),
+        _AggOp.min || _AggOp.max => source!.kind.isNumeric
+            ? _NumericExtremeAccumulator(
+                whole: _isWhole(source!.kind), keepSmaller: _op == _AggOp.min)
+            : _ExtremeAccumulator(source!.name, keepSmaller: _op == _AggOp.min),
+        _AggOp.first => _PickAccumulator(source!.name, keepFirst: true),
+        _AggOp.last => _PickAccumulator(source!.name, keepFirst: false),
       };
 }
 
-/// Maps key values to dense group ids in first-seen order.
-final class _GroupIndex {
-  final int keyCount;
-  final Map<Object?, int> _ids = {};
-  final List<List<Object?>> _keyValues;
+// group ids
 
-  _GroupIndex(this.keyCount)
-      : _keyValues = [for (var k = 0; k < keyCount; k++) <Object?>[]];
+/// Turns the key columns of each chunk into dense group ids.
+///
+/// One key: its dense value ids are the group ids. Several keys: ids fold
+/// left to right, `(id0, id1)` packed into one int and looked up in a pair
+/// table, so no per-row key object is ever allocated.
+final class _GroupEncoder {
+  final List<Column<Object?>> _keys;
+  final List<_KeyEncoder> _encoders;
+  final List<_IntIdTable> _pairs;
 
-  int get length => _keyValues.first.length;
+  // per key column: component id of each final group, multi-key only
+  final List<List<int>> _groupParts;
 
-  List<Object?> keyColumn(int k) => _keyValues[k];
+  _GroupEncoder(this._keys)
+      : _encoders = [for (final key in _keys) _KeyEncoder.of(key.kind)],
+        _pairs = [for (var k = 1; k < _keys.length; k++) _IntIdTable()],
+        _groupParts = [for (final _ in _keys) <int>[]];
 
-  /// Returns the group id of each physical row in [chunk]; -1 when deleted.
-  Int32List assign(_FrameSegment chunk, List<String> keys, Bitset? deleted) {
-    final columns = [for (final key in keys) chunk.columns[key]!];
+  int get groupCount =>
+      _pairs.isEmpty ? _encoders.first.count : _pairs.last.count;
+
+  /// Returns the group id of every row of [chunk]; -1 for deleted rows.
+  Int32List encode(_FrameSegment chunk, Bitset? deleted) {
+    final parts = [
+      for (var k = 0; k < _keys.length; k++)
+        _encoders[k].encode(chunk.columns[_keys[k].name]!, deleted),
+    ];
+    if (_pairs.isEmpty) return parts.first;
+
     final ids = Int32List(chunk.length);
-    for (var row = 0; row < chunk.length; row++) {
-      if (deleted != null && deleted[row]) {
+    for (var row = 0; row < ids.length; row++) {
+      var id = parts[0][row];
+      if (id < 0) {
         ids[row] = -1;
         continue;
       }
-      final Object? key = keyCount == 1
-          ? columns.first.valueAt(row)
-          : _CompositeKey([for (final c in columns) c.valueAt(row)]);
-      ids[row] = _ids.putIfAbsent(key, () {
-        for (var k = 0; k < keyCount; k++) {
-          _keyValues[k].add(columns[k].valueAt(row));
+      final before = _pairs.last.count;
+      for (var k = 1; k < parts.length; k++) {
+        id = _pairs[k - 1].idOf((id << 32) | parts[k][row]);
+      }
+      if (_pairs.last.count != before) {
+        for (var k = 0; k < parts.length; k++) {
+          _groupParts[k].add(parts[k][row]);
         }
-        return _ids.length;
-      });
+      }
+      ids[row] = id;
     }
     return ids;
   }
-}
 
-/// A multi-column group key with value equality.
-final class _CompositeKey {
-  final List<Object?> values;
-  final int _hash;
-
-  _CompositeKey(this.values) : _hash = Object.hashAll(values);
-
-  @override
-  int get hashCode => _hash;
-
-  @override
-  bool operator ==(Object other) {
-    if (other is! _CompositeKey || other.values.length != values.length) {
-      return false;
-    }
-    for (var i = 0; i < values.length; i++) {
-      if (other.values[i] != values[i]) return false;
-    }
-    return true;
+  /// Returns each key column's value for every group, in group order.
+  List<List<Object?>> keyColumns() {
+    if (_pairs.isEmpty) return [_encoders.first.values()];
+    return [
+      for (var k = 0; k < _keys.length; k++)
+        () {
+          final values = _encoders[k].values();
+          return [for (final part in _groupParts[k]) values[part]];
+        }(),
+    ];
   }
 }
 
-sealed class _Accumulator {
-  /// Folds the rows of [values] into their groups; [ids] of -1 are skipped.
-  void add(Series<dynamic>? values, Int32List ids, int groupCount);
+/// Maps one key column's values to dense ids in first-seen order.
+///
+/// Null rows share one id of their own; deleted rows get -1 and never
+/// create a group.
+sealed class _KeyEncoder {
+  int _nullId = -1;
+  int count = 0;
 
-  /// Returns one result per group.
-  List<Object?> finish(int groupCount);
-}
+  _KeyEncoder();
 
-final class _CountAccumulator extends _Accumulator {
-  final List<int> _counts = [];
+  factory _KeyEncoder.of(ColumnKind kind) => switch (kind) {
+        ColumnKind.ints || ColumnKind.longs => _WholeKeyEncoder(),
+        ColumnKind.floats || ColumnKind.doubles => _DecimalKeyEncoder(),
+        ColumnKind.strings => _TextKeyEncoder(),
+        ColumnKind.bools => _FlagKeyEncoder(),
+      };
 
-  @override
-  void add(Series<dynamic>? values, Int32List ids, int groupCount) {
-    while (_counts.length < groupCount) {
-      _counts.add(0);
-    }
-    for (final id in ids) {
-      if (id >= 0) _counts[id]++;
-    }
-  }
-
-  @override
-  List<Object?> finish(int groupCount) => _counts;
-}
-
-final class _SumAccumulator extends _Accumulator {
-  final Column<Object?> column;
-  final bool mean;
-
-  // decimal results start from 0.0 so empty groups stay doubles
-  final bool decimals;
-  final List<num> _sums = [];
-  final List<int> _counts = [];
-
-  _SumAccumulator(this.column, {required this.mean, required this.decimals});
-
-  @override
-  void add(Series<dynamic>? values, Int32List ids, int groupCount) {
-    while (_sums.length < groupCount) {
-      _sums.add(decimals ? 0.0 : 0);
-      _counts.add(0);
-    }
-    final series = values!;
+  /// Returns the id of every row; -1 for [deleted] rows.
+  ///
+  /// Ids are handed out in row order, nulls included, so groups keep the
+  /// order their keys first appear in.
+  Int32List encode(Series<Object?> series, Bitset? deleted) {
+    final ids = Int32List(series.length);
     final nulls = series.nulls;
+    final skip =
+        nulls == null ? deleted : (deleted == null ? nulls : (nulls | deleted));
+    _encodeValues(series, ids, skip, deleted);
+    return ids;
+  }
+
+  /// Returns the id for a row in the skip mask: -1 when [deleted], else the
+  /// shared null id.
+  int _skipped(Bitset? deleted, int row) {
+    if (deleted != null && deleted[row]) return -1;
+    if (_nullId < 0) {
+      _nullId = count++;
+      _addNull();
+    }
+    return _nullId;
+  }
+
+  /// Fills [ids] for every row; rows in [skip] go through [_skipped].
+  void _encodeValues(
+      Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted);
+
+  /// Records `null` as the key value of the newest id.
+  void _addNull();
+
+  /// Returns the key value of every id, in id order.
+  List<Object?> values();
+}
+
+/// Whole-number keys: a direct lookup array when the values span a small
+/// range (the common case for codes and ids), a hash table otherwise.
+final class _WholeKeyEncoder extends _KeyEncoder {
+  static const int _directLimit = 1 << 16;
+
+  final _IntIdTable _table = _IntIdTable();
+  final List<int> _tableIds = [];
+  final List<int?> _values = [];
+  Int32List? _direct;
+  int _base = 0;
+  bool _sized = false;
+
+  @override
+  void _encodeValues(
+      Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted) {
     switch (series) {
-      // typed fast paths read the buffer directly
       case IntSeries(:final tensor):
-        final data = tensor.buffer;
-        final offset = tensor.offset;
-        for (var row = 0; row < ids.length; row++) {
-          final id = ids[row];
-          if (id < 0 || (nulls != null && nulls[row])) continue;
-          _sums[id] += data[offset + row];
-          _counts[id]++;
-        }
+        _encodeInts(tensor.buffer, tensor.offset, ids, skip, deleted);
+      case LongSeries(:final tensor):
+        _encodeLongs(tensor.buffer, tensor.offset, ids, skip, deleted);
+      default:
+        throw StateError('Not a whole-number series');
+    }
+  }
+
+  // one loop per concrete array type, so reads compile to direct loads
+  void _encodeInts(Int32List data, int offset, Int32List ids, Bitset? skip,
+      Bitset? deleted) {
+    if (!_sized && ids.isNotEmpty) _chooseDirect(data, offset, ids.length);
+    for (var row = 0; row < ids.length; row++) {
+      ids[row] = skip != null && skip[row]
+          ? _skipped(deleted, row)
+          : _idFor(data[offset + row]);
+    }
+  }
+
+  void _encodeLongs(Int64List data, int offset, Int32List ids, Bitset? skip,
+      Bitset? deleted) {
+    if (!_sized && ids.isNotEmpty) _chooseDirect(data, offset, ids.length);
+    for (var row = 0; row < ids.length; row++) {
+      ids[row] = skip != null && skip[row]
+          ? _skipped(deleted, row)
+          : _idFor(data[offset + row]);
+    }
+  }
+
+  @pragma('vm:prefer-inline')
+  int _idFor(int value) {
+    final direct = _direct;
+    if (direct != null) {
+      final slot = value - _base;
+      if (slot >= 0 && slot < direct.length) {
+        final id = direct[slot];
+        return id >= 0 ? id : (direct[slot] = _assign(value));
+      }
+    }
+    final before = _table.count;
+    final tableId = _table.idOf(value);
+    if (_table.count != before) _tableIds.add(_assign(value));
+    return _tableIds[tableId];
+  }
+
+  int _assign(int value) {
+    _values.add(value);
+    return count++;
+  }
+
+  /// Uses a direct array when the first chunk's values span a small range.
+  void _chooseDirect(List<int> data, int offset, int length) {
+    _sized = true;
+    var low = data[offset];
+    var high = low;
+    for (var row = 1; row < length; row++) {
+      final value = data[offset + row];
+      if (value < low) low = value;
+      if (value > high) high = value;
+    }
+    if (high - low < _directLimit) {
+      _base = low;
+      _direct = Int32List(high - low + 1)..fillRange(0, high - low + 1, -1);
+    }
+  }
+
+  @override
+  void _addNull() => _values.add(null);
+
+  @override
+  List<Object?> values() => _values;
+}
+
+/// Decimal keys, hashed by their bit pattern.
+///
+/// `-0.0` groups with `0.0`, and every NaN groups together.
+final class _DecimalKeyEncoder extends _KeyEncoder {
+  final _IntIdTable _table = _IntIdTable();
+  final List<int> _tableIds = [];
+  final List<double?> _values = [];
+  final ByteData _bits = ByteData(8);
+
+  @override
+  void _encodeValues(
+      Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted) {
+    switch (series) {
       case FloatSeries(:final tensor):
         final data = tensor.buffer;
         final offset = tensor.offset;
         for (var row = 0; row < ids.length; row++) {
-          final id = ids[row];
-          if (id < 0 || (nulls != null && nulls[row])) continue;
-          _sums[id] += data[offset + row];
-          _counts[id]++;
-        }
-      case LongSeries(:final tensor):
-        final data = tensor.buffer;
-        final offset = tensor.offset;
-        for (var row = 0; row < ids.length; row++) {
-          final id = ids[row];
-          if (id < 0 || (nulls != null && nulls[row])) continue;
-          _sums[id] += data[offset + row];
-          _counts[id]++;
+          ids[row] = skip != null && skip[row]
+              ? _skipped(deleted, row)
+              : _idFor(data[offset + row]);
         }
       case DoubleSeries(:final tensor):
         final data = tensor.buffer;
         final offset = tensor.offset;
         for (var row = 0; row < ids.length; row++) {
-          final id = ids[row];
-          if (id < 0 || (nulls != null && nulls[row])) continue;
-          _sums[id] += data[offset + row];
-          _counts[id]++;
+          ids[row] = skip != null && skip[row]
+              ? _skipped(deleted, row)
+              : _idFor(data[offset + row]);
         }
       default:
-        for (var row = 0; row < ids.length; row++) {
-          final id = ids[row];
-          final value = series.valueAt(row);
-          if (id < 0 || value == null) continue;
-          if (value is! num) {
-            throw ArgumentError.value(
-                column, 'column', 'Column is not numeric');
-          }
-          _sums[id] += value;
-          _counts[id]++;
-        }
+        throw StateError('Not a decimal series');
+    }
+  }
+
+  @pragma('vm:prefer-inline')
+  int _idFor(double value) {
+    if (value == 0) value = 0.0;
+    if (value.isNaN) value = double.nan;
+    _bits.setFloat64(0, value);
+    final before = _table.count;
+    final tableId = _table.idOf(_bits.getInt64(0));
+    if (_table.count != before) {
+      _values.add(value);
+      _tableIds.add(count++);
+    }
+    return _tableIds[tableId];
+  }
+
+  @override
+  void _addNull() => _values.add(null);
+
+  @override
+  List<Object?> values() => _values;
+}
+
+/// Text keys, hashed and compared as raw UTF-8 bytes; each distinct key is
+/// decoded once, when the result is built.
+final class _TextKeyEncoder extends _KeyEncoder {
+  Uint8List _arena = Uint8List(1 << 12);
+  int _arenaLength = 0;
+  final List<int> _starts = [];
+  final List<int> _ends = [];
+  final List<int> _ids = [];
+
+  Int32List _slots = Int32List(1 << 10)..fillRange(0, 1 << 10, -1);
+  Uint32List _slotHashes = Uint32List(1 << 10);
+
+  @override
+  void _encodeValues(
+      Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted) {
+    final text = (series as StringSeries).text;
+    final bytes = text.bytes;
+    final offsets = text.offsets;
+    for (var row = 0; row < ids.length; row++) {
+      if (skip != null && skip[row]) {
+        ids[row] = _skipped(deleted, row);
+        continue;
+      }
+      ids[row] = _idOf(bytes, offsets[row], offsets[row + 1]);
+    }
+  }
+
+  int _idOf(Uint8List bytes, int start, int end) {
+    // fnv-1a over the raw bytes
+    var hash = 0x811c9dc5;
+    for (var i = start; i < end; i++) {
+      hash = ((hash ^ bytes[i]) * 0x01000193) & 0xFFFFFFFF;
+    }
+    final mask = _slots.length - 1;
+    var slot = hash & mask;
+    while (true) {
+      final key = _slots[slot];
+      if (key < 0) return _insert(slot, hash, bytes, start, end);
+      if (_slotHashes[slot] == hash && _sameBytes(key, bytes, start, end)) {
+        return _ids[key];
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  bool _sameBytes(int key, Uint8List bytes, int start, int end) {
+    final keyStart = _starts[key];
+    if (_ends[key] - keyStart != end - start) return false;
+    for (var i = 0; i < end - start; i++) {
+      if (_arena[keyStart + i] != bytes[start + i]) return false;
+    }
+    return true;
+  }
+
+  int _insert(int slot, int hash, Uint8List bytes, int start, int end) {
+    final length = end - start;
+    if (_arenaLength + length > _arena.length) {
+      var size = _arena.length * 2;
+      while (size < _arenaLength + length) {
+        size *= 2;
+      }
+      _arena = Uint8List(size)..setRange(0, _arenaLength, _arena);
+    }
+    _arena.setRange(_arenaLength, _arenaLength + length, bytes, start);
+    _starts.add(_arenaLength);
+    _ends.add(_arenaLength + length);
+    _arenaLength += length;
+
+    final key = _ids.length;
+    final id = count++;
+    _ids.add(id);
+    _slots[slot] = key;
+    _slotHashes[slot] = hash;
+    if (_ids.length * 2 > _slots.length) _grow();
+    return id;
+  }
+
+  void _grow() {
+    final oldSlots = _slots;
+    final oldHashes = _slotHashes;
+    final size = oldSlots.length * 2;
+    _slots = Int32List(size)..fillRange(0, size, -1);
+    _slotHashes = Uint32List(size);
+    final mask = size - 1;
+    for (var i = 0; i < oldSlots.length; i++) {
+      final key = oldSlots[i];
+      if (key < 0) continue;
+      var slot = oldHashes[i] & mask;
+      while (_slots[slot] >= 0) {
+        slot = (slot + 1) & mask;
+      }
+      _slots[slot] = key;
+      _slotHashes[slot] = oldHashes[i];
     }
   }
 
   @override
-  List<Object?> finish(int groupCount) {
-    if (!mean) return _sums;
+  void _addNull() {}
+
+  @override
+  List<Object?> values() {
+    final values = List<String?>.filled(count, null);
+    for (var key = 0; key < _ids.length; key++) {
+      values[_ids[key]] =
+          utf8.decode(Uint8List.sublistView(_arena, _starts[key], _ends[key]));
+    }
+    return values;
+  }
+}
+
+/// Boolean keys: at most three groups, false, true and null.
+final class _FlagKeyEncoder extends _KeyEncoder {
+  int _falseId = -1;
+  int _trueId = -1;
+
+  @override
+  void _encodeValues(
+      Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted) {
+    final flags = (series as BoolSeries).values;
+    for (var row = 0; row < ids.length; row++) {
+      if (skip != null && skip[row]) {
+        ids[row] = _skipped(deleted, row);
+        continue;
+      }
+      if (flags[row]) {
+        ids[row] = _trueId < 0 ? (_trueId = count++) : _trueId;
+      } else {
+        ids[row] = _falseId < 0 ? (_falseId = count++) : _falseId;
+      }
+    }
+  }
+
+  @override
+  void _addNull() {}
+
+  @override
+  List<Object?> values() => [
+        for (var id = 0; id < count; id++)
+          id == _trueId ? true : (id == _falseId ? false : null),
+      ];
+}
+
+/// An open-addressing hash table from 64-bit ints to dense ids.
+final class _IntIdTable {
+  Int64List _keys = Int64List(1 << 10);
+  Int32List _ids = Int32List(1 << 10)..fillRange(0, 1 << 10, -1);
+  int count = 0;
+
+  /// Returns the id of [key], assigning the next id when it is new.
+  @pragma('vm:prefer-inline')
+  int idOf(int key) {
+    final mask = _ids.length - 1;
+    var slot = _hash(key) & mask;
+    while (true) {
+      final id = _ids[slot];
+      if (id < 0) {
+        _keys[slot] = key;
+        final assigned = _ids[slot] = count++;
+        if (count * 2 > _ids.length) _grow();
+        return assigned;
+      }
+      if (_keys[slot] == key) return id;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  static int _hash(int key) {
+    // fibonacci hashing; fold the high bits down
+    final mixed = key * 0x9E3779B97F4A7C15;
+    return mixed ^ (mixed >>> 29);
+  }
+
+  void _grow() {
+    final oldKeys = _keys;
+    final oldIds = _ids;
+    final size = oldIds.length * 2;
+    _keys = Int64List(size);
+    _ids = Int32List(size)..fillRange(0, size, -1);
+    final mask = size - 1;
+    for (var i = 0; i < oldIds.length; i++) {
+      final id = oldIds[i];
+      if (id < 0) continue;
+      var slot = _hash(oldKeys[i]) & mask;
+      while (_ids[slot] >= 0) {
+        slot = (slot + 1) & mask;
+      }
+      _keys[slot] = oldKeys[i];
+      _ids[slot] = id;
+    }
+  }
+}
+
+// accumulators
+
+// typed kernels, one per concrete array type so each loop compiles to
+// direct loads instead of generic list calls
+
+void _sumInts(Int32List data, int offset, Int32List ids, Bitset? nulls,
+    Int64List sums, Int64List counts) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    sums[id] += data[offset + row];
+    counts[id]++;
+  }
+}
+
+void _extremeInts(Int32List data, int offset, Int32List ids, Bitset? nulls,
+    Int64List best, Bitset seen, bool keepSmaller) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    final value = data[offset + row];
+    if (!seen[id]) {
+      seen.set(id);
+      best[id] = value;
+    } else if (keepSmaller ? value < best[id] : value > best[id]) {
+      best[id] = value;
+    }
+  }
+}
+
+void _sumLongs(Int64List data, int offset, Int32List ids, Bitset? nulls,
+    Int64List sums, Int64List counts) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    sums[id] += data[offset + row];
+    counts[id]++;
+  }
+}
+
+void _extremeLongs(Int64List data, int offset, Int32List ids, Bitset? nulls,
+    Int64List best, Bitset seen, bool keepSmaller) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    final value = data[offset + row];
+    if (!seen[id]) {
+      seen.set(id);
+      best[id] = value;
+    } else if (keepSmaller ? value < best[id] : value > best[id]) {
+      best[id] = value;
+    }
+  }
+}
+
+void _sumFloats(Float32List data, int offset, Int32List ids, Bitset? nulls,
+    Float64List sums, Int64List counts) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    sums[id] += data[offset + row];
+    counts[id]++;
+  }
+}
+
+void _extremeFloats(Float32List data, int offset, Int32List ids, Bitset? nulls,
+    Float64List best, Bitset seen, bool keepSmaller) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    final value = data[offset + row];
+    if (!seen[id]) {
+      seen.set(id);
+      best[id] = value;
+    } else if (keepSmaller ? value < best[id] : value > best[id]) {
+      best[id] = value;
+    }
+  }
+}
+
+void _sumDoubles(Float64List data, int offset, Int32List ids, Bitset? nulls,
+    Float64List sums, Int64List counts) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    sums[id] += data[offset + row];
+    counts[id]++;
+  }
+}
+
+void _extremeDoubles(Float64List data, int offset, Int32List ids, Bitset? nulls,
+    Float64List best, Bitset seen, bool keepSmaller) {
+  for (var row = 0; row < ids.length; row++) {
+    final id = ids[row];
+    if (id < 0 || (nulls != null && nulls[row])) continue;
+    final value = data[offset + row];
+    if (!seen[id]) {
+      seen.set(id);
+      best[id] = value;
+    } else if (keepSmaller ? value < best[id] : value > best[id]) {
+      best[id] = value;
+    }
+  }
+}
+
+sealed class _Accumulator {
+  /// Folds the rows of [values] into their groups; [ids] of -1 are skipped.
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk);
+
+  /// Returns one result per group.
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks);
+}
+
+/// Grows [list] to at least [length] slots, doubling to keep appends cheap.
+Int64List _growInts(Int64List list, int length) {
+  if (list.length >= length) return list;
+  var size = list.isEmpty ? 64 : list.length;
+  while (size < length) {
+    size *= 2;
+  }
+  return Int64List(size)..setRange(0, list.length, list);
+}
+
+Float64List _growDoubles(Float64List list, int length) {
+  if (list.length >= length) return list;
+  var size = list.isEmpty ? 64 : list.length;
+  while (size < length) {
+    size *= 2;
+  }
+  return Float64List(size)..setRange(0, list.length, list);
+}
+
+Bitset _growBits(Bitset bits, int length) {
+  if (bits.length >= length) return bits;
+  var size = bits.length == 0 ? 64 : bits.length;
+  while (size < length) {
+    size *= 2;
+  }
+  return Bitset(size)..orAt(0, bits);
+}
+
+final class _CountAccumulator extends _Accumulator {
+  Int64List _counts = Int64List(0);
+
+  @override
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    final counts = _counts = _growInts(_counts, groupCount);
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id >= 0) counts[id]++;
+    }
+  }
+
+  @override
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) =>
+      Int64List.sublistView(_growInts(_counts, groupCount), 0, groupCount);
+}
+
+/// Sums whole numbers exactly in 64-bit ints and decimals in doubles.
+final class _SumAccumulator extends _Accumulator {
+  final bool whole;
+  final bool mean;
+  Int64List _wholeSums = Int64List(0);
+  Float64List _decimalSums = Float64List(0);
+  Int64List _counts = Int64List(0);
+
+  _SumAccumulator({required this.whole, required this.mean});
+
+  @override
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    final series = values!;
+    final nulls = series.nulls;
+    final counts = _counts = _growInts(_counts, groupCount);
+    if (whole) {
+      final sums = _wholeSums = _growInts(_wholeSums, groupCount);
+      switch (series) {
+        case IntSeries(:final tensor):
+          _sumInts(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        case LongSeries(:final tensor):
+          _sumLongs(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        default:
+          throw StateError('Not a whole-number series');
+      }
+    } else {
+      final sums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+      switch (series) {
+        case FloatSeries(:final tensor):
+          _sumFloats(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        case DoubleSeries(:final tensor):
+          _sumDoubles(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        default:
+          throw StateError('Not a decimal series');
+      }
+    }
+  }
+
+  @override
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) {
+    final counts = _growInts(_counts, groupCount);
+    if (!mean) {
+      return whole
+          ? Int64List.sublistView(
+              _growInts(_wholeSums, groupCount), 0, groupCount)
+          : Float64List.sublistView(
+              _growDoubles(_decimalSums, groupCount), 0, groupCount);
+    }
+    final wholeSums = _growInts(_wholeSums, groupCount);
+    final decimalSums = _growDoubles(_decimalSums, groupCount);
     return [
       for (var id = 0; id < groupCount; id++)
-        _counts[id] == 0 ? null : _sums[id] / _counts[id],
+        counts[id] == 0
+            ? null
+            : (whole ? wholeSums[id] : decimalSums[id]) / counts[id],
     ];
   }
 }
 
+/// Min or max of a numeric column in typed arrays.
+final class _NumericExtremeAccumulator extends _Accumulator {
+  final bool whole;
+  final bool keepSmaller;
+  Int64List _wholeBest = Int64List(0);
+  Float64List _decimalBest = Float64List(0);
+  Bitset _seen = Bitset(0);
+
+  _NumericExtremeAccumulator({required this.whole, required this.keepSmaller});
+
+  @override
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    final series = values!;
+    final nulls = series.nulls;
+    final seen = _seen = _growBits(_seen, groupCount);
+    final small = keepSmaller;
+    if (whole) {
+      final best = _wholeBest = _growInts(_wholeBest, groupCount);
+      switch (series) {
+        case IntSeries(:final tensor):
+          _extremeInts(
+              tensor.buffer, tensor.offset, ids, nulls, best, seen, small);
+        case LongSeries(:final tensor):
+          _extremeLongs(
+              tensor.buffer, tensor.offset, ids, nulls, best, seen, small);
+        default:
+          throw StateError('Not a whole-number series');
+      }
+    } else {
+      final best = _decimalBest = _growDoubles(_decimalBest, groupCount);
+      switch (series) {
+        case FloatSeries(:final tensor):
+          _extremeFloats(
+              tensor.buffer, tensor.offset, ids, nulls, best, seen, small);
+        case DoubleSeries(:final tensor):
+          _extremeDoubles(
+              tensor.buffer, tensor.offset, ids, nulls, best, seen, small);
+        default:
+          throw StateError('Not a decimal series');
+      }
+    }
+  }
+
+  @override
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) {
+    final seen = _growBits(_seen, groupCount);
+    final wholeBest = _growInts(_wholeBest, groupCount);
+    final decimalBest = _growDoubles(_decimalBest, groupCount);
+    return [
+      for (var id = 0; id < groupCount; id++)
+        !seen[id] ? null : (whole ? wholeBest[id] : decimalBest[id]),
+    ];
+  }
+}
+
+/// Min or max of a text column, compared as strings.
 final class _ExtremeAccumulator extends _Accumulator {
   final String column;
   final bool keepSmaller;
@@ -305,53 +878,71 @@ final class _ExtremeAccumulator extends _Accumulator {
   _ExtremeAccumulator(this.column, {required this.keepSmaller});
 
   @override
-  void add(Series<dynamic>? values, Int32List ids, int groupCount) {
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
     while (_best.length < groupCount) {
       _best.add(null);
     }
     final series = values!;
     for (var row = 0; row < ids.length; row++) {
       final id = ids[row];
+      if (id < 0) continue;
       final value = series.valueAt(row);
-      if (id < 0 || value == null) continue;
-      if (value is! Comparable<Object?>) {
-        throw ArgumentError.value(
-            column, 'column', 'Column values cannot be ordered');
-      }
+      if (value == null) continue;
       final best = _best[id];
+      final candidate = value as Comparable<Object?>;
       if (best == null) {
-        _best[id] = value;
+        _best[id] = candidate;
         continue;
       }
-      final order = value.compareTo(best);
-      if (keepSmaller ? order < 0 : order > 0) _best[id] = value;
+      final order = candidate.compareTo(best);
+      if (keepSmaller ? order < 0 : order > 0) _best[id] = candidate;
     }
   }
 
   @override
-  List<Object?> finish(int groupCount) => _best;
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) => [
+        for (var id = 0; id < groupCount; id++)
+          id < _best.length ? _best[id] : null,
+      ];
 }
 
+/// First or last non-null value per group.
+///
+/// Remembers only where the value lives (chunk and row) and reads each
+/// group's value once, when the result is built.
 final class _PickAccumulator extends _Accumulator {
+  final String column;
   final bool keepFirst;
-  final List<Object?> _picked = [];
+  Int64List _chunks = Int64List(0);
+  Int64List _rows = Int64List(0);
+  Bitset _seen = Bitset(0);
 
-  _PickAccumulator({required this.keepFirst});
+  _PickAccumulator(this.column, {required this.keepFirst});
 
   @override
-  void add(Series<dynamic>? values, Int32List ids, int groupCount) {
-    while (_picked.length < groupCount) {
-      _picked.add(null);
-    }
-    final series = values!;
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    final nulls = values!.nulls;
+    final chunks = _chunks = _growInts(_chunks, groupCount);
+    final rows = _rows = _growInts(_rows, groupCount);
+    final seen = _seen = _growBits(_seen, groupCount);
     for (var row = 0; row < ids.length; row++) {
       final id = ids[row];
-      final value = series.valueAt(row);
-      if (id < 0 || value == null) continue;
-      if (!keepFirst || _picked[id] == null) _picked[id] = value;
+      if (id < 0 || (nulls != null && nulls[row])) continue;
+      if (keepFirst && seen[id]) continue;
+      seen.set(id);
+      chunks[id] = chunk;
+      rows[id] = row;
     }
   }
 
   @override
-  List<Object?> finish(int groupCount) => _picked;
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) {
+    final seen = _growBits(_seen, groupCount);
+    return [
+      for (var id = 0; id < groupCount; id++)
+        !seen[id]
+            ? null
+            : chunks[_chunks[id]].columns[column]!.valueAt(_rows[id]),
+    ];
+  }
 }

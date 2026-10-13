@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'bitset.dart';
@@ -74,7 +75,8 @@ class DataFrame {
       {},
       {
         for (final column in schema)
-          if (column.kind.isNumeric) column.name: _NumericStats(),
+          if (column.kind.isNumeric)
+            column.name: _NumericStats(trackFrequencies: false),
       },
       {},
       true,
@@ -265,7 +267,7 @@ class DataFrame {
     _builders = [..._builders, _ColumnBuilder.of(column, _chunkSize)];
     _rowBuilder = null;
     if (column.kind.isNumeric && _aggregateCaching) {
-      _numericStats[column.name] = _NumericStats();
+      _numericStats[column.name] = _NumericStats(trackFrequencies: false);
       for (final segment in _chunks) {
         _recordColumnStats(
             column.name, segment.columns[column.name]!, _deleted[segment.id]);
@@ -771,7 +773,7 @@ class DataFrame {
       final cached = _numericStats[column.name];
       if (cached != null) return cached;
     }
-    final stats = _NumericStats();
+    final stats = _NumericStats(trackFrequencies: false);
     for (final chunk in _chunks) {
       final values = chunk.columns[column.name]!;
       final deleted = _deleted[chunk.id];
@@ -1065,6 +1067,12 @@ class DataFrameViewColumn<T> extends IterableBase<T> {
   }
 }
 
+/// Running sum, count, min and max for one numeric column.
+///
+/// Stats start without value frequencies, so building and appending only
+/// pay for a sum and two comparisons per value. The first delete that
+/// removes the current min or max rebuilds them once with frequencies,
+/// after which every delete stays cheap.
 final class _NumericStats {
   final SplayTreeMap<num, int> _frequencies = SplayTreeMap<num, int>();
   bool _tracksFrequencies;

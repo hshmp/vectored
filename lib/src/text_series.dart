@@ -43,6 +43,13 @@ class TextSeries {
 
   int get length => _offsets.length - 1;
 
+  /// The packed UTF-8 bytes of every row, back to back. Read only.
+  Uint8List get bytes => _bytes;
+
+  /// Where each row starts in [bytes]; row `i` ends at `offsets[i + 1]`.
+  /// Read only.
+  Int32List get offsets => _offsets;
+
   /// Returns the decoded row at index [i].
   String operator [](int i) {
     assert(i >= 0 && i < length, 'Index out of range: $i');
