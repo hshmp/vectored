@@ -183,6 +183,32 @@ void main() {
       expect(filtered.max(big), equals(5000000000));
     });
 
+    test('extremes stay right after many deletes on derived frames', () {
+      final values = [for (var i = 0; i < 300; i++) (i * 37) % 101];
+      final source = DataFrame.of([x.of(values)], chunkSize: 16);
+      for (final derived in [
+        source.filter((c) => c(x).gte(0)),
+        source.concat(source.filter((c) => c(x).lt(50))),
+      ]) {
+        final reference = derived.column(x).toList();
+        while (reference.length > 1) {
+          // alternate deleting the current min and max
+          final target = reference.length.isEven
+              ? reference.reduce((a, b) => a < b ? a : b)
+              : reference.reduce((a, b) => a > b ? a : b);
+          final index = reference.indexOf(target);
+          derived.deleteRow(index);
+          reference.removeAt(index);
+          expect(derived.min(x),
+              equals(reference.reduce((a, b) => a < b ? a : b)));
+          expect(derived.max(x),
+              equals(reference.reduce((a, b) => a > b ? a : b)));
+          expect(
+              derived.sum(x), equals(reference.fold<int>(0, (a, b) => a + b)));
+        }
+      }
+    });
+
     test('compact preserves column types and values', () {
       final label = Column.strings('label');
       final score = Column.floats('score');

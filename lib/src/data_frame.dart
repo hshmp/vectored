@@ -234,7 +234,8 @@ class DataFrame {
       final value = chunk.columns[column.name]!.valueAt(location.row);
       if (value == null) continue;
 
-      // extrema lost; row already marked deleted
+      // extrema lost; rebuild once with frequencies so later deletes stay
+      // cheap. the row is already marked deleted
       if (!stats.remove(value as num)) {
         _numericStats[column.name] = _rebuildNumericStats(column.name);
       }
@@ -783,8 +784,10 @@ class DataFrame {
     return stats;
   }
 
+  /// Recounts [name]'s live values, tracking value frequencies so min and
+  /// max survive later deletes without another scan.
   _NumericStats _rebuildNumericStats(String name) {
-    final stats = _NumericStats(trackFrequencies: false);
+    final stats = _NumericStats();
     for (final segment in _chunks) {
       final values = segment.columns[name]!;
       final deleted = _deleted[segment.id];
