@@ -13,8 +13,10 @@ import 'text_series.dart';
 part 'condition.dart';
 part 'group_by.dart';
 part 'index.dart';
+part 'monoid.dart';
 part 'schema.dart';
 part 'sort.dart';
+part 'tracker.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
 ///
@@ -33,11 +35,8 @@ class DataFrame {
   final Map<int, Bitset> _deleted;
   int _deletedCount;
 
-  final Map<String, _NumericStats> _numericStats;
-  final Set<String> _uncacheableColumns;
-
-  // numeric columns whose running totals are kept current
-  final Set<String> _tracked;
+  // monoids kept current per column; see [track]
+  final Map<String, _ColumnTracking> _tracking;
   final bool _aggregateCaching;
 
   final List<SortedIndex<Object?>> _indexes = [];
@@ -61,9 +60,7 @@ class DataFrame {
     this._chunkSize,
     this._chunks,
     this._deleted,
-    this._numericStats,
-    this._uncacheableColumns,
-    this._tracked,
+    this._tracking,
     this._aggregateCaching,
   )   : _builders = [
           for (final column in _schema) _ColumnBuilder.of(column, _chunkSize),
@@ -101,18 +98,11 @@ class DataFrame {
         names.add(column.name);
       }
     }
-    return DataFrame._(
-      schema,
-      chunkSize,
-      [],
-      {},
-      {
-        for (final name in names) name: _NumericStats(trackFrequencies: false),
-      },
-      {},
-      names,
-      true,
-    );
+    final frame = DataFrame._(schema, chunkSize, [], {}, {}, true);
+    for (final name in names) {
+      frame._trackDefaults(name);
+    }
+    return frame;
   }
 
   /// Creates a frame from typed column [data] of equal length.
@@ -166,7 +156,7 @@ class DataFrame {
             column.name, 'series', 'Column $column does not allow null');
       }
     }
-    final frame = DataFrame._(schema, chunkSize, [], {}, {}, {}, {}, false);
+    final frame = DataFrame._(schema, chunkSize, [], {}, {}, false);
     frame._addChunk({
       for (final MapEntry(key: column, value: values) in series.entries)
         column.name: values,
@@ -267,19 +257,11 @@ class DataFrame {
     final chunk = _chunks[location.chunk];
     (_deleted[chunk.id] ??= Bitset(chunk.length)).set(location.row);
     _deletedCount++;
-    for (final column in _schema) {
-      final stats = _numericStats[column.name];
-      if (stats == null) continue;
-      final value = chunk.columns[column.name]!.valueAt(location.row);
-      if (value == null) continue;
-
-      // extrema lost; rebuild once with frequencies so later deletes stay
-      // cheap. the row is already marked deleted
-      if (!stats.remove(value as num)) {
-        _numericStats[column.name] = _rebuildNumericStats(column.name);
-      }
-    }
     _livePrefix = null;
+    for (final MapEntry(key: name, value: tracking) in _tracking.entries) {
+      final value = chunk.columns[name]!.valueAt(location.row);
+      if (value != null) tracking.removeValue(value, chunk, this, name);
+    }
   }
 
   /// Adds [column] to every row, filled with [fill].
@@ -306,7 +288,7 @@ class DataFrame {
     _rowBuilder = null;
     _segmentsById = null;
     if (column.kind.isNumeric && _aggregateCaching && track) {
-      _startTracking(column.name);
+      _trackDefaults(column.name);
     }
     return column;
   }
@@ -326,48 +308,97 @@ class DataFrame {
     _builders = [..._builders]..removeAt(index);
     _rowBuilder = null;
     _segmentsById = null;
-    _numericStats.remove(column.name);
-    _uncacheableColumns.remove(column.name);
-    _tracked.remove(column.name);
+    _tracking.remove(column.name);
     _indexes.removeWhere((index) => index.column.name == column.name);
   }
 
   // tracking
 
-  /// Starts keeping [column]'s running totals current on every edit.
+  /// Keeps [monoid]'s result for [column] current on every edit, so
+  /// [fold] answers instantly.
   ///
-  /// Counts the live rows once now; afterwards [sum], [mean], [min], [max]
-  /// and [count] answer instantly.
-  void track(Column<num?> column) {
+  /// Without a [monoid], tracks the totals behind [sum], [mean], [min],
+  /// [max] and [count]; the column must be numeric. Counts the live rows
+  /// once now. A [CommGroup] then updates in constant time on every edit;
+  /// any other monoid refolds only the chunk a delete touches.
+  ///
+  /// ```dart
+  /// frame.track(price);               // the built-in totals
+  /// frame.track(price, sumOfSquares); // your own monoid
+  /// ```
+  void track<V>(Column<V?> column, [Monoid<V, Object?, Object?>? monoid]) {
     _schema._indexOf(column);
     if (!_aggregateCaching) {
       throw StateError('Frames over shared series cannot track totals');
     }
     _flushPending();
-    if (_tracked.contains(column.name)) return;
-    _startTracking(column.name);
+    if (monoid == null) {
+      if (!column.kind.isNumeric) {
+        throw ArgumentError.value(column.name, 'column',
+            'Only numeric columns have default totals; pass a monoid');
+      }
+      _trackDefaults(column.name);
+      return;
+    }
+    (_tracking[column.name] ??= _ColumnTracking())
+        .add(monoid, column.kind, this, column.name);
   }
 
-  /// Stops keeping [column]'s running totals; they are computed on demand.
-  void untrack(Column<num?> column) {
+  /// Stops keeping [monoid]'s result for [column] current; without a
+  /// [monoid], stops tracking the column altogether. Untracked results are
+  /// computed on demand.
+  void untrack(Column<Object?> column,
+      [Monoid<Object?, Object?, Object?>? monoid]) {
     _schema._indexOf(column);
-    _tracked.remove(column.name);
-    _numericStats.remove(column.name);
-    _uncacheableColumns.remove(column.name);
+    if (monoid == null) {
+      _tracking.remove(column.name);
+      return;
+    }
+    final tracking = _tracking[column.name];
+    tracking?.remove(monoid);
+    if (tracking != null && tracking.isEmpty) _tracking.remove(column.name);
   }
 
-  /// Whether [column]'s running totals are kept current.
-  bool isTracked(Column<num?> column) {
+  /// Whether [monoid]'s result for [column] is kept current; without a
+  /// [monoid], whether the built-in totals are.
+  bool isTracked(Column<Object?> column,
+      [Monoid<Object?, Object?, Object?>? monoid]) {
     _schema._indexOf(column);
-    return _tracked.contains(column.name);
+    final tracking = _tracking[column.name];
+    if (tracking == null) return false;
+    return monoid == null ? tracking.hasDefaults : tracking.contains(monoid);
   }
 
-  void _startTracking(String name) {
-    _tracked.add(name);
-    _uncacheableColumns.remove(name);
-    _numericStats[name] = _NumericStats(trackFrequencies: false);
-    for (final segment in _chunks) {
-      _recordColumnStats(name, segment.columns[name]!, _deleted[segment.id]);
+  /// Folds [column]'s live values with [monoid], skipping nulls.
+  ///
+  /// Instant when [monoid] is tracked on [column]; otherwise one scan.
+  ///
+  /// ```dart
+  /// frame.fold(price, Monoids.max<double>());
+  /// ```
+  R fold<V, S, R>(Column<V?> column, Monoid<V, S, R> monoid) {
+    _schema._indexOf(column);
+    _flushPending();
+    final Monoid<Object?, Object?, Object?> erased = monoid;
+    final tracking = _aggregateCaching ? _tracking[column.name] : null;
+    final tracker = tracking == null ? null : tracking[erased];
+    if (tracker != null && !tracker.broken) {
+      return tracker.result(erased, this, column.name) as R;
+    }
+    var state = erased.identity;
+    for (final chunk in _chunks) {
+      final part =
+          _foldSeries(erased, chunk.columns[column.name]!, _deleted[chunk.id]);
+      state = erased.combine(state, part);
+    }
+    return erased.result(state) as R;
+  }
+
+  void _trackDefaults(String name) {
+    final kind = _schema[name]!.kind;
+    final tracking = _tracking[name] ??= _ColumnTracking();
+    for (final monoid in _ColumnTracking.numericDefaults) {
+      tracking.add(monoid, kind, this, name);
     }
   }
 
@@ -481,11 +512,9 @@ class DataFrame {
       chunks,
       {},
       {
-        for (final MapEntry(:key, :value) in _numericStats.entries)
+        for (final MapEntry(:key, :value) in _tracking.entries)
           key: value.copy(),
       },
-      {..._uncacheableColumns},
-      {..._tracked},
       _aggregateCaching,
     );
   }
@@ -604,23 +633,18 @@ class DataFrame {
   }
 
   /// Wraps already-typed [chunks] in a new frame with this frame's schema.
+  /// The new frame tracks the same monoids, counted from its own rows.
   DataFrame _fromSelectedChunks(List<_FrameSegment> chunks) {
-    final stats = <String, _NumericStats>{};
-    final uncacheable = <String>{};
-    for (final column in _schema) {
-      if (!_tracked.contains(column.name)) continue;
-      final columnStats = _NumericStats(trackFrequencies: false);
-      final cacheable = chunks.every(
-        (chunk) => _addSeriesToStats(columnStats, chunk.columns[column.name]!),
-      );
-      if (cacheable) {
-        stats[column.name] = columnStats;
-      } else {
-        uncacheable.add(column.name);
+    final tracking = {
+      for (final MapEntry(:key, :value) in _tracking.entries)
+        key: value.fresh(),
+    };
+    for (final MapEntry(key: name, value: columnTracking) in tracking.entries) {
+      for (final chunk in chunks) {
+        columnTracking.addChunk(chunk, name, null);
       }
     }
-    return DataFrame._(_schema, _chunkSize, chunks, {}, stats, uncacheable,
-        {..._tracked}, true);
+    return DataFrame._(_schema, _chunkSize, chunks, {}, tracking, true);
   }
 
   static Series<Object?> _takeSeries(
@@ -639,48 +663,26 @@ class DataFrame {
 
   /// Returns the sum of numeric [column] over live rows.
   ///
-  /// Owned frames return the running total instantly; frames over shared
-  /// series are scanned so outside changes stay visible.
-  num sum(Column<num?> column) {
-    _schema._indexOf(column);
-    _flushPending();
-    final cached = _aggregateCaching ? _numericStats[column.name] : null;
-    if (cached != null) return cached.sum;
+  /// The built-in [Monoids.sum]: instant when tracked, otherwise a typed
+  /// scan.
+  num sum(Column<num?> column) => fold(column, Monoids.sum);
 
-    num total = 0;
-    for (final chunk in _chunks) {
-      final values = chunk.columns[column.name]!;
-      final deleted = _deleted[chunk.id];
-      if (deleted == null) {
-        total += _typedSum(values);
-        continue;
-      }
-      for (var row = 0; row < chunk.length; row++) {
-        if (deleted[row]) continue;
-        final value = values.valueAt(row);
-        if (value != null) total += value as num;
-      }
-    }
-    return total;
-  }
-
-  /// Returns the number of live non-null values in numeric [column].
-  int count(Column<num?> column) => _numericStatsFor(column).count;
+  /// Returns the number of live non-null values in [column].
+  int count(Column<Object?> column) => fold(column, Monoids.count);
 
   /// Returns the mean of numeric [column], or `null` when it has no values.
   double? mean(Column<num?> column) {
-    final stats = _numericStatsFor(column);
-    if (stats.count == 0) return null;
-    return stats.sum / stats.count;
+    final values = count(column);
+    return values == 0 ? null : sum(column) / values;
   }
 
   /// Returns the smallest live value of [column], or `null` when empty.
   T? min<T extends num?>(Column<T> column) =>
-      _numericStatsFor(column).minimum as T?;
+      fold(column, Monoids.min<num>()) as T?;
 
   /// Returns the largest live value of [column], or `null` when empty.
   T? max<T extends num?>(Column<T> column) =>
-      _numericStatsFor(column).maximum as T?;
+      fold(column, Monoids.max<num>()) as T?;
 
   // combining and compacting
 
@@ -697,18 +699,15 @@ class DataFrame {
     }
     final (leftChunks, leftDeletes) = _copySegmentsForConcat(this);
     final (rightChunks, rightDeletes) = _copySegmentsForConcat(other);
+    // monoids tracked on both sides, joined left then right
     final aggregateCaching = _aggregateCaching && other._aggregateCaching;
-    final tracked =
-        aggregateCaching ? _tracked.intersection(other._tracked) : <String>{};
-    final numericStats = <String, _NumericStats>{};
+    final tracking = <String, _ColumnTracking>{};
     if (aggregateCaching) {
-      for (final column in _schema) {
-        if (!tracked.contains(column.name)) continue;
-        final left = _numericStats[column.name];
-        final right = other._numericStats[column.name];
-        if (left != null && right != null) {
-          numericStats[column.name] = left.copy()..merge(right);
-        }
+      for (final MapEntry(key: name, value: left) in _tracking.entries) {
+        final right = other._tracking[name];
+        if (right == null) continue;
+        final merged = left.merge(right);
+        if (!merged.isEmpty) tracking[name] = merged;
       }
     }
     return DataFrame._(
@@ -716,14 +715,7 @@ class DataFrame {
       _chunkSize,
       [...leftChunks, ...rightChunks],
       {...leftDeletes, ...rightDeletes},
-      numericStats,
-      {
-        ..._uncacheableColumns,
-        ...other._uncacheableColumns,
-        for (final name in tracked)
-          if (!numericStats.containsKey(name)) name,
-      },
-      tracked,
+      tracking,
       aggregateCaching,
     );
   }
@@ -781,6 +773,9 @@ class DataFrame {
     _livePrefix = null;
     _segmentsById = null;
     _layout++;
+    for (final tracking in _tracking.values) {
+      tracking.chunksChanged();
+    }
   }
 
   /// Copies the [pieces] rows of [column] into one typed series.
@@ -896,37 +891,11 @@ class DataFrame {
       for (final builder in _builders) builder.column.name: builder.build(),
     };
     _addChunk(series);
-    series.forEach((name, values) => _recordColumnStats(name, values));
+    final chunk = _chunks.last;
+    for (final MapEntry(key: name, value: tracking) in _tracking.entries) {
+      tracking.addChunk(chunk, name, null);
+    }
     _pendingLength = 0;
-  }
-
-  /// Folds a chunk's stored [values] into [name]'s running totals, skipping
-  /// [deleted] rows.
-  void _recordColumnStats(String name, Series<Object?> values,
-      [Bitset? deleted]) {
-    if (!_aggregateCaching || _uncacheableColumns.contains(name)) return;
-    final stats = _numericStats[name];
-    if (stats == null) return;
-    if (!_addSeriesToStats(stats, values, deleted)) {
-      _uncacheableColumns.add(name);
-      _numericStats.remove(name);
-    }
-  }
-
-  /// Adds every non-null stored value of numeric [series] to [stats],
-  /// skipping [deleted] rows.
-  ///
-  /// Returns false when a value is not finite and cannot be cached.
-  static bool _addSeriesToStats(_NumericStats stats, Series<Object?> series,
-      [Bitset? deleted]) {
-    for (var row = 0; row < series.length; row++) {
-      if (deleted != null && deleted[row]) continue;
-      final value = series.valueAt(row);
-      if (value == null) continue;
-      if (value is double && !value.isFinite) return false;
-      stats.add(value as num);
-    }
-    return true;
   }
 
   void _addChunk(Map<String, Series<Object?>> series) {
@@ -973,42 +942,6 @@ class DataFrame {
     final local = index - prefix[low];
     final deleted = _deleted[_chunks[low].id];
     return (chunk: low, row: deleted == null ? local : deleted.nthClear(local));
-  }
-
-  _NumericStats _numericStatsFor(Column<Object?> column) {
-    _schema._indexOf(column);
-    _flushPending();
-    if (_aggregateCaching) {
-      final cached = _numericStats[column.name];
-      if (cached != null) return cached;
-    }
-    final stats = _NumericStats(trackFrequencies: false);
-    for (final chunk in _chunks) {
-      final values = chunk.columns[column.name]!;
-      final deleted = _deleted[chunk.id];
-      for (var row = 0; row < chunk.length; row++) {
-        if (deleted != null && deleted[row]) continue;
-        final value = values.valueAt(row);
-        if (value != null) stats.add(value as num);
-      }
-    }
-    return stats;
-  }
-
-  /// Recounts [name]'s live values, tracking value frequencies so min and
-  /// max survive later deletes without another scan.
-  _NumericStats _rebuildNumericStats(String name) {
-    final stats = _NumericStats();
-    for (final segment in _chunks) {
-      final values = segment.columns[name]!;
-      final deleted = _deleted[segment.id];
-      for (var row = 0; row < segment.length; row++) {
-        if (deleted != null && deleted[row]) continue;
-        final value = values.valueAt(row);
-        if (value != null) stats.add(value as num);
-      }
-    }
-    return stats;
   }
 
   static int _newSegmentId() => _nextSegmentId++;
@@ -1272,102 +1205,6 @@ class DataFrameViewColumn<T> extends IterableBase<T> {
   Iterable<T> _iterate() sync* {
     for (var index = 0; index < length; index++) {
       yield this[index];
-    }
-  }
-}
-
-/// Running sum, count, min and max for one numeric column.
-///
-/// Stats start without value frequencies, so building and appending only
-/// pay for a sum and two comparisons per value. The first delete that
-/// removes the current min or max rebuilds them once with frequencies,
-/// after which every delete stays cheap.
-final class _NumericStats {
-  final SplayTreeMap<num, int> _frequencies = SplayTreeMap<num, int>();
-  bool _tracksFrequencies;
-  num sum = 0;
-  int count = 0;
-  num? _minimum;
-  num? _maximum;
-
-  _NumericStats({bool trackFrequencies = true})
-      : _tracksFrequencies = trackFrequencies;
-
-  num? get minimum => _minimum;
-  num? get maximum => _maximum;
-
-  void add(num value) {
-    if (count == 0 || value < _minimum!) _minimum = value;
-    if (count == 0 || value > _maximum!) _maximum = value;
-    sum += value;
-    count++;
-    if (_tracksFrequencies) {
-      _frequencies.update(
-        value,
-        (frequency) => frequency + 1,
-        ifAbsent: () => 1,
-      );
-    }
-  }
-
-  /// Removes [value] and returns whether [minimum] and [maximum] are still
-  /// exact; callers rebuild the stats from live rows when this is false.
-  bool remove(num value) {
-    sum -= value;
-    count--;
-    if (!_tracksFrequencies) {
-      return value != _minimum && value != _maximum;
-    }
-    final frequency = _frequencies[value];
-    if (frequency == null) return false;
-    if (frequency == 1) {
-      _frequencies.remove(value);
-      if (_frequencies.isEmpty) {
-        _minimum = null;
-        _maximum = null;
-      } else {
-        if (value == _minimum) _minimum = _frequencies.firstKey();
-        if (value == _maximum) _maximum = _frequencies.lastKey();
-      }
-    } else {
-      _frequencies[value] = frequency - 1;
-    }
-    return true;
-  }
-
-  _NumericStats copy() {
-    final result = _NumericStats(trackFrequencies: _tracksFrequencies)
-      ..sum = sum
-      ..count = count
-      .._minimum = _minimum
-      .._maximum = _maximum;
-    result._frequencies.addAll(_frequencies);
-    return result;
-  }
-
-  void merge(_NumericStats other) {
-    sum += other.sum;
-    count += other.count;
-    if (!_tracksFrequencies || !other._tracksFrequencies) {
-      _tracksFrequencies = false;
-      _frequencies.clear();
-      if (_minimum == null ||
-          other._minimum != null && other._minimum! < _minimum!) {
-        _minimum = other._minimum;
-      }
-      if (_maximum == null ||
-          other._maximum != null && other._maximum! > _maximum!) {
-        _maximum = other._maximum;
-      }
-      return;
-    }
-    other._frequencies.forEach((value, frequency) {
-      _frequencies.update(value, (current) => current + frequency,
-          ifAbsent: () => frequency);
-    });
-    if (_frequencies.isNotEmpty) {
-      _minimum = _frequencies.firstKey();
-      _maximum = _frequencies.lastKey();
     }
   }
 }

@@ -67,59 +67,84 @@ final class GroupBy {
   DataFrame count() => agg([Agg.count()]);
 }
 
-enum _AggOp { count, sum, mean, min, max, first, last }
-
-/// One aggregation for [GroupBy.agg], with a typed [column] for its result.
+/// One aggregation for [GroupBy.agg]: a [monoid] folded over [source] in
+/// each group, with a typed [column] for its result.
 ///
-/// The result column is named `source_op` (for example `age_mean`) unless
-/// `as` is given. Null values are skipped.
+/// The built-ins name their result `source_op` (for example `age_mean`)
+/// unless `as` is given, and run on typed fast paths. [Agg.fold] runs any
+/// monoid, including your own. Null values are skipped, and every group is
+/// folded in row order, so non-commutative monoids are well defined.
 final class Agg<T> {
-  final _AggOp _op;
+  /// The monoid folded over each group.
+  final Monoid<Object?, Object?, Object?> monoid;
 
-  /// The column being aggregated, or `null` for [Agg.count].
+  /// The column being aggregated, or `null` for [Agg.count], which counts
+  /// rows.
   final Column<Object?>? source;
 
   /// The result column; use it to read the grouped frame.
   final Column<T> column;
 
-  Agg._(this._op, this.source, this.column);
+  // built-ins only; picks a typed kernel instead of calling the monoid
+  final _Kernel? _kernel;
+
+  Agg._(this.monoid, this.source, this.column, this._kernel);
+
+  /// Folds [source] with any [monoid] into the [into] column.
+  ///
+  /// ```dart
+  /// final squares = Agg.fold(price, sumOfSquares, Column.doubles('sq'));
+  /// staff.groupBy([team]).agg([squares]);
+  /// ```
+  static Agg<R> fold<V, S, R>(
+          Column<V?> source, Monoid<V, S, R> monoid, Column<R> into) =>
+      Agg._(monoid, source, into, null);
 
   /// The number of rows in each group.
   static Agg<int> count({String as = 'count'}) =>
-      Agg._(_AggOp.count, null, Column.ints(as));
+      Agg._(Monoids.count, null, Column.ints(as), _Kernel.count);
 
   /// The sum of [source] in each group.
   ///
   /// Whole-number columns sum into a long column, decimals into a double.
   static Agg<num> sum(Column<num?> source, {String? as}) {
     final kind = _isWhole(source.kind) ? ColumnKind.longs : ColumnKind.doubles;
-    return Agg._(_AggOp.sum, source,
-        Column<num>._(as ?? '${source.name}_sum', kind, false));
+    return Agg._(Monoids.sum, source,
+        Column<num>._(as ?? '${source.name}_sum', kind, false), _Kernel.sum);
   }
 
   /// The mean of [source] in each group, or `null` when it has no values.
   static Agg<double?> mean(Column<num?> source, {String? as}) => Agg._(
-      _AggOp.mean,
+      Monoids.mean,
       source,
-      Column.doubles(as ?? '${source.name}_mean').nullable);
+      Column.doubles(as ?? '${source.name}_mean').nullable,
+      _Kernel.mean);
 
   /// The smallest value of [source] in each group.
   static Agg<T> min<T extends Comparable<Object>?>(Column<T> source,
           {String? as}) =>
-      Agg._(_AggOp.min, source, _like(source, as ?? '${source.name}_min'));
+      Agg._(Monoids.min<Comparable<Object>>(), source,
+          _like(source, as ?? '${source.name}_min'), _Kernel.min);
 
   /// The largest value of [source] in each group.
   static Agg<T> max<T extends Comparable<Object>?>(Column<T> source,
           {String? as}) =>
-      Agg._(_AggOp.max, source, _like(source, as ?? '${source.name}_max'));
+      Agg._(Monoids.max<Comparable<Object>>(), source,
+          _like(source, as ?? '${source.name}_max'), _Kernel.max);
 
   /// The first value of [source] seen in each group.
-  static Agg<T> first<T>(Column<T> source, {String? as}) =>
-      Agg._(_AggOp.first, source, _like(source, as ?? '${source.name}_first'));
+  static Agg<T> first<T>(Column<T> source, {String? as}) => Agg._(
+      Monoids.first<Object>(),
+      source,
+      _like(source, as ?? '${source.name}_first'),
+      _Kernel.first);
 
   /// The last value of [source] seen in each group.
-  static Agg<T> last<T>(Column<T> source, {String? as}) =>
-      Agg._(_AggOp.last, source, _like(source, as ?? '${source.name}_last'));
+  static Agg<T> last<T>(Column<T> source, {String? as}) => Agg._(
+      Monoids.last<Object>(),
+      source,
+      _like(source, as ?? '${source.name}_last'),
+      _Kernel.last);
 
   /// A result column with [source]'s kind and nullability.
   static Column<T> _like<T>(Column<T> source, String name) =>
@@ -128,19 +153,51 @@ final class Agg<T> {
   static bool _isWhole(ColumnKind kind) =>
       kind == ColumnKind.ints || kind == ColumnKind.longs;
 
-  _Accumulator _accumulator() => switch (_op) {
-        _AggOp.count => _CountAccumulator(),
-        _AggOp.sum =>
+  _Accumulator _accumulator() => switch (_kernel) {
+        null => _MonoidAccumulator(monoid),
+        _Kernel.count => _CountAccumulator(),
+        _Kernel.sum =>
           _SumAccumulator(whole: _isWhole(source!.kind), mean: false),
-        _AggOp.mean =>
+        _Kernel.mean =>
           _SumAccumulator(whole: _isWhole(source!.kind), mean: true),
-        _AggOp.min || _AggOp.max => source!.kind.isNumeric
+        _Kernel.min || _Kernel.max => source!.kind.isNumeric
             ? _NumericExtremeAccumulator(
-                whole: _isWhole(source!.kind), keepSmaller: _op == _AggOp.min)
-            : _ExtremeAccumulator(source!.name, keepSmaller: _op == _AggOp.min),
-        _AggOp.first => _PickAccumulator(source!.name, keepFirst: true),
-        _AggOp.last => _PickAccumulator(source!.name, keepFirst: false),
+                whole: _isWhole(source!.kind),
+                keepSmaller: _kernel == _Kernel.min)
+            : _ExtremeAccumulator(source!.name,
+                keepSmaller: _kernel == _Kernel.min),
+        _Kernel.first => _PickAccumulator(source!.name, keepFirst: true),
+        _Kernel.last => _PickAccumulator(source!.name, keepFirst: false),
       };
+}
+
+/// Any monoid, one state per group, folded in row order.
+final class _MonoidAccumulator extends _Accumulator {
+  final Monoid<Object?, Object?, Object?> monoid;
+  final List<Object?> _states = [];
+
+  _MonoidAccumulator(this.monoid);
+
+  @override
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    while (_states.length < groupCount) {
+      _states.add(monoid.identity);
+    }
+    final series = values!;
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id < 0) continue;
+      final value = series.valueAt(row);
+      if (value == null) continue;
+      _states[id] = monoid.combine(_states[id], monoid.lift(value));
+    }
+  }
+
+  @override
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) => [
+        for (var id = 0; id < groupCount; id++)
+          monoid.result(id < _states.length ? _states[id] : monoid.identity),
+      ];
 }
 
 // group ids

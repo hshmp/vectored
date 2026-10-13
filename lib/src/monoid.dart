@@ -1,0 +1,419 @@
+part of 'data_frame.dart';
+
+/// An aggregation described by its algebra: a [Monoid].
+///
+/// A monoid folds a column's values into one result. Each value is [lift]ed
+/// into a state, states are joined with [combine], and the final state is
+/// turned into an answer with [result]. Two laws must hold for any states
+/// `a`, `b` and `c`:
+///
+/// - **identity:** `combine(identity, a) == a == combine(a, identity)`
+/// - **associativity:** `combine(combine(a, b), c) == combine(a, combine(b, c))`
+///
+/// Those laws let Vectored fold each chunk separately and join the partial
+/// results, so a tracked monoid stays current while rows are added and
+/// deleted. The more laws an aggregation obeys, the cheaper that is:
+///
+/// | Type          | Extra law                          | Cost of a delete       |
+/// |---------------|------------------------------------|------------------------|
+/// | [Monoid]      | none; order matters                | recompute one chunk    |
+/// | [CommMonoid]  | `combine(a, b) == combine(b, a)`   | recompute one chunk    |
+/// | [CommGroup]   | `combine(a, inverse(a)) == identity` | constant time        |
+///
+/// A plain [Monoid] is folded in row order, so order-sensitive results such
+/// as "first value" are well defined. A [CommMonoid] gives the same answer
+/// in any order. A [CommGroup] can undo a value, so a delete never rescans.
+///
+/// States are treated as immutable values: [combine] and [inverse] must
+/// return new states rather than change their arguments.
+///
+/// Build one from functions, or use a ready-made one from [Monoids]:
+///
+/// ```dart
+/// final sumOfSquares = CommGroup<num, num, num>.of(
+///   identity: 0,
+///   lift: (x) => x * x,
+///   combine: (a, b) => a + b,
+///   inverse: (a) => -a,
+///   result: (s) => s,
+/// );
+/// frame.track(price, sumOfSquares);
+/// frame.fold(price, sumOfSquares);
+/// ```
+///
+/// [V] is the column value type, [S] the state type and [R] the result type.
+/// Rows without a value are skipped.
+abstract class Monoid<V, S, R> {
+  const Monoid();
+
+  /// A monoid built from functions.
+  const factory Monoid.of({
+    required S identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required R Function(S state) result,
+  }) = _FunctionMonoid<V, S, R>;
+
+  /// The state of no values at all.
+  S get identity;
+
+  /// The state of a single [value].
+  S lift(V value);
+
+  /// The state of everything in [a] followed by everything in [b].
+  S combine(S a, S b);
+
+  /// The answer for [state].
+  R result(S state);
+}
+
+/// A [Monoid] whose [combine] ignores order: `combine(a, b) == combine(b, a)`.
+abstract class CommMonoid<V, S, R> extends Monoid<V, S, R> {
+  const CommMonoid();
+
+  /// A commutative monoid built from functions.
+  const factory CommMonoid.of({
+    required S identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required R Function(S state) result,
+  }) = _FunctionCommMonoid<V, S, R>;
+}
+
+/// A [CommMonoid] where every state can be undone:
+/// `combine(a, inverse(a)) == identity`.
+///
+/// Also known as an abelian group. Deleting a value is a single
+/// `combine(state, inverse(lift(value)))`, so it never rescans.
+///
+/// Decimal sums are only approximately invertible: removing a value can
+/// leave rounding error in the last bits. Whole numbers are exact.
+abstract class CommGroup<V, S, R> extends CommMonoid<V, S, R> {
+  const CommGroup();
+
+  /// A commutative group built from functions.
+  const factory CommGroup.of({
+    required S identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required S Function(S state) inverse,
+    required R Function(S state) result,
+  }) = _FunctionCommGroup<V, S, R>;
+
+  /// The state that cancels [state].
+  S inverse(S state);
+}
+
+/// Ready-made monoids for the common aggregations.
+abstract final class Monoids {
+  /// How many values there are.
+  static const CommGroup<Object, int, int> count = _CountMonoid();
+
+  /// The total of the values; whole numbers stay whole.
+  static const CommGroup<num, num, num> sum = _SumMonoid();
+
+  /// The average of the values, or `null` when there are none.
+  static const CommGroup<num, (num, int), double?> mean = _MeanMonoid();
+
+  /// The smallest value, or `null` when there are none.
+  static CommMonoid<T, T?, T?> min<T extends Comparable<Object>>() =>
+      _ExtremeMonoid<T>(_Kernel.min);
+
+  /// The largest value, or `null` when there are none.
+  static CommMonoid<T, T?, T?> max<T extends Comparable<Object>>() =>
+      _ExtremeMonoid<T>(_Kernel.max);
+
+  /// The first value in row order, or `null` when there are none.
+  static Monoid<T, T?, T?> first<T extends Object>() => _PickMonoid<T>(true);
+
+  /// The last value in row order, or `null` when there are none.
+  static Monoid<T, T?, T?> last<T extends Object>() => _PickMonoid<T>(false);
+
+  /// Checks [monoid]'s laws on every combination of [samples], throwing a
+  /// [MonoidLawError] that names the first law broken.
+  ///
+  /// Checks identity and associativity, plus commutativity for a
+  /// [CommMonoid] and inverses for a [CommGroup]. States are compared with
+  /// [equals], `==` by default; pass a tolerance for decimal states.
+  ///
+  /// ```dart
+  /// Monoids.verify(sumOfSquares, [1, 2, 3.5, -4]);
+  /// ```
+  static void verify<V, S, R>(
+    Monoid<V, S, R> monoid,
+    List<V> samples, {
+    bool Function(S a, S b)? equals,
+  }) {
+    final same = equals ?? (S a, S b) => a == b;
+    final states = [monoid.identity, for (final v in samples) monoid.lift(v)];
+    void check(bool holds, String law, String detail) {
+      if (!holds) throw MonoidLawError(law, detail);
+    }
+
+    // simplest laws first, so the reported failure is the most telling
+    final e = monoid.identity;
+    for (final a in states) {
+      check(same(monoid.combine(e, a), a), 'left identity',
+          'combine(identity, $a) != $a');
+      check(same(monoid.combine(a, e), a), 'right identity',
+          'combine($a, identity) != $a');
+    }
+    if (monoid is CommGroup<V, S, R>) {
+      for (final a in states) {
+        check(same(monoid.combine(a, monoid.inverse(a)), e), 'inverse',
+            'combine($a, inverse($a)) != identity');
+      }
+    }
+    if (monoid is CommMonoid<V, S, R>) {
+      for (final a in states) {
+        for (final b in states) {
+          check(same(monoid.combine(a, b), monoid.combine(b, a)),
+              'commutativity', 'combine($a, $b) != combine($b, $a)');
+        }
+      }
+    }
+    for (final a in states) {
+      for (final b in states) {
+        for (final c in states) {
+          check(
+            same(monoid.combine(monoid.combine(a, b), c),
+                monoid.combine(a, monoid.combine(b, c))),
+            'associativity',
+            'combine(combine($a, $b), $c) != combine($a, combine($b, $c))',
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Thrown by [Monoids.verify] when a monoid breaks one of its laws.
+final class MonoidLawError extends Error {
+  /// The law that failed, such as `associativity`.
+  final String law;
+
+  /// The states that showed the failure.
+  final String detail;
+
+  MonoidLawError(this.law, this.detail);
+
+  @override
+  String toString() => 'MonoidLawError: $law fails: $detail';
+}
+
+// function-built monoids
+
+final class _FunctionMonoid<V, S, R> extends Monoid<V, S, R> {
+  @override
+  final S identity;
+  final S Function(V) _lift;
+  final S Function(S, S) _combine;
+  final R Function(S) _result;
+
+  const _FunctionMonoid({
+    required this.identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required R Function(S state) result,
+  })  : _lift = lift,
+        _combine = combine,
+        _result = result;
+
+  @override
+  S lift(V value) => _lift(value);
+
+  @override
+  S combine(S a, S b) => _combine(a, b);
+
+  @override
+  R result(S state) => _result(state);
+}
+
+final class _FunctionCommMonoid<V, S, R> extends CommMonoid<V, S, R> {
+  @override
+  final S identity;
+  final S Function(V) _lift;
+  final S Function(S, S) _combine;
+  final R Function(S) _result;
+
+  const _FunctionCommMonoid({
+    required this.identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required R Function(S state) result,
+  })  : _lift = lift,
+        _combine = combine,
+        _result = result;
+
+  @override
+  S lift(V value) => _lift(value);
+
+  @override
+  S combine(S a, S b) => _combine(a, b);
+
+  @override
+  R result(S state) => _result(state);
+}
+
+final class _FunctionCommGroup<V, S, R> extends CommGroup<V, S, R> {
+  @override
+  final S identity;
+  final S Function(V) _lift;
+  final S Function(S, S) _combine;
+  final S Function(S) _inverse;
+  final R Function(S) _result;
+
+  const _FunctionCommGroup({
+    required this.identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required S Function(S state) inverse,
+    required R Function(S state) result,
+  })  : _lift = lift,
+        _combine = combine,
+        _inverse = inverse,
+        _result = result;
+
+  @override
+  S lift(V value) => _lift(value);
+
+  @override
+  S combine(S a, S b) => _combine(a, b);
+
+  @override
+  S inverse(S state) => _inverse(state);
+
+  @override
+  R result(S state) => _result(state);
+}
+
+// built-ins; the kernel lets the engine pick a typed fast path
+
+enum _Kernel { count, sum, mean, min, max, first, last }
+
+/// Marks a ready-made monoid. Built-ins compare equal by kernel, so
+/// `Monoids.min<int>()` and `Monoids.min<num>()` name the same tracker.
+mixin _Builtin {
+  _Kernel get kernel;
+
+  @override
+  bool operator ==(Object other) => other is _Builtin && other.kernel == kernel;
+
+  @override
+  int get hashCode => kernel.hashCode;
+}
+
+final class _CountMonoid extends CommGroup<Object, int, int> with _Builtin {
+  const _CountMonoid();
+
+  @override
+  _Kernel get kernel => _Kernel.count;
+
+  @override
+  int get identity => 0;
+
+  @override
+  int lift(Object value) => 1;
+
+  @override
+  int combine(int a, int b) => a + b;
+
+  @override
+  int inverse(int state) => -state;
+
+  @override
+  int result(int state) => state;
+}
+
+final class _SumMonoid extends CommGroup<num, num, num> with _Builtin {
+  const _SumMonoid();
+
+  @override
+  _Kernel get kernel => _Kernel.sum;
+
+  @override
+  num get identity => 0;
+
+  @override
+  num lift(num value) => value;
+
+  @override
+  num combine(num a, num b) => a + b;
+
+  @override
+  num inverse(num state) => -state;
+
+  @override
+  num result(num state) => state;
+}
+
+final class _MeanMonoid extends CommGroup<num, (num, int), double?>
+    with _Builtin {
+  const _MeanMonoid();
+
+  @override
+  _Kernel get kernel => _Kernel.mean;
+
+  @override
+  (num, int) get identity => (0, 0);
+
+  @override
+  (num, int) lift(num value) => (value, 1);
+
+  @override
+  (num, int) combine((num, int) a, (num, int) b) => (a.$1 + b.$1, a.$2 + b.$2);
+
+  @override
+  (num, int) inverse((num, int) state) => (-state.$1, -state.$2);
+
+  @override
+  double? result((num, int) state) =>
+      state.$2 == 0 ? null : state.$1 / state.$2;
+}
+
+final class _ExtremeMonoid<T extends Comparable<Object>>
+    extends CommMonoid<T, T?, T?> with _Builtin {
+  @override
+  final _Kernel kernel;
+
+  const _ExtremeMonoid(this.kernel);
+
+  @override
+  T? get identity => null;
+
+  @override
+  T? lift(T value) => value;
+
+  @override
+  T? combine(T? a, T? b) {
+    if (a == null) return b;
+    if (b == null) return a;
+    final order = a.compareTo(b);
+    return (kernel == _Kernel.min ? order <= 0 : order >= 0) ? a : b;
+  }
+
+  @override
+  T? result(T? state) => state;
+}
+
+final class _PickMonoid<T extends Object> extends Monoid<T, T?, T?>
+    with _Builtin {
+  final bool _first;
+
+  const _PickMonoid(this._first);
+
+  @override
+  _Kernel get kernel => _first ? _Kernel.first : _Kernel.last;
+
+  @override
+  T? get identity => null;
+
+  @override
+  T? lift(T value) => value;
+
+  @override
+  T? combine(T? a, T? b) => _first ? (a ?? b) : (b ?? a);
+
+  @override
+  T? result(T? state) => state;
+}

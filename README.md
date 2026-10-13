@@ -198,6 +198,35 @@ byTeam.get(average.column, 1); // 70.0
 `Agg` offers `count`, `sum`, `mean`, `min`, `max`, `first` and `last`, and
 each one hands you a typed column for reading its result.
 
+## Your own live aggregations
+
+Describe an aggregation by its algebra, and Vectored keeps it current as
+you edit, just like the built-in totals. Pick the type that fits:
+
+- `Monoid`: values combine in order, like joining text.
+- `CommMonoid`: order doesn't matter, like a bitwise OR.
+- `CommGroup`: every value can be undone, like a sum. Deletes then cost
+  nothing extra, however big the table.
+
+```dart
+final sumOfSquares = CommGroup<num, num, num>.of(
+  identity: 0,
+  lift: (x) => x * x,
+  combine: (a, b) => a + b,
+  inverse: (a) => -a,
+  result: (s) => s,
+);
+
+staff.track(salary, sumOfSquares);
+staff.fold(salary, sumOfSquares); // 25500
+
+final squares = Agg.fold(salary, sumOfSquares, Column.longs('squares'));
+staff.groupBy([team]).agg([squares]).get(squares.column, 0); // 15500
+```
+
+Not sure your aggregation obeys the rules? `Monoids.verify(sumOfSquares,
+[1, 2, 3])` checks it and names any law it breaks.
+
 ## Missing values and yes/no columns
 
 Mark a column `.nullable` when a value can be unknown. Totals and averages
