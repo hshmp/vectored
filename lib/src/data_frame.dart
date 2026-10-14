@@ -13,6 +13,7 @@ import 'text_series.dart';
 part 'condition.dart';
 part 'group_by.dart';
 part 'index.dart';
+part 'live_group_by.dart';
 part 'monoid.dart';
 part 'schema.dart';
 part 'sort.dart';
@@ -40,6 +41,7 @@ class DataFrame {
   final bool _aggregateCaching;
 
   final List<SortedIndex<Object?>> _indexes = [];
+  final List<LiveGroupBy> _liveGroups = [];
 
   // bumped when chunks are rebuilt, so indexes know to start over
   int _layout = 0;
@@ -258,6 +260,9 @@ class DataFrame {
     (_deleted[chunk.id] ??= Bitset(chunk.length)).set(location.row);
     _deletedCount++;
     _livePrefix = null;
+    for (final live in _liveGroups) {
+      live._onRowDeleted(chunk, location.row);
+    }
     for (final MapEntry(key: name, value: tracking) in _tracking.entries) {
       final value = chunk.columns[name]!.valueAt(location.row);
       if (value != null) tracking.removeValue(value, chunk, this, name);
@@ -310,6 +315,7 @@ class DataFrame {
     _segmentsById = null;
     _tracking.remove(column.name);
     _indexes.removeWhere((index) => index.column.name == column.name);
+    _liveGroups.removeWhere((live) => live._uses(column.name));
   }
 
   // tracking
@@ -906,6 +912,9 @@ class DataFrame {
     _segmentsById = null;
     for (final index in _indexes) {
       index._onChunkAdded(segment);
+    }
+    for (final live in _liveGroups) {
+      live._onChunkAdded(segment);
     }
   }
 

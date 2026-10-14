@@ -1,0 +1,387 @@
+part of 'data_frame.dart';
+
+/// A grouped result that keeps itself current as the frame changes.
+///
+/// Created by [GroupBy.live]. Every [DataFrame.add] and
+/// [DataFrame.deleteRow] updates only the groups it touches, so asking for
+/// the result never regroups the whole frame.
+///
+/// ```dart
+/// final average = Agg.mean(salary);
+/// final byTeam = staff.groupBy([team]).live([Agg.count(), average]);
+///
+/// staff.add((row) => row..set(team, 'web')..set(salary, 100));
+/// byTeam.toFrame(); // already includes the new row
+/// ```
+///
+/// How cheaply an edit is absorbed follows the aggregation's algebra:
+///
+/// - **[CommGroup]** (count, sum, mean, and your own groups): an add or a
+///   delete is a constant-time update of one group.
+/// - **Any other [Monoid]** (min, max, first, last, and your own): each
+///   chunk keeps a partial result per group. A delete refolds that group's
+///   rows in one chunk; the group's total is rejoined on the next read.
+///
+/// Groups appear in the order their keys were first seen, and a group whose
+/// rows are all deleted is left out of the result. After [DataFrame.compact]
+/// the groups are rebuilt once, on the next read. Call [close] when the
+/// result is no longer needed, so the frame stops updating it.
+final class LiveGroupBy {
+  final DataFrame _frame;
+  final List<Column<Object?>> _keys;
+  final List<Agg<Object?>> _aggs;
+
+  late _GroupEncoder _encoder;
+
+  // group id of every row, per chunk id; deleted rows hold -1
+  final Map<int, Int32List> _ids = {};
+
+  // live rows per group
+  Int64List _rows = Int64List(0);
+  int _liveGroups = 0;
+  late List<_LiveAgg> _states;
+  int _layout = -1;
+  bool _closed = false;
+
+  LiveGroupBy._(this._frame, this._keys, this._aggs) {
+    _rebuild();
+  }
+
+  /// The number of groups with at least one live row.
+  int get length {
+    _sync();
+    return _liveGroups;
+  }
+
+  /// Returns the current result as a new frame: the key columns, then one
+  /// column per agg, one row per group.
+  ///
+  /// Costs one pass over the groups; the rows themselves are not touched.
+  DataFrame toFrame() {
+    _sync();
+    final groupCount = _encoder.groupCount;
+    final live = [
+      for (var group = 0; group < groupCount; group++)
+        if (_rows[group] > 0) group,
+    ];
+    final keys = _encoder.keyColumns();
+    final output = DataFrame(
+      [..._keys, for (final agg in _aggs) agg.column],
+      chunkSize: _frame._chunkSize,
+    );
+    output._load([
+      for (final values in keys) [for (final group in live) values[group]],
+      for (final state in _states)
+        () {
+          final results = state.results(groupCount, this);
+          return [for (final group in live) results[group]];
+        }(),
+    ]);
+    return output;
+  }
+
+  /// Stops keeping this result current; reading it afterwards throws.
+  void close() {
+    _closed = true;
+    _frame._liveGroups.remove(this);
+  }
+
+  /// Brings the result up to date with the frame before a read.
+  void _sync() {
+    if (_closed) throw StateError('This live group-by was closed');
+    _frame._flushPending();
+    if (_layout != _frame._layout) _rebuild();
+  }
+
+  void _rebuild() {
+    _encoder = _GroupEncoder(_keys);
+    _ids.clear();
+    _rows = Int64List(0);
+    _liveGroups = 0;
+    _states = [for (final agg in _aggs) _LiveAgg.of(agg)];
+    _layout = _frame._layout;
+    for (final chunk in _frame._chunks) {
+      _absorb(chunk, _frame._deleted[chunk.id]);
+    }
+  }
+
+  /// Notes a chunk the frame just added.
+  void _onChunkAdded(_FrameSegment chunk) {
+    // after a compaction the next read rebuilds everything
+    if (_layout != _frame._layout) return;
+    _absorb(chunk, null);
+  }
+
+  void _absorb(_FrameSegment chunk, Bitset? deleted) {
+    final ids = _encoder.encode(chunk, deleted);
+    _ids[chunk.id] = ids;
+    final groupCount = _encoder.groupCount;
+    final rows = _rows = _growInts(_rows, groupCount);
+    for (var row = 0; row < ids.length; row++) {
+      final group = ids[row];
+      if (group < 0) continue;
+      if (rows[group]++ == 0) _liveGroups++;
+    }
+    for (final state in _states) {
+      state.addChunk(chunk, ids, groupCount);
+    }
+  }
+
+  /// Notes that [row] of [chunk] was just deleted.
+  void _onRowDeleted(_FrameSegment chunk, int row) {
+    if (_layout != _frame._layout) return;
+    final ids = _ids[chunk.id]!;
+    final group = ids[row];
+    if (group < 0) return;
+    // refolds then skip the row without consulting the frame
+    ids[row] = -1;
+    if (--_rows[group] == 0) _liveGroups--;
+    for (final state in _states) {
+      state.remove(chunk, row, group, ids);
+    }
+  }
+
+  bool _uses(String column) =>
+      _keys.any((key) => key.name == column) ||
+      _aggs.any((agg) => agg.source?.name == column);
+}
+
+/// One aggregation's per-group state inside a [LiveGroupBy].
+sealed class _LiveAgg {
+  factory _LiveAgg.of(Agg<Object?> agg) {
+    final kernel = agg._kernel;
+    if (kernel == _Kernel.count) return _LiveRowCount();
+    if (kernel == _Kernel.sum || kernel == _Kernel.mean) {
+      final kind = agg.source!.kind;
+      return _LiveSum(agg.source!.name,
+          whole: kind == ColumnKind.ints || kind == ColumnKind.longs,
+          mean: kernel == _Kernel.mean);
+    }
+    final monoid = agg.monoid;
+    final source = agg.source!.name;
+    return monoid is CommGroup<Object?, Object?, Object?>
+        ? _LiveGroupMonoid(monoid, source)
+        : _LiveChunkMonoid(monoid, source);
+  }
+
+  /// Folds a new chunk's rows into their groups; ids of -1 are skipped.
+  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount);
+
+  /// Takes back [row] of [chunk], which belonged to [group]. Its entry in
+  /// [ids] is already -1.
+  void remove(_FrameSegment chunk, int row, int group, Int32List ids);
+
+  /// One result per group id, including groups with no live rows.
+  List<Object?> results(int groupCount, LiveGroupBy owner);
+}
+
+/// [Agg.count]: read straight from the live row counts.
+final class _LiveRowCount implements _LiveAgg {
+  @override
+  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {}
+
+  @override
+  void remove(_FrameSegment chunk, int row, int group, Int32List ids) {}
+
+  @override
+  List<Object?> results(int groupCount, LiveGroupBy owner) =>
+      Int64List.sublistView(_growInts(owner._rows, groupCount), 0, groupCount);
+}
+
+/// Built-in sum and mean: typed arrays, exact for whole numbers.
+final class _LiveSum implements _LiveAgg {
+  final String source;
+  final bool whole;
+  final bool mean;
+  Int64List _wholeSums = Int64List(0);
+  Float64List _decimalSums = Float64List(0);
+  Int64List _counts = Int64List(0);
+
+  _LiveSum(this.source, {required this.whole, required this.mean});
+
+  @override
+  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+    final series = chunk.columns[source]!;
+    final nulls = series.nulls;
+    final counts = _counts = _growInts(_counts, groupCount);
+    if (whole) {
+      final sums = _wholeSums = _growInts(_wholeSums, groupCount);
+      switch (series) {
+        case IntSeries(:final tensor):
+          _sumInts(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        case LongSeries(:final tensor):
+          _sumLongs(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        default:
+          throw StateError('Not a whole-number series');
+      }
+    } else {
+      final sums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+      switch (series) {
+        case FloatSeries(:final tensor):
+          _sumFloats(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        case DoubleSeries(:final tensor):
+          _sumDoubles(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+        default:
+          throw StateError('Not a decimal series');
+      }
+    }
+  }
+
+  @override
+  void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
+    final value = chunk.columns[source]!.valueAt(row);
+    if (value == null) return;
+    _counts[group]--;
+    if (whole) {
+      _wholeSums[group] -= value as int;
+    } else {
+      _decimalSums[group] -= value as double;
+    }
+  }
+
+  @override
+  List<Object?> results(int groupCount, LiveGroupBy owner) {
+    final counts = _counts = _growInts(_counts, groupCount);
+    final wholeSums = _wholeSums = _growInts(_wholeSums, groupCount);
+    final decimalSums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+    if (!mean) {
+      return whole
+          ? Int64List.sublistView(wholeSums, 0, groupCount)
+          : Float64List.sublistView(decimalSums, 0, groupCount);
+    }
+    return [
+      for (var group = 0; group < groupCount; group++)
+        counts[group] == 0
+            ? null
+            : (whole ? wholeSums[group] : decimalSums[group]) / counts[group],
+    ];
+  }
+}
+
+/// Any [CommGroup]: one state per group, deletes apply the inverse.
+final class _LiveGroupMonoid implements _LiveAgg {
+  final CommGroup<Object?, Object?, Object?> monoid;
+  final String source;
+  final List<Object?> _states = [];
+
+  _LiveGroupMonoid(this.monoid, this.source);
+
+  void _grow(int groupCount) {
+    while (_states.length < groupCount) {
+      _states.add(monoid.identity);
+    }
+  }
+
+  @override
+  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+    _grow(groupCount);
+    final series = chunk.columns[source]!;
+    for (var row = 0; row < ids.length; row++) {
+      final group = ids[row];
+      if (group < 0) continue;
+      final value = series.valueAt(row);
+      if (value == null) continue;
+      _states[group] = monoid.combine(_states[group], monoid.lift(value));
+    }
+  }
+
+  @override
+  void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
+    final value = chunk.columns[source]!.valueAt(row);
+    if (value == null) return;
+    _states[group] =
+        monoid.combine(_states[group], monoid.inverse(monoid.lift(value)));
+  }
+
+  @override
+  List<Object?> results(int groupCount, LiveGroupBy owner) {
+    _grow(groupCount);
+    return [for (final state in _states) monoid.result(state)];
+  }
+}
+
+/// Any other [Monoid]: per group, a partial state for each chunk it has
+/// rows in.
+///
+/// Appends join new partials onto group totals in order. A delete refolds
+/// one group's rows in one chunk and marks the group; a marked group is
+/// rejoined from its own partials on the next read, so the cost depends on
+/// how many chunks that group spans, not on the size of the frame.
+///
+/// Partials are kept in insertion order, which is chunk order: chunks are
+/// absorbed in order, and a partial is only ever updated or dropped, never
+/// re-added, since deleting rows can't give a chunk new values.
+final class _LiveChunkMonoid implements _LiveAgg {
+  final Monoid<Object?, Object?, Object?> monoid;
+  final String source;
+
+  // group id -> chunk id -> partial, in chunk order
+  final List<Map<int, Object?>> _partials = [];
+  final List<Object?> _totals = [];
+  final Set<int> _dirty = {};
+
+  _LiveChunkMonoid(this.monoid, this.source);
+
+  void _grow(int groupCount) {
+    while (_totals.length < groupCount) {
+      _totals.add(monoid.identity);
+      _partials.add(<int, Object?>{});
+    }
+  }
+
+  @override
+  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+    _grow(groupCount);
+    final series = chunk.columns[source]!;
+    final partial = <int, Object?>{};
+    for (var row = 0; row < ids.length; row++) {
+      final group = ids[row];
+      if (group < 0) continue;
+      final value = series.valueAt(row);
+      if (value == null) continue;
+      partial[group] =
+          monoid.combine(partial[group] ?? monoid.identity, monoid.lift(value));
+    }
+    // a new chunk comes after every existing one, so order is kept
+    partial.forEach((group, state) {
+      _partials[group][chunk.id] = state;
+      if (!_dirty.contains(group)) {
+        _totals[group] = monoid.combine(_totals[group], state);
+      }
+    });
+  }
+
+  @override
+  void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
+    final series = chunk.columns[source]!;
+    var state = monoid.identity;
+    var any = false;
+    for (var at = 0; at < ids.length; at++) {
+      if (ids[at] != group) continue;
+      final value = series.valueAt(at);
+      if (value == null) continue;
+      state = monoid.combine(state, monoid.lift(value));
+      any = true;
+    }
+    if (any) {
+      _partials[group][chunk.id] = state;
+    } else {
+      _partials[group].remove(chunk.id);
+    }
+    _dirty.add(group);
+  }
+
+  @override
+  List<Object?> results(int groupCount, LiveGroupBy owner) {
+    _grow(groupCount);
+    for (final group in _dirty) {
+      var total = monoid.identity;
+      for (final state in _partials[group].values) {
+        total = monoid.combine(total, state);
+      }
+      _totals[group] = total;
+    }
+    _dirty.clear();
+    return [for (final total in _totals) monoid.result(total)];
+  }
+}

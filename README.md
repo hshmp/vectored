@@ -198,6 +198,22 @@ byTeam.get(average.column, 1); // 70.0
 `Agg` offers `count`, `sum`, `mean`, `min`, `max`, `first` and `last`, and
 each one hands you a typed column for reading its result.
 
+## Live grouping
+
+Add `.live` and the grouped result keeps itself up to date. Each edit
+updates only the group it touches, so refreshing a dashboard stays instant
+however big the table is.
+
+```dart
+final byTeamLive = staff.groupBy([team]).live([Agg.count(), Agg.sum(salary)]);
+
+staff.add((row) => row
+  ..set(team, 'app')
+  ..set(salary, 100));
+
+byTeamLive.toFrame().rowAt(1); // {team: app, count: 3, salary_sum: 240}
+```
+
 ## Your own live aggregations
 
 Describe an aggregation by its algebra, and Vectored keeps it current as
@@ -218,7 +234,7 @@ final sumOfSquares = CommGroup<num, num, num>.of(
 );
 
 staff.track(salary, sumOfSquares);
-staff.fold(salary, sumOfSquares); // 25500
+staff.fold(salary, sumOfSquares); // 35500
 
 final squares = Agg.fold(salary, sumOfSquares, Column.longs('squares'));
 staff.groupBy([team]).agg([squares]).get(squares.column, 0); // 15500

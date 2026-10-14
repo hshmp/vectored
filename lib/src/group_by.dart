@@ -65,6 +65,36 @@ final class GroupBy {
 
   /// Returns one row per group with the key columns and a `count` column.
   DataFrame count() => agg([Agg.count()]);
+
+  /// Returns a [LiveGroupBy] that keeps [aggs] per group current as rows
+  /// are added and deleted, instead of computing them once.
+  ///
+  /// ```dart
+  /// final byTeam = staff.groupBy([team]).live([Agg.count()]);
+  /// byTeam.toFrame(); // always up to date
+  /// ```
+  LiveGroupBy live(List<Agg<Object?>> aggs) {
+    if (aggs.isEmpty) {
+      throw ArgumentError.value(aggs, 'aggs', 'Ask for at least one agg');
+    }
+    for (final agg in aggs) {
+      if (agg.source case final source?) _frame._schema._indexOf(source);
+    }
+    if (!_frame._aggregateCaching) {
+      throw StateError('Frames over shared series cannot keep live groups');
+    }
+    final names = <String>{for (final key in _keys) key.name};
+    for (final agg in aggs) {
+      if (!names.add(agg.column.name)) {
+        throw ArgumentError.value(
+            agg.column.name, 'aggs', 'Two result columns share a name');
+      }
+    }
+    _frame._flushPending();
+    final live = LiveGroupBy._(_frame, _keys, List.unmodifiable(aggs));
+    _frame._liveGroups.add(live);
+    return live;
+  }
 }
 
 /// One aggregation for [GroupBy.agg]: a [monoid] folded over [source] in
