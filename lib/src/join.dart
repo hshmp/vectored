@@ -31,12 +31,19 @@ final class _KeyedRows {
     var at = 0;
     for (final chunk in rows.chunks) {
       final deleted = frame._deleted[chunk.id];
-      final chunkIds = encoder.encodeWith(keys, chunk, deleted);
+      // each key is read once, for both its ids and its missing rows
+      final series = [for (final key in keys) key._series(chunk)];
+      final chunkIds = encoder.encodeSeries(series, deleted);
       Bitset? missing;
-      for (final key in keys) {
-        if (key._series(chunk).nulls case final nulls?) {
+      for (final values in series) {
+        if (values.nulls case final nulls?) {
           missing = missing == null ? nulls : missing | nulls;
         }
+      }
+      if (deleted == null && missing == null) {
+        ids.setRange(at, at + chunk.length, chunkIds);
+        at += chunk.length;
+        continue;
       }
       for (var row = 0; row < chunk.length; row++) {
         if (deleted != null && deleted[row]) continue;
@@ -164,35 +171,57 @@ extension on DataFrame {
       if (id >= 0) members[fill[id]++] = row;
     }
 
-    final leftRows = <int>[];
-    final rightRows = <int>[];
-    final matched = everyKey ? Bitset(right.ids.length) : null;
-    for (var row = 0; row < left.ids.length; row++) {
-      final id = left.ids[row];
-      final start = id >= 0 && id < known ? starts[id] : 0;
-      final end = id >= 0 && id < known ? starts[id + 1] : 0;
-      if (start == end) {
-        if (keep == Keep.onlyMatches) continue;
-        leftRows.add(row);
-        rightRows.add(-1);
-        continue;
-      }
-      for (var at = start; at < end; at++) {
-        leftRows.add(row);
-        rightRows.add(members[at]);
-        matched?.set(members[at]);
+    // count first, so the row plan fills fixed typed arrays
+    final leftIds = left.ids;
+    final onlyMatches = keep == Keep.onlyMatches;
+    final seen = everyKey ? Bitset(known) : null;
+    var total = 0;
+    for (var row = 0; row < leftIds.length; row++) {
+      final id = leftIds[row];
+      final matches = id >= 0 && id < known ? starts[id + 1] - starts[id] : 0;
+      if (matches > 0) {
+        total += matches;
+        seen?.set(id);
+      } else if (!onlyMatches) {
+        total++;
       }
     }
-    if (matched != null) {
-      for (var row = 0; row < right.ids.length; row++) {
-        if (matched[row]) continue;
-        leftRows.add(-1);
-        rightRows.add(row);
+    var unmatched = 0;
+    if (seen != null) {
+      for (final id in right.ids) {
+        if (id < 0 || !seen[id]) unmatched++;
       }
     }
 
-    return _joined(other, left.rows, right.rows, Int32List.fromList(leftRows),
-        Int32List.fromList(rightRows), leftColumns, rightColumns, merged);
+    final leftRows = Int32List(total + unmatched);
+    final rightRows = Int32List(total + unmatched);
+    var at = 0;
+    for (var row = 0; row < leftIds.length; row++) {
+      final id = leftIds[row];
+      final start = id >= 0 && id < known ? starts[id] : 0;
+      final end = id >= 0 && id < known ? starts[id + 1] : 0;
+      if (start == end) {
+        if (onlyMatches) continue;
+        leftRows[at] = row;
+        rightRows[at++] = -1;
+        continue;
+      }
+      for (var match = start; match < end; match++) {
+        leftRows[at] = row;
+        rightRows[at++] = members[match];
+      }
+    }
+    if (seen != null) {
+      for (var row = 0; row < right.ids.length; row++) {
+        final id = right.ids[row];
+        if (id >= 0 && seen[id]) continue;
+        leftRows[at] = -1;
+        rightRows[at++] = row;
+      }
+    }
+
+    return _joined(other, left.rows, right.rows, leftRows, rightRows,
+        leftColumns, rightColumns, merged);
   }
 
   /// Gathers the planned rows into a new frame, chunk by chunk.
@@ -235,37 +264,61 @@ extension on DataFrame {
       for (final (_, column) in rightColumns) column,
     ]);
 
-    final chunks = <_FrameSegment>[];
+    // where every output row comes from, worked out once for all columns
     final total = leftRows.length;
-    final leftChunks = left.chunks.length;
+    final leftSource = Int32List(total);
+    final leftRow = Int32List(total);
+    final rightSource = Int32List(total);
+    final rightRow = Int32List(total);
+    final leftChunkOf = left.chunkOf;
+    final leftRowOf = left.rowOf;
+    final rightChunkOf = right.chunkOf;
+    final rightRowOf = right.rowOf;
+    for (var i = 0; i < total; i++) {
+      final l = leftRows[i];
+      final r = rightRows[i];
+      if (l < 0) {
+        leftSource[i] = -1;
+      } else {
+        leftSource[i] = leftChunkOf[l];
+        leftRow[i] = leftRowOf[l];
+      }
+      if (r < 0) {
+        rightSource[i] = -1;
+      } else {
+        rightSource[i] = rightChunkOf[r];
+        rightRow[i] = rightRowOf[r];
+      }
+    }
+    // a merged key takes this table's row, or else the other's
+    var keySource = leftSource;
+    var keyRow = leftRow;
+    if (gatherers.values.any((entry) => entry.$2)) {
+      keySource = Int32List.fromList(leftSource);
+      keyRow = Int32List.fromList(leftRow);
+      final leftChunks = left.chunks.length;
+      for (var i = 0; i < total; i++) {
+        if (leftSource[i] >= 0 || rightSource[i] < 0) continue;
+        keySource[i] = leftChunks + rightSource[i];
+        keyRow[i] = rightRow[i];
+      }
+    }
+
+    final chunks = <_FrameSegment>[];
     for (var start = 0; start < total; start += _chunkSize) {
       final end = start + _chunkSize < total ? start + _chunkSize : total;
-      final count = end - start;
-      final leftSource = Int32List(count);
-      final leftRow = Int32List(count);
-      final rightSource = Int32List(count);
-      final rightRow = Int32List(count);
-      final keySource = Int32List(count);
-      final keyRow = Int32List(count);
-      for (var i = 0; i < count; i++) {
-        final l = leftRows[start + i];
-        final r = rightRows[start + i];
-        leftSource[i] = l < 0 ? -1 : left.chunkOf[l];
-        leftRow[i] = l < 0 ? 0 : left.rowOf[l];
-        rightSource[i] = r < 0 ? -1 : right.chunkOf[r];
-        rightRow[i] = r < 0 ? 0 : right.rowOf[r];
-        keySource[i] =
-            l >= 0 ? leftSource[i] : (r < 0 ? -1 : leftChunks + rightSource[i]);
-        keyRow[i] = l >= 0 ? leftRow[i] : rightRow[i];
-      }
+      Int32List slice(Int32List list) =>
+          Int32List.sublistView(list, start, end);
       chunks.add(_FrameSegment(
         _SeriesChunk({
           for (final column in schema)
             column.name: switch (gatherers[column.name]!) {
-              (final gatherer, true) => gatherer.build(keySource, keyRow),
+              (final gatherer, true) =>
+                gatherer.build(slice(keySource), slice(keyRow)),
               (final gatherer, _) when rightSide.contains(column.name) =>
-                gatherer.build(rightSource, rightRow),
-              (final gatherer, _) => gatherer.build(leftSource, leftRow),
+                gatherer.build(slice(rightSource), slice(rightRow)),
+              (final gatherer, _) =>
+                gatherer.build(slice(leftSource), slice(leftRow)),
             },
         }),
         DataFrame._newSegmentId(),

@@ -166,4 +166,48 @@ void main() {
         equals(20000));
     expect(counts.get(user, 0), equals('user-0'));
   });
+
+  test('whole-number keys keep one group as the key range widens', () {
+    final random = Random(9);
+    final key = Column.longs('key');
+    // a small first chunk, then far values, then the gaps between
+    final values = <int>[
+      for (var i = 0; i < 16; i++) i,
+      1 << 40,
+      -(1 << 40),
+      5000,
+      70000,
+      for (var i = 0; i < 3000; i++) random.nextInt(200000) - 50000,
+      1 << 40,
+      5000,
+      70000,
+      3,
+    ];
+    // and a wide first chunk, then thousands of dense keys, so the hash
+    // table hands over to a direct array part way through
+    final wideFirst = <int>[
+      1 << 50,
+      -(1 << 50),
+      for (var i = 0; i < 14; i++) i * 1000003,
+      for (var i = 0; i < 5000; i++) random.nextInt(8000),
+      1 << 50,
+      7,
+      1000003,
+    ];
+    for (final data in [values, wideFirst]) {
+      final frame = DataFrame.of([key.of(data)], chunkSize: 16);
+      final counts = <int, int>{};
+      for (final value in data) {
+        counts[value] = (counts[value] ?? 0) + 1;
+      }
+      final result = frame.groupBy([key]).count();
+      expect(result.length, equals(counts.length));
+      for (var i = 0; i < result.length; i++) {
+        expect(result.get(Agg.count().column, i),
+            equals(counts[result.get(key, i)]));
+      }
+      expect(result.values(key), equals(counts.keys.toList()),
+          reason: 'groups keep first-seen order');
+    }
+  });
 }

@@ -401,14 +401,18 @@ final class _GroupEncoder {
   /// Like [encode], reading the key values through [keys] instead, so a
   /// second frame shares these ids: equal keys get equal ids.
   Int32List encodeWith(
-      List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted) {
+          List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted) =>
+      encodeSeries([for (final key in keys) key._series(chunk)], deleted);
+
+  /// Like [encode], for key values already read as [series].
+  Int32List encodeSeries(List<Series<Object?>> series, Bitset? deleted) {
     final parts = [
-      for (var k = 0; k < keys.length; k++)
-        _encoders[k].encode(keys[k]._series(chunk), deleted),
+      for (var k = 0; k < series.length; k++)
+        _encoders[k].encode(series[k], deleted),
     ];
     if (_pairs.isEmpty) return parts.first;
 
-    final ids = Int32List(chunk.length);
+    final ids = Int32List(series.first.length);
     for (var row = 0; row < ids.length; row++) {
       var id = parts[0][row];
       if (id < 0) {
@@ -555,15 +559,87 @@ final class _WholeKeyEncoder extends _KeyEncoder {
         return id >= 0 ? id : (direct[slot] = _assign(value));
       }
     }
+    return _idOutside(value);
+  }
+
+  /// A value outside the direct array: widen the array when keys stay
+  /// dense, otherwise use the hash table. Kept out of line so [_idFor]
+  /// stays small enough to inline.
+  @pragma('vm:never-inline')
+  int _idOutside(int value) {
+    if (_direct != null && _widen(value)) {
+      final direct = _direct!;
+      final slot = value - _base;
+      final id = direct[slot];
+      return id >= 0 ? id : (direct[slot] = _assign(value));
+    }
     final before = _table.count;
     final tableId = _table.idOf(value);
-    if (_table.count != before) _tableIds.add(_assign(value));
-    return _tableIds[tableId];
+    if (_table.count == before) return _tableIds[tableId];
+    final id = _assign(value);
+    _tableIds.add(id);
+    if (_direct == null) _considerDirect(value);
+    return id;
+  }
+
+  int _tableLow = 0;
+  int _tableHigh = 0;
+
+  /// Switches a hash-table encoder to a direct array once the keys seen
+  /// turn out to be dense: spanning at most four slots per key.
+  void _considerDirect(int value) {
+    if (_table.count == 1) {
+      _tableLow = _tableHigh = value;
+    } else if (value < _tableLow) {
+      _tableLow = value;
+    } else if (value > _tableHigh) {
+      _tableHigh = value;
+    }
+    // check now and then, as keys accumulate
+    if (_table.count & 1023 != 0) return;
+    final span = _tableHigh - _tableLow + 1;
+    if (span > _directLimit && span > 4 * count) return;
+    final direct = Int32List(span)..fillRange(0, span, -1);
+    for (var id = 0; id < _values.length; id++) {
+      final known = _values[id];
+      if (known != null) direct[known - _tableLow] = id;
+    }
+    _direct = direct;
+    _base = _tableLow;
   }
 
   int _assign(int value) {
     _values.add(value);
     return count++;
+  }
+
+  /// Grows the direct array to cover [value] while keys stay dense: the
+  /// span may reach the direct limit, or four slots per key seen. Keys
+  /// already given ids through the hash table move into the array, so
+  /// each value keeps exactly one id.
+  bool _widen(int value) {
+    final direct = _direct!;
+    var low = _base;
+    var high = _base + direct.length - 1;
+    // grow geometrically, so widening costs amortized constant time
+    if (value < low) {
+      low = value < low - direct.length ? value : low - direct.length;
+    }
+    if (value > high) {
+      high = value > high + direct.length ? value : high + direct.length;
+    }
+    final span = high - low + 1;
+    if (span > _directLimit && span > 4 * (count + 1024)) return false;
+    final grown = Int32List(span)..fillRange(0, span, -1);
+    for (var id = 0; id < _values.length; id++) {
+      final known = _values[id];
+      if (known != null && known >= low && known <= high) {
+        grown[known - low] = id;
+      }
+    }
+    _direct = grown;
+    _base = low;
+    return true;
   }
 
   /// Uses a direct array when the first chunk's values span a small range.

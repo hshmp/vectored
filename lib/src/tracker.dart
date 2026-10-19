@@ -309,6 +309,10 @@ final class _ExtremeTracker extends _Tracker {
   void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (broken) return;
     final series = source._series(chunk);
+    if (_frequencies == null) {
+      _addTyped(series, deleted);
+      return;
+    }
     for (var row = 0; row < series.length; row++) {
       if (deleted != null && deleted[row]) continue;
       final value = series.valueAt(row);
@@ -319,6 +323,30 @@ final class _ExtremeTracker extends _Tracker {
       }
       _add(value as num);
     }
+  }
+
+  /// Folds a chunk in with one typed loop, while no frequencies are kept.
+  void _addTyped(Series<Object?> series, Bitset? deleted) {
+    final nulls = series.nulls;
+    final skip =
+        nulls == null ? deleted : (deleted == null ? nulls : (nulls | deleted));
+    final values = skip == null ? series.length : series.length - skip.count;
+    if (values == 0) return;
+    if (series is FloatSeries || series is DoubleSeries) {
+      // a non-finite decimal can't be undone reliably; scan instead
+      final data = _decimalValues(series);
+      for (var row = 0; row < data.length; row++) {
+        if (skip != null && skip[row]) continue;
+        if (!data[row].isFinite) {
+          broken = true;
+          return;
+        }
+      }
+    }
+    final (low, high) = _typedExtremes(series, deleted);
+    if (_count == 0 || low! < _minimum!) _minimum = low;
+    if (_count == 0 || high! > _maximum!) _maximum = high;
+    _count += values;
   }
 
   void _add(num value) {
@@ -449,28 +477,97 @@ final class _ExtremeTracker extends _Tracker {
   final nulls = series.nulls;
   final skip =
       nulls == null ? deleted : (deleted == null ? nulls : (nulls | deleted));
-  num? low;
-  num? high;
-  void scan(List<num> data, int offset, int length) {
-    for (var row = 0; row < length; row++) {
-      if (skip != null && skip[row]) continue;
-      final value = data[offset + row];
-      if (low == null || value < low!) low = value;
-      if (high == null || value > high!) high = value;
+  return switch (series) {
+    IntSeries(:final tensor) =>
+      _intExtremes(tensor.buffer, tensor.offset, tensor.length, skip),
+    LongSeries(:final tensor) =>
+      _longExtremes(tensor.buffer, tensor.offset, tensor.length, skip),
+    FloatSeries(:final tensor) =>
+      _floatExtremes(tensor.buffer, tensor.offset, tensor.length, skip),
+    DoubleSeries(:final tensor) =>
+      _doubleExtremes(tensor.buffer, tensor.offset, tensor.length, skip),
+    _ => throw StateError('Not a numeric series'),
+  };
+}
+
+// one loop per array type, so reads compile to direct loads
+
+(int?, int?) _intExtremes(
+    Int32List data, int offset, int length, Bitset? skip) {
+  var found = false;
+  var low = 0;
+  var high = 0;
+  for (var row = 0; row < length; row++) {
+    if (skip != null && skip[row]) continue;
+    final value = data[offset + row];
+    if (!found) {
+      low = high = value;
+      found = true;
+    } else if (value < low) {
+      low = value;
+    } else if (value > high) {
+      high = value;
     }
   }
+  return found ? (low, high) : (null, null);
+}
 
-  switch (series) {
-    case IntSeries(:final tensor):
-      scan(tensor.buffer, tensor.offset, tensor.length);
-    case LongSeries(:final tensor):
-      scan(tensor.buffer, tensor.offset, tensor.length);
-    case FloatSeries(:final tensor):
-      scan(tensor.buffer, tensor.offset, tensor.length);
-    case DoubleSeries(:final tensor):
-      scan(tensor.buffer, tensor.offset, tensor.length);
-    default:
-      throw StateError('Not a numeric series');
+(int?, int?) _longExtremes(
+    Int64List data, int offset, int length, Bitset? skip) {
+  var found = false;
+  var low = 0;
+  var high = 0;
+  for (var row = 0; row < length; row++) {
+    if (skip != null && skip[row]) continue;
+    final value = data[offset + row];
+    if (!found) {
+      low = high = value;
+      found = true;
+    } else if (value < low) {
+      low = value;
+    } else if (value > high) {
+      high = value;
+    }
   }
-  return (low, high);
+  return found ? (low, high) : (null, null);
+}
+
+(double?, double?) _floatExtremes(
+    Float32List data, int offset, int length, Bitset? skip) {
+  var found = false;
+  var low = 0.0;
+  var high = 0.0;
+  for (var row = 0; row < length; row++) {
+    if (skip != null && skip[row]) continue;
+    final value = data[offset + row];
+    if (!found) {
+      low = high = value;
+      found = true;
+    } else if (value < low) {
+      low = value;
+    } else if (value > high) {
+      high = value;
+    }
+  }
+  return found ? (low, high) : (null, null);
+}
+
+(double?, double?) _doubleExtremes(
+    Float64List data, int offset, int length, Bitset? skip) {
+  var found = false;
+  var low = 0.0;
+  var high = 0.0;
+  for (var row = 0; row < length; row++) {
+    if (skip != null && skip[row]) continue;
+    final value = data[offset + row];
+    if (!found) {
+      low = high = value;
+      found = true;
+    } else if (value < low) {
+      low = value;
+    } else if (value > high) {
+      high = value;
+    }
+  }
+  return found ? (low, high) : (null, null);
 }

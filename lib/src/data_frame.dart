@@ -1270,9 +1270,10 @@ final class _ColumnIterator<T> implements Iterator<T> {
 final class _SeriesChunk {
   final Map<String, Series<Object?>> columns;
 
-  _SeriesChunk(this.columns);
+  // every column has the same length; hot loops read it once per row
+  final int length;
 
-  int get length => columns.values.first.length;
+  _SeriesChunk(this.columns) : length = columns.values.first.length;
 }
 
 final class _FrameSegment {
