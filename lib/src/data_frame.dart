@@ -208,6 +208,27 @@ class DataFrame {
     });
   }
 
+  /// Returns the values of [source], a column or an expression such as
+  /// `price * qty`, over the live rows.
+  ///
+  /// ```dart
+  /// frame.values(price * qty); // [10.0, 4.0, 30.0]
+  /// ```
+  List<T> values<T>(Expr<T> source) {
+    source._validate(_schema);
+    _flushPending();
+    final out = <T>[];
+    for (final chunk in _chunks) {
+      final series = source._series(chunk);
+      final deleted = _deleted[chunk.id];
+      for (var row = 0; row < series.length; row++) {
+        if (deleted != null && deleted[row]) continue;
+        out.add(series.valueAt(row) as T);
+      }
+    }
+    return out;
+  }
+
   /// Returns [column]'s live values as one contiguous typed series.
   Series<Object?> toSeries(Column<Object?> column) {
     _schema._indexOf(column);
@@ -277,13 +298,57 @@ class DataFrame {
   /// Returns the handle so it can be used straight away.
   Column<T> addColumn<T>(Column<T> column, T fill, {bool track = true}) {
     _flushPending();
+    return _addColumn(
+        column, (segment) => List<Object?>.filled(segment.length, fill), track);
+  }
+
+  /// Adds [column] holding the current values of [source], such as
+  /// `price * qty`, stored like any other column.
+  ///
+  /// The values are computed once, now; rows added later set [column]
+  /// like any other column. To keep a result that always follows its
+  /// inputs, use the expression itself instead: it works anywhere a column
+  /// does.
+  ///
+  /// ```dart
+  /// final revenue = frame.addColumnFrom(Column.doubles('revenue'), price * qty);
+  /// ```
+  Column<T> addColumnFrom<T>(Column<T> column, Expr<T> source,
+      {bool track = true}) {
+    source._validate(_schema);
+    final fits = switch (column.kind) {
+      ColumnKind.ints || ColumnKind.longs => _isWhole(source._kind),
+      ColumnKind.floats ||
+      ColumnKind.doubles =>
+        source._kind == ColumnKind.floats || source._kind == ColumnKind.doubles,
+      ColumnKind.strings || ColumnKind.bools => source._kind == column.kind,
+    };
+    if (!fits) {
+      throw ArgumentError.value('$source', 'source',
+          'Values of kind ${source._kind.label} do not fit column $column');
+    }
+    _flushPending();
+    return _addColumn(column, (segment) {
+      final series = source._series(segment);
+      return [
+        for (var row = 0; row < series.length; row++) series.valueAt(row)
+      ];
+    }, track);
+  }
+
+  Column<T> _addColumn<T>(Column<T> column,
+      List<Object?> Function(_FrameSegment segment) valuesOf, bool track) {
     final schema = Schema._([..._schema, column]);
+    final built = <Series<Object?>>[];
+    // build every chunk first, so a value that does not fit changes nothing
+    for (final segment in _chunks) {
+      final builder = _ColumnBuilder.of(column, segment.length);
+      builder.load(valuesOf(segment), 0, segment.length);
+      built.add(builder.build());
+    }
     for (var i = 0; i < _chunks.length; i++) {
       final segment = _chunks[i];
-      final builder = _ColumnBuilder.of(column, segment.length);
-      builder.load(
-          List<Object?>.filled(segment.length, fill), 0, segment.length);
-      final series = builder.build();
+      final series = built[i];
       // new chunk map; other frames may share the old one
       _chunks[i] = _FrameSegment(
         _SeriesChunk({...segment.columns, column.name: series}),
@@ -316,7 +381,7 @@ class DataFrame {
     _rowBuilder = null;
     _segmentsById = null;
     _tracking.removeWhere((source, _) => source._uses(column.name));
-    _indexes.removeWhere((index) => index.column.name == column.name);
+    _indexes.removeWhere((index) => index.source._uses(column.name));
     _liveGroups.removeWhere((live) => live._uses(column.name));
   }
 
@@ -523,31 +588,32 @@ class DataFrame {
     return _gatherFrame(rows, order, sameRows: false);
   }
 
-  /// Returns a sorted index over [column], kept current as rows are added
-  /// and deleted. Asking again for the same column returns the same index.
-  SortedIndex<T> index<T>(Column<T> column) {
-    _schema._indexOf(column);
+  /// Returns a sorted index over [source], a column or an expression such
+  /// as `price * qty`, kept current as rows are added and deleted. Asking
+  /// again for the same source returns the same index.
+  SortedIndex<T> index<T>(Expr<T> source) {
+    source._validate(_schema);
     if (!_aggregateCaching) {
       throw StateError('Frames over shared series cannot keep indexes');
     }
     for (final index in _indexes) {
-      if (index.column == column) return index as SortedIndex<T>;
+      if (index.source == source) return index as SortedIndex<T>;
     }
-    final index = SortedIndex<T>._(this, column);
+    final index = SortedIndex<T>._(this, source);
     _indexes.add(index);
     return index;
   }
 
-  /// Stops maintaining the index over [column].
-  void dropIndex(Column<Object?> column) {
-    _schema._indexOf(column);
-    _indexes.removeWhere((index) => index.column == column);
+  /// Stops maintaining the index over [source].
+  void dropIndex(Expr<Object?> source) {
+    source._validate(_schema);
+    _indexes.removeWhere((index) => index.source == source);
   }
 
   _RowSet _sortRows(List<SortKey> keys) {
     if (keys.isEmpty) throw ArgumentError('Sort by at least one column');
     for (final key in keys) {
-      _schema._indexOf(key.column);
+      key.source._validate(_schema);
     }
     return _RowSet.live(this);
   }
@@ -679,7 +745,7 @@ class DataFrame {
 
   Condition _prepare(Condition condition) {
     _flushPending();
-    condition._validate(this);
+    condition._validate(_schema);
     return condition;
   }
 
@@ -1233,7 +1299,7 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
 
   /// Narrows this view to the rows also selected by [where].
   DataFrameView filter(Condition where) {
-    final condition = where.._validate(_frame);
+    final condition = where.._validate(_frame._schema);
     final selected = <_FrameSegment, Bitset>{};
     return DataFrameView._(_frame, _schema, [
       for (final pointer in _rows)

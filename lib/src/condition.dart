@@ -121,7 +121,10 @@ sealed class Condition {
   Condition operator ~() => _NotCondition(this);
 
   /// Throws when a referenced column is missing from [frame].
-  void _validate(DataFrame frame);
+  void _validate(Schema schema);
+
+  /// The columns this condition reads.
+  Iterable<Column<Object?>> get _columns;
 
   /// Returns the physical rows of [chunk] selected by this condition.
   Bitset _evaluate(_FrameSegment chunk);
@@ -134,10 +137,14 @@ final class _AndCondition extends Condition {
   const _AndCondition(this.left, this.right);
 
   @override
-  void _validate(DataFrame frame) {
-    left._validate(frame);
-    right._validate(frame);
+  void _validate(Schema schema) {
+    left._validate(schema);
+    right._validate(schema);
   }
+
+  @override
+  Iterable<Column<Object?>> get _columns =>
+      [...left._columns, ...right._columns];
 
   @override
   Bitset _evaluate(_FrameSegment chunk) =>
@@ -151,10 +158,14 @@ final class _OrCondition extends Condition {
   const _OrCondition(this.left, this.right);
 
   @override
-  void _validate(DataFrame frame) {
-    left._validate(frame);
-    right._validate(frame);
+  void _validate(Schema schema) {
+    left._validate(schema);
+    right._validate(schema);
   }
+
+  @override
+  Iterable<Column<Object?>> get _columns =>
+      [...left._columns, ...right._columns];
 
   @override
   Bitset _evaluate(_FrameSegment chunk) =>
@@ -167,7 +178,10 @@ final class _NotCondition extends Condition {
   const _NotCondition(this.inner);
 
   @override
-  void _validate(DataFrame frame) => inner._validate(frame);
+  void _validate(Schema schema) => inner._validate(schema);
+
+  @override
+  Iterable<Column<Object?>> get _columns => inner._columns;
 
   @override
   Bitset _evaluate(_FrameSegment chunk) => inner._evaluate(chunk).invert();
@@ -181,7 +195,10 @@ sealed class _ColumnCondition extends Condition {
   const _ColumnCondition(this.column);
 
   @override
-  void _validate(DataFrame frame) => column._validate(frame._schema);
+  void _validate(Schema schema) => column._validate(schema);
+
+  @override
+  Iterable<Column<Object?>> get _columns => column._columns;
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
@@ -474,10 +491,14 @@ final class _PairCompareCondition extends Condition {
   const _PairCompareCondition(this.left, this.op, this.right);
 
   @override
-  void _validate(DataFrame frame) {
-    left._validate(frame._schema);
-    right._validate(frame._schema);
+  void _validate(Schema schema) {
+    left._validate(schema);
+    right._validate(schema);
   }
+
+  @override
+  Iterable<Column<Object?>> get _columns =>
+      [...left._columns, ...right._columns];
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
@@ -518,7 +539,10 @@ final class _NullCondition extends Condition {
   const _NullCondition(this.column);
 
   @override
-  void _validate(DataFrame frame) => column._validate(frame._schema);
+  void _validate(Schema schema) => column._validate(schema);
+
+  @override
+  Iterable<Column<Object?>> get _columns => column._columns;
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {

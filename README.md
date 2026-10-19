@@ -238,7 +238,18 @@ final revenue = price * qty;
 orders.filter(revenue > 20).length; // 1
 orders.sum(revenue);                // 44.0
 orders.track(revenue);              // instant totals as orders change
+
+orders.values(revenue);                  // [10.0, 4.0, 30.0]
+orders.sort([revenue.desc]).values(qty); // [3, 4, 1]
+
+// 10% off orders of 3 or more
+final charged = (revenue * 0.9).where(qty >= 3, otherwise: revenue);
+orders.values(charged); // [9.0, 4.0, 27.0]
 ```
+
+Expressions also work with `top`, live indexes (`orders.index(revenue)`),
+and `orElse`, which fills in missing values. To keep a snapshot as a real
+column, use `addColumnFrom(Column.doubles('revenue'), revenue)`.
 
 The left side decides the type, just like Dart: write `price * qty`, or
 `qty.toDouble() * price`. A whole number times a decimal on the wrong side

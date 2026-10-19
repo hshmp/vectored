@@ -355,4 +355,163 @@ void main() {
           frame.groupBy([region]).agg([named]).get(named.column, 0), equals(2));
     });
   });
+
+  group('reading, storing, sorting and indexing', () {
+    test('values reads live rows of any expression', () {
+      final random = Random(5);
+      final rows = [for (var i = 0; i < 60; i++) randomRow(random)];
+      final frame = frameOf(rows);
+      for (var i = 0; i < 10; i++) {
+        final at = random.nextInt(rows.length);
+        frame.deleteRow(at);
+        rows.removeAt(at);
+      }
+      expect(frame.values(price * qty),
+          equals([for (final r in rows) r.$1 == null ? null : r.$3 * r.$1!]));
+      expect(frame.values(region), equals([for (final r in rows) r.$5]));
+      final List<int?> typed = frame.values(qty + 1);
+      expect(typed.length, equals(rows.length));
+    });
+
+    test('addColumnFrom stores current values and checks they fit', () {
+      final frame = frameOf([
+        (2, 1, 1.5, null, 'a'),
+        (null, 2, 2.0, 4.0, 'b'),
+      ]);
+      final revenue =
+          frame.addColumnFrom(Column.doubles('revenue').nullable, price * qty);
+      expect(frame.column(revenue).toList(), equals([3.0, null]));
+      expect(frame.sum(revenue), equals(3.0));
+      expect(frame.isTracked(revenue), isTrue);
+      final total = frame.addColumnFrom(Column.longs('total'), big + 1);
+      expect(frame.column(total).toList(), equals([2, 3]));
+
+      final before = frame.schema.toString();
+      // a missing value, a whole/decimal mismatch and an overflow all fail
+      // and leave the frame unchanged
+      expect(() => frame.addColumnFrom(Column.doubles('x'), price * qty),
+          throwsArgumentError);
+      expect(() => frame.addColumnFrom(Column.doubles('y'), big + 1),
+          throwsArgumentError);
+      expect(() => frame.addColumnFrom(Column.ints('z'), big * (1 << 40)),
+          throwsArgumentError);
+      expect(frame.schema.toString(), equals(before));
+      expect(frame.length, equals(2));
+    });
+
+    test('sort, top and indexes order by expressions', () {
+      final random = Random(6);
+      final rows = [for (var i = 0; i < 150; i++) randomRow(random)];
+      final frame = frameOf(rows, chunkSize: 16);
+      final revenue = price * qty;
+      final index = frame.index(revenue);
+      expect(frame.index(price * qty), same(index));
+
+      List<double?> expectedOrder({required bool nullsFirst}) {
+        final values = [
+          for (final r in rows) r.$1 == null ? null : r.$3 * r.$1!
+        ];
+        final present = values.whereType<double>().toList()
+          ..sort((a, b) => b.compareTo(a));
+        final missing = values.where((v) => v == null).toList();
+        return nullsFirst ? [...missing, ...present] : [...present, ...missing];
+      }
+
+      for (var step = 0; step < 200; step++) {
+        if (random.nextBool()) {
+          final row = randomRow(random);
+          addRow(frame, row);
+          rows.add(row);
+        } else {
+          final at = random.nextInt(rows.length);
+          frame.deleteRow(at);
+          rows.removeAt(at);
+        }
+        if (step % 40 != 0) continue;
+        expect(frame.sort([revenue.desc]).values(revenue),
+            equals(expectedOrder(nullsFirst: false)));
+        expect(frame.sort([revenue.desc.nullsFirst]).values(revenue),
+            equals(expectedOrder(nullsFirst: true)));
+        final present =
+            expectedOrder(nullsFirst: false).whereType<double>().toList();
+        expect(frame.top(5, [revenue.desc]).values(revenue),
+            equals(present.take(5)));
+        expect(index.highest(5).materialize().values(revenue),
+            equals(present.take(5)));
+        expect(index.between(-20.0, 20.0).materialize().values(revenue),
+            equals(present.reversed.where((v) => v >= -20 && v <= 20)));
+      }
+
+      frame.removeColumn(qty);
+      expect(() => frame.index(revenue), throwsArgumentError);
+    });
+  });
+
+  group('orElse and where', () {
+    test('fill and choose values row by row, matching a reference', () {
+      final random = Random(7);
+      final rows = [for (var i = 0; i < 200; i++) randomRow(random)];
+      final frame = frameOf(rows);
+      final names = Column.strings('names').nullable;
+      final labelled = DataFrame.of([
+        names.of(['a', null, 'c']),
+        qty.of([1, 2, null]),
+      ]);
+
+      final Expr<int> filled = qty.orElse(0);
+      expect(frame.values(filled), equals([for (final r in rows) r.$1 ?? 0]));
+      expect(frame.values(cost.orElse(-1)),
+          equals([for (final r in rows) r.$4 ?? -1.0]));
+      expect(labelled.values(names.orElse('?')), equals(['a', '?', 'c']));
+
+      final discounted = (price * 0.5).where(qty > 3, otherwise: price);
+      expect(
+          frame.values(discounted),
+          equals([
+            for (final r in rows) (r.$1 ?? -99) > 3 ? r.$3 * 0.5 : r.$3,
+          ]));
+      expect(frame.values(qty.where(qty > 0, otherwise: 0)),
+          equals([for (final r in rows) (r.$1 ?? -1) > 0 ? r.$1 : 0]));
+      expect(
+          frame.values(cost.where(price > 20, otherwise: qty)),
+          equals([
+            for (final r in rows) r.$3 > 20 ? r.$4 : r.$1?.toDouble(),
+          ]));
+      expect(labelled.values(names.where(qty.gt(1), otherwise: 'small')),
+          equals(['small', null, 'small']));
+
+      expect(() => qty.where(qty > 0, otherwise: 1.5), throwsArgumentError);
+      expect(() => qty.where(qty > 0, otherwise: price), throwsArgumentError);
+      expect(() => price.where(qty > 0, otherwise: 'x'), throwsArgumentError);
+      expect(() => price.where(qty > 0, otherwise: cost), throwsArgumentError,
+          reason: 'cost may be missing but price may not');
+    });
+
+    test('tracked fills and choices stay correct through deletes', () {
+      final random = Random(8);
+      final rows = [for (var i = 0; i < 100; i++) randomRow(random)];
+      final frame = frameOf(rows);
+      final filled = qty.orElse(5) * 2;
+      final chosen = qty.where(qty.isNotNull, otherwise: big);
+      frame.track(filled);
+      frame.track(chosen);
+      for (var step = 0; step < 300; step++) {
+        if (rows.isEmpty || random.nextInt(3) > 0) {
+          final row = randomRow(random);
+          addRow(frame, row);
+          rows.add(row);
+        } else {
+          final at = random.nextInt(rows.length);
+          frame.deleteRow(at);
+          rows.removeAt(at);
+        }
+        if (step % 30 != 0) continue;
+        expect(frame.sum(filled),
+            equals(rows.fold<int>(0, (a, r) => a + (r.$1 ?? 5) * 2)));
+        final picks = [for (final r in rows) r.$1 ?? r.$2];
+        expect(frame.sum(chosen), equals(picks.fold<int>(0, (a, b) => a + b)));
+        expect(frame.max(chosen), equals(picks.reduce(max)));
+      }
+    });
+  });
 }

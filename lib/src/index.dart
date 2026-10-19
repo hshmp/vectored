@@ -1,6 +1,7 @@
 part of 'data_frame.dart';
 
-/// A sorted index over one column, kept up to date as the frame changes.
+/// A sorted index over one column or expression, kept up to date as the
+/// frame changes.
 ///
 /// Created by [DataFrame.index]. Ordered questions such as the lowest or
 /// highest rows, a value range, or the whole column in order are answered
@@ -20,8 +21,8 @@ part of 'data_frame.dart';
 final class SortedIndex<T> {
   final DataFrame _frame;
 
-  /// The indexed column.
-  final Column<T> column;
+  /// The indexed column or expression.
+  final Expr<T> source;
 
   _Run _main = _Run();
   _Run _fresh = _Run();
@@ -29,7 +30,7 @@ final class SortedIndex<T> {
   int _layout = -1;
   int _deletedBaseline = 0;
 
-  SortedIndex._(this._frame, this.column);
+  SortedIndex._(this._frame, this.source);
 
   /// Every indexed row in order, smallest first unless [descending].
   DataFrameView ordered({bool descending = false}) {
@@ -103,7 +104,7 @@ final class SortedIndex<T> {
     _frame._flushPending();
     final run = _Run();
     for (final chunk in _frame._chunks) {
-      run.addChunk(chunk, column, _frame._deleted[chunk.id]);
+      run.addChunk(chunk, source, _frame._deleted[chunk.id]);
     }
     _main = run.sorted(this);
     _fresh = _Run();
@@ -115,7 +116,7 @@ final class SortedIndex<T> {
   /// Notes a chunk the frame just added.
   void _onChunkAdded(_FrameSegment chunk) {
     if (_layout != _frame._layout) return;
-    _fresh.addChunk(chunk, column, null);
+    _fresh.addChunk(chunk, source, null);
     _freshSorted = false;
   }
 
@@ -126,7 +127,7 @@ final class SortedIndex<T> {
     final keyA = a.keys[i];
     final keyB = b.keys[j];
     if (keyA != keyB) return keyA < keyB ? -1 : 1;
-    if (column.kind != ColumnKind.strings) return 0;
+    if (source._kind != ColumnKind.strings) return 0;
     final (textA, rowA) = _text(a, i);
     final (textB, rowB) = _text(b, j);
     return _compareBytes(
@@ -140,15 +141,15 @@ final class SortedIndex<T> {
 
   (TextSeries, int) _text(_Run run, int i) {
     final segment = _frame._segment(run.segments[i]);
-    return ((segment.columns[column.name] as StringSeries).text, run.rows[i]);
+    return ((source._series(segment) as StringSeries).text, run.rows[i]);
   }
 
   /// A query value as a key, plus its bytes for text tie-breaks.
   (int, Uint8List?) _probe(Object value) {
-    final key = _KeyCodec.of(column.kind, value);
+    final key = _KeyCodec.of(source._kind, value);
     return (
       key,
-      column.kind == ColumnKind.strings ? utf8.encode(value as String) : null,
+      source._kind == ColumnKind.strings ? utf8.encode(value as String) : null,
     );
   }
 
@@ -260,8 +261,8 @@ final class _Run {
   _Run._(this.keys, this.segments, this.rows, this.length);
 
   /// Appends the live, non-null rows of [chunk].
-  void addChunk(_FrameSegment chunk, Column<Object?> column, Bitset? deleted) {
-    final series = chunk.columns[column.name]!;
+  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+    final series = source._series(chunk);
     final nulls = series.nulls;
     final chunkKeys = _chunkKeys(series);
     _reserve(length + chunk.length);
@@ -293,7 +294,7 @@ final class _Run {
       identity[i] = i;
     }
     final view = Int64List.sublistView(keys, 0, length);
-    if (index.column.kind != ColumnKind.strings) {
+    if (index.source._kind != ColumnKind.strings) {
       return _permuted(_radixSort(identity, view));
     }
 
@@ -304,7 +305,7 @@ final class _Run {
     for (var i = 0; i < length; i++) {
       textOf[i] = textIndex.putIfAbsent(segments[i], () {
         final segment = index._frame._segment(segments[i]);
-        texts.add((segment.columns[index.column.name] as StringSeries).text);
+        texts.add((index.source._series(segment) as StringSeries).text);
         return texts.length - 1;
       });
     }

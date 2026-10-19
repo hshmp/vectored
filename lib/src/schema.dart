@@ -80,12 +80,6 @@ final class Column<T> extends Expr<T> {
   /// The same column, allowing rows without a value.
   Column<T?> get nullable => Column<T?>._(name, kind, true);
 
-  /// Sorts by this column, smallest first, nulls last.
-  SortKey get asc => SortKey._(this, false, false);
-
-  /// Sorts by this column, largest first, nulls last.
-  SortKey get desc => SortKey._(this, true, false);
-
   /// Pairs this column with its [values] for [DataFrame.of].
   ColumnData<T> of(List<T> values) => ColumnData._(this, values);
 

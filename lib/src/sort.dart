@@ -1,16 +1,18 @@
 part of 'data_frame.dart';
 
-/// One column to sort by, with its direction and where nulls go.
+/// One column or expression to sort by, with its direction and where nulls
+/// go.
 ///
-/// Build one from a column handle:
+/// Build one from a column handle or an expression:
 ///
 /// ```dart
 /// frame.sort([price.desc, name.asc]);
 /// frame.sort([email.asc.nullsFirst]);
+/// frame.sort([(price * qty).desc]);
 /// ```
 final class SortKey {
-  /// The column to sort by.
-  final Column<Object?> column;
+  /// The column or expression to sort by.
+  final Expr<Object?> source;
 
   /// Whether larger values come first.
   final bool descending;
@@ -18,13 +20,13 @@ final class SortKey {
   /// Whether rows without a value come before the others.
   final bool placesNullsFirst;
 
-  const SortKey._(this.column, this.descending, this.placesNullsFirst);
+  const SortKey._(this.source, this.descending, this.placesNullsFirst);
 
   /// The same key, with rows that hold no value placed first.
-  SortKey get nullsFirst => SortKey._(column, descending, true);
+  SortKey get nullsFirst => SortKey._(source, descending, true);
 
   @override
-  String toString() => '${column.name} ${descending ? 'desc' : 'asc'}'
+  String toString() => '$source ${descending ? 'desc' : 'asc'}'
       '${placesNullsFirst ? ' nulls first' : ''}';
 }
 
@@ -194,14 +196,13 @@ final class _SortColumn {
   _SortColumn._(this.key, this.keys, this.nulls, this._texts, this._rows);
 
   factory _SortColumn.of(SortKey key, _RowSet rows) {
-    final name = key.column.name;
     final keys = Int64List(rows.length);
     Bitset? nulls;
-    final isText = key.column.kind == ColumnKind.strings;
+    final isText = key.source._kind == ColumnKind.strings;
     final texts = isText ? <TextSeries>[] : null;
     var at = 0;
     for (var c = 0; c < rows.chunks.length; c++) {
-      final series = rows.chunks[c].columns[name]!;
+      final series = key.source._series(rows.chunks[c]);
       if (texts != null) texts.add((series as StringSeries).text);
       final end = rows.chunkEnds[c];
       if (at == end) continue;

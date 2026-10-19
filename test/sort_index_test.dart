@@ -111,7 +111,7 @@ List<Map<String, Object?>> _referenceSort(
   indexed.sort((x, y) {
     for (final key in keys) {
       final order =
-          _compareValues(x.$2[key.column.name], y.$2[key.column.name], key);
+          _compareValues(x.$2[key.source.name], y.$2[key.source.name], key);
       if (order != 0) return order;
     }
     return x.$1 - y.$1; // stable
