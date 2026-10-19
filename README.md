@@ -240,6 +240,16 @@ final squares = Agg.fold(salary, sumOfSquares, Column.longs('squares'));
 staff.groupBy([team]).agg([squares]).get(squares.column, 0); // 15500
 ```
 
+Formulas over aggregations, like a mean or a spread, are `Derived`. They
+keep no state of their own: their parts are tracked once and shared, so
+`mean` and `variance` cost nothing extra on columns that already keep the
+default totals.
+
+```dart
+staff.track(salary, Derived.variance); // adds only a sum of squares
+staff.fold(salary, Derived.variance); // 350.0
+```
+
 Not sure your aggregation obeys the rules? `Monoids.verify(sumOfSquares,
 [1, 2, 3])` checks it and names any law it breaks.
 

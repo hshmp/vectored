@@ -1,5 +1,6 @@
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'bitset.dart';
@@ -13,6 +14,7 @@ import 'text_series.dart';
 part 'condition.dart';
 part 'group_by.dart';
 part 'index.dart';
+part 'derived.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
 part 'schema.dart';
@@ -320,85 +322,122 @@ class DataFrame {
 
   // tracking
 
-  /// Keeps [monoid]'s result for [column] current on every edit, so
+  /// Keeps [aggregation]'s result for [column] current on every edit, so
   /// [fold] answers instantly.
   ///
-  /// Without a [monoid], tracks the totals behind [sum], [mean], [min],
-  /// [max] and [count]; the column must be numeric. Counts the live rows
-  /// once now. A [CommGroup] then updates in constant time on every edit;
-  /// any other monoid refolds only the chunk a delete touches.
+  /// Without an [aggregation], tracks the totals behind [sum], [mean],
+  /// [min], [max] and [count]; the column must be numeric. Counts the live
+  /// rows once now. A [CommGroup] then updates in constant time on every
+  /// edit; any other monoid refolds only the chunk a delete touches. A
+  /// [Derived] aggregation tracks each of its parts at that part's own
+  /// cost, sharing any part that is already tracked.
   ///
   /// ```dart
-  /// frame.track(price);               // the built-in totals
-  /// frame.track(price, sumOfSquares); // your own monoid
+  /// frame.track(price);                   // the built-in totals
+  /// frame.track(price, sumOfSquares);     // your own monoid
+  /// frame.track(price, Derived.variance); // count, sum and sum of squares
   /// ```
-  void track<V>(Column<V?> column, [Monoid<V, Object?, Object?>? monoid]) {
+  void track<V>(Column<V?> column, [Aggregation<V, Object?>? aggregation]) {
     _schema._indexOf(column);
     if (!_aggregateCaching) {
       throw StateError('Frames over shared series cannot track totals');
     }
     _flushPending();
-    if (monoid == null) {
+    if (aggregation == null) {
       if (!column.kind.isNumeric) {
         throw ArgumentError.value(column.name, 'column',
-            'Only numeric columns have default totals; pass a monoid');
+            'Only numeric columns have default totals; pass an aggregation');
       }
       _trackDefaults(column.name);
       return;
     }
-    (_tracking[column.name] ??= _ColumnTracking())
-        .add(monoid, column.kind, this, column.name);
+    final tracking = _tracking[column.name] ??= _ColumnTracking();
+    for (final part in _partsOf(aggregation)) {
+      tracking.add(part, column.kind, this, column.name);
+    }
   }
 
-  /// Stops keeping [monoid]'s result for [column] current; without a
-  /// [monoid], stops tracking the column altogether. Untracked results are
-  /// computed on demand.
+  /// Stops keeping [aggregation]'s result for [column] current; without
+  /// an [aggregation], stops tracking the column altogether. Untracked
+  /// results are computed on demand.
+  ///
+  /// Parts are shared, so untracking a [Derived] aggregation stops its
+  /// parts for everything that uses them.
   void untrack(Column<Object?> column,
-      [Monoid<Object?, Object?, Object?>? monoid]) {
+      [Aggregation<Object?, Object?>? aggregation]) {
     _schema._indexOf(column);
-    if (monoid == null) {
+    final tracking = _tracking[column.name];
+    if (tracking == null) return;
+    if (aggregation == null) {
       _tracking.remove(column.name);
       return;
     }
-    final tracking = _tracking[column.name];
-    tracking?.remove(monoid);
-    if (tracking != null && tracking.isEmpty) _tracking.remove(column.name);
+    _partsOf(aggregation).forEach(tracking.remove);
+    if (tracking.isEmpty) _tracking.remove(column.name);
   }
 
-  /// Whether [monoid]'s result for [column] is kept current; without a
-  /// [monoid], whether the built-in totals are.
+  /// Whether [aggregation]'s result for [column] is kept current, which for
+  /// a [Derived] aggregation means every part is; without an
+  /// [aggregation], whether the built-in totals are.
   bool isTracked(Column<Object?> column,
-      [Monoid<Object?, Object?, Object?>? monoid]) {
+      [Aggregation<Object?, Object?>? aggregation]) {
     _schema._indexOf(column);
     final tracking = _tracking[column.name];
     if (tracking == null) return false;
-    return monoid == null ? tracking.hasDefaults : tracking.contains(monoid);
+    return aggregation == null
+        ? tracking.hasDefaults
+        : _partsOf(aggregation).every(tracking.contains);
   }
 
-  /// Folds [column]'s live values with [monoid], skipping nulls.
+  /// Computes [aggregation] over [column]'s live values, skipping nulls.
   ///
-  /// Instant when [monoid] is tracked on [column]; otherwise one scan.
+  /// Instant when tracked on [column]; otherwise one scan. A [Derived]
+  /// aggregation reads each part separately: tracked parts answer
+  /// instantly and only untracked parts scan.
   ///
   /// ```dart
   /// frame.fold(price, Monoids.max<double>());
+  /// frame.fold(price, Derived.standardDeviation);
   /// ```
-  R fold<V, S, R>(Column<V?> column, Monoid<V, S, R> monoid) {
+  R fold<V, R>(Column<V?> column, Aggregation<V, R> aggregation) {
     _schema._indexOf(column);
     _flushPending();
-    final Monoid<Object?, Object?, Object?> erased = monoid;
-    final tracking = _aggregateCaching ? _tracking[column.name] : null;
-    final tracker = tracking == null ? null : tracking[erased];
+    return switch (aggregation) {
+      Monoid<V, Object?, R>() => _foldMonoid(column.name, aggregation) as R,
+      Derived<V, R>() => aggregation.compute([
+          for (final part in aggregation.parts) _foldMonoid(column.name, part),
+        ]),
+      _ => throw ArgumentError.value(aggregation, 'aggregation',
+          'Build aggregations from Monoid or Derived'),
+    };
+  }
+
+  /// One monoid's result for column [name]: the tracker's answer when one
+  /// is current, otherwise a scan of this monoid alone.
+  Object? _foldMonoid(String name, Monoid<Object?, Object?, Object?> monoid) {
+    final tracking = _aggregateCaching ? _tracking[name] : null;
+    final tracker = tracking == null ? null : tracking[monoid];
     if (tracker != null && !tracker.broken) {
-      return tracker.result(erased, this, column.name) as R;
+      return tracker.result(monoid, this, name);
     }
-    var state = erased.identity;
+    var state = monoid.identity;
     for (final chunk in _chunks) {
       final part =
-          _foldSeries(erased, chunk.columns[column.name]!, _deleted[chunk.id]);
-      state = erased.combine(state, part);
+          _foldSeries(monoid, chunk.columns[name]!, _deleted[chunk.id]);
+      state = monoid.combine(state, part);
     }
-    return erased.result(state) as R;
+    return monoid.result(state);
   }
+
+  /// The monoids an aggregation is made of.
+  static List<Monoid<Object?, Object?, Object?>> _partsOf(
+          Aggregation<Object?, Object?> aggregation) =>
+      switch (aggregation) {
+        Monoid<Object?, Object?, Object?>() => [aggregation],
+        Derived<Object?, Object?>() => aggregation.parts,
+        _ => throw ArgumentError.value(aggregation, 'aggregation',
+            'Build aggregations from Monoid or Derived'),
+      };
 
   void _trackDefaults(String name) {
     final kind = _schema[name]!.kind;

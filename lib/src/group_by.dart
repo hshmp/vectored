@@ -97,16 +97,17 @@ final class GroupBy {
   }
 }
 
-/// One aggregation for [GroupBy.agg]: a [monoid] folded over [source] in
-/// each group, with a typed [column] for its result.
+/// One aggregation for [GroupBy.agg]: an [aggregation] computed over
+/// [source] in each group, with a typed [column] for its result.
 ///
 /// The built-ins name their result `source_op` (for example `age_mean`)
 /// unless `as` is given, and run on typed fast paths. [Agg.fold] runs any
-/// monoid, including your own. Null values are skipped, and every group is
-/// folded in row order, so non-commutative monoids are well defined.
+/// [Monoid] or [Derived] aggregation, including your own. Null values are
+/// skipped, and every group is folded in row order, so non-commutative
+/// monoids are well defined.
 final class Agg<T> {
-  /// The monoid folded over each group.
-  final Monoid<Object?, Object?, Object?> monoid;
+  /// What is computed over each group.
+  final Aggregation<Object?, Object?> aggregation;
 
   /// The column being aggregated, or `null` for [Agg.count], which counts
   /// rows.
@@ -118,17 +119,22 @@ final class Agg<T> {
   // built-ins only; picks a typed kernel instead of calling the monoid
   final _Kernel? _kernel;
 
-  Agg._(this.monoid, this.source, this.column, this._kernel);
+  Agg._(this.aggregation, this.source, this.column, this._kernel);
 
-  /// Folds [source] with any [monoid] into the [into] column.
+  /// Computes any [aggregation] over [source] into the [into] column.
+  ///
+  /// A [Derived] aggregation keeps one state per part per group, each at
+  /// that part's own cost.
   ///
   /// ```dart
   /// final squares = Agg.fold(price, sumOfSquares, Column.doubles('sq'));
-  /// staff.groupBy([team]).agg([squares]);
+  /// final spread = Agg.fold(
+  ///     price, Derived.standardDeviation, Column.doubles('sd').nullable);
+  /// staff.groupBy([team]).agg([squares, spread]);
   /// ```
-  static Agg<R> fold<V, S, R>(
-          Column<V?> source, Monoid<V, S, R> monoid, Column<R> into) =>
-      Agg._(monoid, source, into, null);
+  static Agg<R> fold<V, R>(
+          Column<V?> source, Aggregation<V, R> aggregation, Column<R> into) =>
+      Agg._(aggregation, source, into, null);
 
   /// The number of rows in each group.
   static Agg<int> count({String as = 'count'}) =>
@@ -145,7 +151,7 @@ final class Agg<T> {
 
   /// The mean of [source] in each group, or `null` when it has no values.
   static Agg<double?> mean(Column<num?> source, {String? as}) => Agg._(
-      Monoids.mean,
+      Derived.mean,
       source,
       Column.doubles(as ?? '${source.name}_mean').nullable,
       _Kernel.mean);
@@ -184,7 +190,19 @@ final class Agg<T> {
       kind == ColumnKind.ints || kind == ColumnKind.longs;
 
   _Accumulator _accumulator() => switch (_kernel) {
-        null => _MonoidAccumulator(monoid),
+        null => switch (aggregation) {
+            final Monoid<Object?, Object?, Object?> monoid =>
+              _partAccumulator(monoid, source!),
+            final Derived<Object?, Object?> derived => _DerivedAccumulator(
+                derived,
+                [
+                  for (final part in derived.parts)
+                    _partAccumulator(part, source!)
+                ],
+              ),
+            final other => throw ArgumentError.value(other, 'aggregation',
+                'Build aggregations from Monoid or Derived'),
+          },
         _Kernel.count => _CountAccumulator(),
         _Kernel.sum =>
           _SumAccumulator(whole: _isWhole(source!.kind), mean: false),
@@ -199,6 +217,72 @@ final class Agg<T> {
         _Kernel.first => _PickAccumulator(source!.name, keepFirst: true),
         _Kernel.last => _PickAccumulator(source!.name, keepFirst: false),
       };
+}
+
+/// The accumulator for one monoid over [source]: a typed kernel for the
+/// built-ins, the general path otherwise.
+_Accumulator _partAccumulator(
+    Monoid<Object?, Object?, Object?> monoid, Column<Object?> source) {
+  if (monoid is _Builtin && source.kind.isNumeric) {
+    final whole = Agg._isWhole(source.kind);
+    switch ((monoid as _Builtin).kernel) {
+      case _Kernel.sum:
+        return _SumAccumulator(whole: whole, mean: false);
+      case _Kernel.count:
+        return _ValueCountAccumulator();
+      case _Kernel.min || _Kernel.max:
+        return _NumericExtremeAccumulator(
+            whole: whole,
+            keepSmaller: (monoid as _Builtin).kernel == _Kernel.min);
+      default:
+    }
+  }
+  return _MonoidAccumulator(monoid);
+}
+
+/// A [Derived] aggregation: one accumulator per part, combined by the
+/// formula once per group at the end.
+final class _DerivedAccumulator extends _Accumulator {
+  final Derived<Object?, Object?> derived;
+  final List<_Accumulator> parts;
+
+  _DerivedAccumulator(this.derived, this.parts);
+
+  @override
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    for (final part in parts) {
+      part.add(values, ids, groupCount, chunk);
+    }
+  }
+
+  @override
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) {
+    final results = [for (final part in parts) part.finish(groupCount, chunks)];
+    return [
+      for (var group = 0; group < groupCount; group++)
+        derived.compute([for (final result in results) result[group]]),
+    ];
+  }
+}
+
+/// How many non-null values each group has.
+final class _ValueCountAccumulator extends _Accumulator {
+  Int64List _counts = Int64List(0);
+
+  @override
+  void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
+    final counts = _counts = _growInts(_counts, groupCount);
+    final nulls = values!.nulls;
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id < 0 || (nulls != null && nulls[row])) continue;
+      counts[id]++;
+    }
+  }
+
+  @override
+  List<Object?> finish(int groupCount, List<_FrameSegment> chunks) =>
+      Int64List.sublistView(_growInts(_counts, groupCount), 0, groupCount);
 }
 
 /// Any monoid, one state per group, folded in row order.

@@ -1,5 +1,11 @@
 part of 'data_frame.dart';
 
+/// Anything that turns a column's values into one result: a [Monoid], or a
+/// [Derived] formula over monoids.
+///
+/// [V] is the column value type and [R] the result type.
+abstract interface class Aggregation<V, R> {}
+
 /// An aggregation described by its algebra: a [Monoid].
 ///
 /// A monoid folds a column's values into one result. Each value is [lift]ed
@@ -43,7 +49,7 @@ part of 'data_frame.dart';
 ///
 /// [V] is the column value type, [S] the state type and [R] the result type.
 /// Rows without a value are skipped.
-abstract class Monoid<V, S, R> {
+abstract class Monoid<V, S, R> implements Aggregation<V, R> {
   const Monoid();
 
   /// A monoid built from functions.
@@ -112,8 +118,8 @@ abstract final class Monoids {
   /// The total of the values; whole numbers stay whole.
   static const CommGroup<num, num, num> sum = _SumMonoid();
 
-  /// The average of the values, or `null` when there are none.
-  static const CommGroup<num, (num, int), double?> mean = _MeanMonoid();
+  /// The total of the squared values; a part of [Derived.variance].
+  static const CommGroup<num, num, num> sumOfSquares = _SumOfSquaresMonoid();
 
   /// The smallest value, or `null` when there are none.
   static CommMonoid<T, T?, T?> min<T extends Comparable<Object>>() =>
@@ -347,28 +353,23 @@ final class _SumMonoid extends CommGroup<num, num, num> with _Builtin {
   num result(num state) => state;
 }
 
-final class _MeanMonoid extends CommGroup<num, (num, int), double?>
-    with _Builtin {
-  const _MeanMonoid();
+final class _SumOfSquaresMonoid extends CommGroup<num, num, num> {
+  const _SumOfSquaresMonoid();
 
   @override
-  _Kernel get kernel => _Kernel.mean;
+  num get identity => 0;
 
   @override
-  (num, int) get identity => (0, 0);
+  num lift(num value) => value * value;
 
   @override
-  (num, int) lift(num value) => (value, 1);
+  num combine(num a, num b) => a + b;
 
   @override
-  (num, int) combine((num, int) a, (num, int) b) => (a.$1 + b.$1, a.$2 + b.$2);
+  num inverse(num state) => -state;
 
   @override
-  (num, int) inverse((num, int) state) => (-state.$1, -state.$2);
-
-  @override
-  double? result((num, int) state) =>
-      state.$2 == 0 ? null : state.$1 / state.$2;
+  num result(num state) => state;
 }
 
 final class _ExtremeMonoid<T extends Comparable<Object>>

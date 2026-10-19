@@ -33,7 +33,7 @@ void main() {
     test('built-ins satisfy their laws', () {
       Monoids.verify(Monoids.count, [1, 'a', true]);
       Monoids.verify(Monoids.sum, [0, 1, -7, 1 << 40]);
-      Monoids.verify(Monoids.mean, [1, 2, -3]);
+      Monoids.verify(Monoids.sumOfSquares, [1, 2, -3]);
       Monoids.verify(Monoids.min<num>(), [3, -1, 2.5]);
       Monoids.verify(Monoids.max<String>(), ['b', 'a', 'c']);
       Monoids.verify(Monoids.first<int>(), [1, 2, 3]);
@@ -162,7 +162,7 @@ void main() {
       expect(frame.fold(bits, sumOfSquares), equals(52));
       expect(frame.fold(name, joined), equals('a;b;c;'));
       expect(frame.fold(name, Monoids.max<String>()), equals('c'));
-      expect(frame.fold(bits, Monoids.mean), equals(5.0));
+      expect(frame.fold(bits, Derived.mean), equals(5.0));
       expect(frame.count(name), equals(3));
     });
 
@@ -215,8 +215,8 @@ void main() {
       expect(
           result.column(names.column).toList(), equals(['ann;ed;', 'bo;di;']));
       expect(result.column(count.column).toList(), equals([2, 1]));
-      expect(squares.monoid, same(sumOfSquares));
-      expect(Agg.mean(score).monoid, equals(Monoids.mean));
+      expect(squares.aggregation, same(sumOfSquares));
+      expect(Agg.mean(score).aggregation, same(Derived.mean));
     });
   });
 }

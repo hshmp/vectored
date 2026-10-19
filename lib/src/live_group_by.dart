@@ -157,11 +157,16 @@ sealed class _LiveAgg {
           whole: kind == ColumnKind.ints || kind == ColumnKind.longs,
           mean: kernel == _Kernel.mean);
     }
-    final monoid = agg.monoid;
-    final source = agg.source!.name;
-    return monoid is CommGroup<Object?, Object?, Object?>
-        ? _LiveGroupMonoid(monoid, source)
-        : _LiveChunkMonoid(monoid, source);
+    final source = agg.source!;
+    return switch (agg.aggregation) {
+      final Monoid<Object?, Object?, Object?> monoid =>
+        _livePart(monoid, source),
+      final Derived<Object?, Object?> derived => _LiveDerived(derived, [
+          for (final part in derived.parts) _livePart(part, source),
+        ]),
+      final other => throw ArgumentError.value(
+          other, 'aggregation', 'Build aggregations from Monoid or Derived'),
+    };
   }
 
   /// Folds a new chunk's rows into their groups; ids of -1 are skipped.
@@ -173,6 +178,57 @@ sealed class _LiveAgg {
 
   /// One result per group id, including groups with no live rows.
   List<Object?> results(int groupCount, LiveGroupBy owner);
+}
+
+/// The live state for one monoid over [source], at that monoid's own tier.
+_LiveAgg _livePart(
+    Monoid<Object?, Object?, Object?> monoid, Column<Object?> source) {
+  if (monoid is _Builtin && source.kind.isNumeric) {
+    final kernel = (monoid as _Builtin).kernel;
+    final whole =
+        source.kind == ColumnKind.ints || source.kind == ColumnKind.longs;
+    if (kernel == _Kernel.sum) {
+      return _LiveSum(source.name, whole: whole, mean: false);
+    }
+    if (kernel == _Kernel.count) {
+      return _LiveSum(source.name, whole: whole, mean: false, counting: true);
+    }
+  }
+  return monoid is CommGroup<Object?, Object?, Object?>
+      ? _LiveGroupMonoid(monoid, source.name)
+      : _LiveChunkMonoid(monoid, source.name);
+}
+
+/// A [Derived] aggregation: each part keeps its own live state at its own
+/// tier, and the formula runs per group on read.
+final class _LiveDerived implements _LiveAgg {
+  final Derived<Object?, Object?> derived;
+  final List<_LiveAgg> parts;
+
+  _LiveDerived(this.derived, this.parts);
+
+  @override
+  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+    for (final part in parts) {
+      part.addChunk(chunk, ids, groupCount);
+    }
+  }
+
+  @override
+  void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
+    for (final part in parts) {
+      part.remove(chunk, row, group, ids);
+    }
+  }
+
+  @override
+  List<Object?> results(int groupCount, LiveGroupBy owner) {
+    final results = [for (final part in parts) part.results(groupCount, owner)];
+    return [
+      for (var group = 0; group < groupCount; group++)
+        derived.compute([for (final result in results) result[group]]),
+    ];
+  }
 }
 
 /// [Agg.count]: read straight from the live row counts.
@@ -193,11 +249,15 @@ final class _LiveSum implements _LiveAgg {
   final String source;
   final bool whole;
   final bool mean;
+
+  // answer with the per-group value counts instead of the sums
+  final bool counting;
   Int64List _wholeSums = Int64List(0);
   Float64List _decimalSums = Float64List(0);
   Int64List _counts = Int64List(0);
 
-  _LiveSum(this.source, {required this.whole, required this.mean});
+  _LiveSum(this.source,
+      {required this.whole, required this.mean, this.counting = false});
 
   @override
   void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
@@ -244,6 +304,7 @@ final class _LiveSum implements _LiveAgg {
     final counts = _counts = _growInts(_counts, groupCount);
     final wholeSums = _wholeSums = _growInts(_wholeSums, groupCount);
     final decimalSums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+    if (counting) return Int64List.sublistView(counts, 0, groupCount);
     if (!mean) {
       return whole
           ? Int64List.sublistView(wholeSums, 0, groupCount)
