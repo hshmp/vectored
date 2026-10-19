@@ -104,8 +104,8 @@ void main() {
       ]) {
         final frame = DataFrame.of([column.of(data)], chunkSize: 4);
         for (final t in thresholds) {
-          List<int> pick(Condition Function(ColumnRef<int>) build) =>
-              frame.filter((c) => build(c(column))).column(column).toList();
+          List<int> pick(Condition Function(Column<int>) build) =>
+              frame.filter(build(column)).column(column).toList();
           expect(pick((x) => x.gt(t)), equals(data.where((v) => v > t)),
               reason: '${column.kind} gt $t');
           expect(pick((x) => x.gte(t)), equals(data.where((v) => v >= t)),
@@ -123,7 +123,7 @@ void main() {
       final frame = DataFrame.of([
         x.of([for (var i = 0; i < 300; i++) i])
       ], chunkSize: 37);
-      final mask = frame.mask((c) => c(x).gt(100) & c(x).lt(250));
+      final mask = frame.mask(x.gt(100) & x.lt(250));
       expect(mask.toIndices(), equals([for (var i = 101; i < 250; i++) i]));
 
       final bits = Bitset(70)..orAt(5, Bitset.filled(40, true));
@@ -190,11 +190,11 @@ void main() {
         amount.of([0.1, 0.2, 0.3, 0.4]),
       ], chunkSize: 3);
 
-      expect(events.filter((c) => c(ts).gt(t0 + 500)).length, equals(3));
-      expect(events.filter((c) => c(ts).eq(t0 + 2000)).column(kind).toList(),
-          equals(['a']));
-      expect(events.filter((c) => c(amount).gte(0.3)).length, equals(2));
-      expect(events.filter((c) => c(amount).eq(0.1)).length, equals(1));
+      expect(events.filter(ts.gt(t0 + 500)).length, equals(3));
+      expect(
+          events.filter(ts.eq(t0 + 2000)).column(kind).toList(), equals(['a']));
+      expect(events.filter(amount.gte(0.3)).length, equals(2));
+      expect(events.filter(amount.eq(0.1)).length, equals(1));
       expect(events.max(ts), equals(t0 + 3000));
 
       final total = Agg.sum(amount);

@@ -109,14 +109,14 @@ when you ask. Switch any time with `track` and `untrack`.
 
 ## Filtering
 
-Describe the rows you want, and type `c(name).` to see every option for that
-column.
+Describe the rows you want straight from your columns. Type `name.` and your
+editor lists only the options that suit text.
 
 ```dart
-final withA = people.filter((c) => c(name).contains('a'));
+final withA = people.filter(name.contains('a'));
 withA.column(name).toList(); // [ada, barbara]
 
-final over30B = people.filter((c) => c(age).gt(30) & c(name).startsWith('b'));
+final over30B = people.filter(age.gt(30) & name.startsWith('b'));
 over30B.column(name).toList(); // [barbara]
 ```
 
@@ -125,7 +125,7 @@ without changing your code:
 
 ```dart
 final Pattern search = RegExp(r'^l'); // or just 'l'
-people.filter((c) => c(name).contains(search)).column(name).toList(); // [linus]
+people.filter(name.contains(search)).column(name).toList(); // [linus]
 ```
 
 Combine conditions with `&` (and), `|` (or) and `~` (not). Use `view` instead
@@ -133,7 +133,7 @@ of `filter` when you only need to read the results. It skips copying, so it's
 faster.
 
 ```dart
-people.view((c) => c(age).gt(30)).sum(age); // 88
+people.view(age.gt(30)).sum(age); // 88
 ```
 
 ## Sorting
@@ -268,8 +268,8 @@ final tasks = DataFrame.of([
 ]);
 
 tasks.mean(hours); // 3.5
-tasks.filter((c) => c(done).isTrue).length; // 1
-tasks.filter((c) => c(hours).isNull).length; // 1
+tasks.filter(done.isTrue).length; // 1
+tasks.filter(hours.isNull).length; // 1
 ```
 
 ## Stacking tables
@@ -304,7 +304,7 @@ final payments = DataFrame.of([
 ]);
 
 payments.column(amount).toList(); // [0.1, 0.2]
-payments.filter((c) => c(at).gt(1700000000000)).length; // 1
+payments.filter(at.gt(1700000000000)).length; // 1
 ```
 
 ## Adding columns

@@ -46,9 +46,9 @@ void _expectMatches(DataFrame frame, List<Map<String, Object?>> reference) {
       equals(reference.isEmpty
           ? null
           : reference.map((row) => row['ts'] as int).reduce(min)));
-  expect(frame.mask((c) => c(b).isTrue).count,
+  expect(frame.mask(b.isTrue).count,
       equals(reference.where((row) => row['b'] == true).length));
-  expect(frame.filter((c) => c(s).isNull).length,
+  expect(frame.filter(s.isNull).length,
       equals(reference.where((row) => row['s'] == null).length));
 }
 

@@ -573,10 +573,10 @@ class DataFrame {
   /// Returns one flag per live row: set where [where] selects the row.
   ///
   /// ```dart
-  /// final adults = frame.mask((c) => c(age).gte(18));
+  /// final adults = frame.mask(age.gte(18));
   /// adults.count; // how many rows matched
   /// ```
-  Bitset mask(Where where) {
+  Bitset mask(Condition where) {
     final condition = _prepare(where);
     final output = Bitset(length);
     var logicalRow = 0;
@@ -600,10 +600,10 @@ class DataFrame {
   /// Returns a new frame with only the rows selected by [where].
   ///
   /// ```dart
-  /// frame.filter((c) => c(name).contains('lin'));
-  /// frame.filter((c) => c(name).contains(RegExp(r'^a')) | c(age).gt(60));
+  /// frame.filter(name.contains('lin'));
+  /// frame.filter(name.contains(RegExp(r'^a')) | age.gt(60));
   /// ```
-  DataFrame filter(Where where) {
+  DataFrame filter(Condition where) {
     final condition = _prepare(where);
     final selectedChunks = <_FrameSegment>[];
     for (final chunk in _chunks) {
@@ -620,7 +620,7 @@ class DataFrame {
   ///
   /// Nothing is copied: the view points at this frame's rows, which makes it
   /// faster than [filter] when you only need to read or total the results.
-  DataFrameView view(Where where) {
+  DataFrameView view(Condition where) {
     final condition = _prepare(where);
     final rows = <_RowPointer>[];
     for (final chunk in _chunks) {
@@ -644,9 +644,8 @@ class DataFrame {
     return GroupBy._(this, List.unmodifiable(keys));
   }
 
-  Condition _prepare(Where where) {
+  Condition _prepare(Condition condition) {
     _flushPending();
-    final condition = where(const Columns._());
     condition._validate(this);
     return condition;
   }
@@ -1193,8 +1192,8 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
   }
 
   /// Narrows this view to the rows also selected by [where].
-  DataFrameView filter(Where where) {
-    final condition = where(const Columns._()).._validate(_frame);
+  DataFrameView filter(Condition where) {
+    final condition = where.._validate(_frame);
     final selected = <_FrameSegment, Bitset>{};
     return DataFrameView._(_frame, _schema, [
       for (final pointer in _rows)

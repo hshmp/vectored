@@ -1,105 +1,85 @@
 part of 'data_frame.dart';
 
-/// Builds a [Condition] from the columns handed to it as [c].
-///
-/// Used by [DataFrame.filter], [DataFrame.view] and [DataFrame.mask]:
+/// Row conditions on any column, used by [DataFrame.filter],
+/// [DataFrame.view] and [DataFrame.mask]:
 ///
 /// ```dart
-/// frame.filter((c) => c(age).gt(30) & c(name).contains('a'));
+/// frame.filter(age.gt(30) & name.contains('a'));
 /// ```
-typedef Where = Condition Function(Columns c);
-
-/// Turns typed [Column] handles into condition builders inside a [Where].
-final class Columns {
-  const Columns._();
-
-  /// Returns a condition builder for [column].
-  ///
-  /// Only the methods that suit the column's type are offered: number
-  /// comparisons on numeric columns, text matching on text columns and
-  /// [FlagConditions.isTrue] on boolean columns.
-  ColumnRef<T> call<T>(Column<T> column) => ColumnRef._(column);
-}
-
-/// Builds row conditions for one typed column.
 ///
 /// Every condition except [isNull] skips rows that hold no value.
-final class ColumnRef<T> {
-  /// The referenced column.
-  final Column<T> column;
-
-  const ColumnRef._(this.column);
-
+extension ColumnConditions<T> on Column<T> {
   /// Rows equal to [value]; `eq(null)` is the same as [isNull].
   Condition eq(T value) =>
-      value == null ? isNull : _EqualCondition(column, value);
+      value == null ? isNull : _EqualCondition(this, value);
 
   /// Rows that hold a value other than [value].
   Condition neq(T value) =>
-      value == null ? isNotNull : ~_EqualCondition(column, value) & isNotNull;
+      value == null ? isNotNull : ~_EqualCondition(this, value) & isNotNull;
 
   /// Rows whose value is one of [values]; include `null` to keep nulls.
-  Condition isIn(Iterable<T> values) => _InCondition(column, values.toSet());
+  Condition isIn(Iterable<T> values) => _InCondition(this, values.toSet());
 
   /// Rows that hold no value.
-  Condition get isNull => _NullCondition(column);
+  Condition get isNull => _NullCondition(this);
 
   /// Rows that hold a value.
-  Condition get isNotNull => ~_NullCondition(column);
+  Condition get isNotNull => ~_NullCondition(this);
 
   /// Rows whose value passes [test]; the slow but flexible escape hatch.
   ///
   /// [test] only sees rows that hold a value.
   Condition satisfies(bool Function(T value) test) =>
-      _TestCondition(column, (value) => test(value as T));
+      _TestCondition(this, (value) => test(value as T));
 }
 
 /// Comparisons for numeric columns.
-extension NumberConditions on ColumnRef<num?> {
+extension NumberConditions on Column<num?> {
   /// Rows greater than [value].
-  Condition gt(num value) => _CompareCondition(column, _Compare.gt, value);
+  Condition gt(num value) => _CompareCondition(this, _Compare.gt, value);
 
   /// Rows greater than or equal to [value].
-  Condition gte(num value) => _CompareCondition(column, _Compare.gte, value);
+  Condition gte(num value) => _CompareCondition(this, _Compare.gte, value);
 
   /// Rows less than [value].
-  Condition lt(num value) => _CompareCondition(column, _Compare.lt, value);
+  Condition lt(num value) => _CompareCondition(this, _Compare.lt, value);
 
   /// Rows less than or equal to [value].
-  Condition lte(num value) => _CompareCondition(column, _Compare.lte, value);
+  Condition lte(num value) => _CompareCondition(this, _Compare.lte, value);
 
   /// Rows from [low] to [high], inclusive.
   Condition between(num low, num high) => gte(low) & lte(high);
 }
 
 /// Matching for text columns.
-extension TextConditions on ColumnRef<String?> {
+extension TextConditions on Column<String?> {
   /// Rows whose text contains [pattern].
   ///
   /// Pass a [String] for a fast literal search or a [RegExp] for a pattern,
   /// just like [String.contains].
   Condition contains(Pattern pattern) =>
-      _TextCondition(column, _TextOp.contains, pattern);
+      _TextCondition(this, _TextOp.contains, pattern);
 
   /// Rows whose text starts with [prefix].
   Condition startsWith(String prefix) =>
-      _TextCondition(column, _TextOp.startsWith, prefix);
+      _TextCondition(this, _TextOp.startsWith, prefix);
 
   /// Rows whose text ends with [suffix].
   Condition endsWith(String suffix) =>
-      _TextCondition(column, _TextOp.endsWith, suffix);
+      _TextCondition(this, _TextOp.endsWith, suffix);
 }
 
 /// Tests for boolean columns.
-extension FlagConditions on ColumnRef<bool?> {
+extension FlagConditions on Column<bool?> {
   /// Rows that are `true`.
-  Condition get isTrue => _FlagCondition(column, true);
+  Condition get isTrue => _FlagCondition(this, true);
 
   /// Rows that are `false`.
-  Condition get isFalse => _FlagCondition(column, false);
+  Condition get isFalse => _FlagCondition(this, false);
 }
 
-/// A row selection built inside a [Where] callback.
+/// A row selection, built from a column's conditions such as
+/// [NumberConditions.gt] or [TextConditions.contains].
 ///
 /// Combine conditions with `&` (and), `|` (or) and `~` (not). `~` selects
 /// every row the condition did not, including rows without a value.

@@ -151,19 +151,17 @@ void main() {
         id.of([1, 2, 3, 4]),
       ]);
       expect(
-        frame.mask((c) => c(name).contains('alpha')).toList(),
+        frame.mask(name.contains('alpha')).toList(),
         equals([true, false, false, true]),
       );
       expect(
-        frame.mask((c) => c(name).contains(RegExp('^b'))).toList(),
+        frame.mask(name.contains(RegExp('^b'))).toList(),
         equals([false, false, true, false]),
       );
-      expect(frame.filter((c) => c(name).contains('alpha')).sum(id), equals(5));
-      expect(frame.view((c) => c(name).contains('alpha')).sum(id), equals(5));
+      expect(frame.filter(name.contains('alpha')).sum(id), equals(5));
+      expect(frame.view(name.contains('alpha')).sum(id), equals(5));
       expect(
-        frame
-            .view((c) => c(name).contains('a'))
-            .filter((c) => c(name).contains('bet')),
+        frame.view(name.contains('a')).filter(name.contains('bet')),
         hasLength(2),
       );
     });
@@ -178,7 +176,7 @@ void main() {
       frame.add((row) => row
         ..set(tag, 'a')
         ..set(big, 5000000000));
-      final filtered = frame.filter((c) => c(tag).contains('a'));
+      final filtered = frame.filter(tag.contains('a'));
       expect(filtered.sum(big), equals(5000000010));
       expect(filtered.max(big), equals(5000000000));
     });
@@ -187,8 +185,8 @@ void main() {
       final values = [for (var i = 0; i < 300; i++) (i * 37) % 101];
       final source = DataFrame.of([x.of(values)], chunkSize: 16);
       for (final derived in [
-        source.filter((c) => c(x).gte(0)),
-        source.concat(source.filter((c) => c(x).lt(50))),
+        source.filter(x.gte(0)),
+        source.concat(source.filter(x.lt(50))),
       ]) {
         final reference = derived.column(x).toList();
         while (reference.length > 1) {
@@ -228,7 +226,7 @@ void main() {
       expect(frame.column(x).toList(), equals([1, 3, 4, 5, 6]));
       expect(frame.toSeries(score), isA<FloatSeries>());
       expect(frame.sum(score), closeTo(16.5, 1e-9));
-      expect(frame.mask((c) => c(label).contains('f')).count, equals(1));
+      expect(frame.mask(label.contains('f')).count, equals(1));
     });
   });
 }

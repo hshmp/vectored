@@ -617,7 +617,7 @@ void _benchmarkDataFrame(
       }
       listMask = mask;
     },
-    () => frameMask = frame.mask((c) => c(label).contains(pattern)),
+    () => frameMask = frame.mask(label.contains(pattern)),
     trials: trials,
   );
 
@@ -664,11 +664,11 @@ void _benchmarkDataFrame(
             Map<String, Object?>.from(row),
       ];
     },
-    () => frameFiltered = frame.filter((c) => c(label).contains(pattern)),
+    () => frameFiltered = frame.filter(label.contains(pattern)),
     trials: trials,
   );
   final viewFilterStats = benchmark(
-    () => frameView = frame.view((c) => c(label).contains(pattern)),
+    () => frameView = frame.view(label.contains(pattern)),
     trials: trials,
   );
   List<String>? columnFilteredLabels;
@@ -685,7 +685,7 @@ void _benchmarkDataFrame(
       columnFilteredLabels = selectedLabels;
       columnFilteredValues = selectedValues;
     },
-    () => frameFiltered = frame.filter((c) => c(label).contains(pattern)),
+    () => frameFiltered = frame.filter(label.contains(pattern)),
     trials: trials,
   );
 

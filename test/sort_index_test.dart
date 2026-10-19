@@ -383,7 +383,7 @@ void main() {
       ], tracked: [
         qty
       ]);
-      expect(frame.filter((c) => c(qty).gt(0)).isTracked(price), isFalse);
+      expect(frame.filter(qty.gt(0)).isTracked(price), isFalse);
       expect(frame.sort([qty.desc]).isTracked(qty), isTrue);
       expect(frame.concat(frame).isTracked(qty), isTrue);
       final added = frame.addColumn(Column.ints('extra'), 1, track: false);

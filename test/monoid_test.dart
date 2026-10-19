@@ -146,7 +146,7 @@ void main() {
       final sorted = frame.sort([id.desc]);
       expect(sorted.isTracked(bits, anyBits), isTrue);
       check(sorted, rows.reversed.toList());
-      final evens = frame.filter((c) => c(id).satisfies((v) => v.isEven));
+      final evens = frame.filter(id.satisfies((v) => v.isEven));
       check(evens, rows.where((r) => r.$1.isEven).toList());
       final doubled = frame.concat(frame);
       check(doubled, [...rows, ...rows]);

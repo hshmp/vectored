@@ -154,7 +154,7 @@ void main() {
         tag.of(['x', 'x', 'y']),
         v.of([2, null, 6]),
       ]);
-      final view = frame.view((c) => c(tag).eq('x'));
+      final view = frame.view(tag.eq('x'));
       expect(view.sum(v), equals(2));
       expect(view.mean(v), equals(2.0));
       expect(view.column(v).toList(), equals([2, null]));
@@ -180,93 +180,85 @@ void main() {
     List<String?> names(DataFrame frame) => frame.column(name).toList();
 
     test('text matching by literal, regex and anchors', () {
-      expect(names(people.filter((c) => c(name).contains('a'))),
+      expect(names(people.filter(name.contains('a'))),
           equals(['ada', 'grace', 'barbara']));
-      expect(names(people.filter((c) => c(name).contains(RegExp(r'a$')))),
+      expect(names(people.filter(name.contains(RegExp(r'a$')))),
           equals(['ada', 'barbara']));
-      expect(names(people.filter((c) => c(name).startsWith('gr'))),
-          equals(['grace']));
-      expect(names(people.filter((c) => c(name).endsWith('us'))),
-          equals(['linus']));
-      expect(names(people.filter((c) => c(name).eq('ada'))), equals(['ada']));
+      expect(names(people.filter(name.startsWith('gr'))), equals(['grace']));
+      expect(names(people.filter(name.endsWith('us'))), equals(['linus']));
+      expect(names(people.filter(name.eq('ada'))), equals(['ada']));
     });
 
     test('a pattern variable swaps literal and regex search', () {
       List<String?> search(Pattern pattern) =>
-          names(people.filter((c) => c(name).contains(pattern)));
+          names(people.filter(name.contains(pattern)));
       expect(search('ra'), equals(['grace', 'barbara']));
       expect(search(RegExp(r'^[gl]')), equals(['grace', 'linus']));
     });
 
     test('numeric comparisons on ints and floats', () {
-      expect(names(people.filter((c) => c(age).gt(40))),
-          equals(['grace', 'barbara']));
-      expect(names(people.filter((c) => c(age).lte(36))),
-          equals(['ada', 'linus']));
-      expect(names(people.filter((c) => c(age).between(29, 36))),
-          equals(['ada', 'linus']));
+      expect(names(people.filter(age.gt(40))), equals(['grace', 'barbara']));
+      expect(names(people.filter(age.lte(36))), equals(['ada', 'linus']));
+      expect(
+          names(people.filter(age.between(29, 36))), equals(['ada', 'linus']));
       // stored float32 0.1 is not greater than 0.1
-      expect(people.filter((c) => c(score).gt(0.1)).length, equals(4));
-      expect(people.filter((c) => c(score).eq(0.3)).length, equals(1));
-      expect(people.filter((c) => c(score).gte(0.5)).length, equals(3));
+      expect(people.filter(score.gt(0.1)).length, equals(4));
+      expect(people.filter(score.eq(0.3)).length, equals(1));
+      expect(people.filter(score.gte(0.5)).length, equals(3));
     });
 
     test('combining with and, or and not', () {
       expect(
-        names(people.filter(
-            (c) => c(age).gt(30) & c(name).contains('a') & ~c(admin).isTrue)),
+        names(people.filter(age.gt(30) & name.contains('a') & ~admin.isTrue)),
         equals(['grace']),
       );
       expect(
-        names(people.filter((c) => c(name).eq('ada') | c(name).eq('linus'))),
+        names(people.filter(name.eq('ada') | name.eq('linus'))),
         equals(['ada', 'linus']),
       );
     });
 
     test('nulls, booleans, membership and custom tests', () {
-      expect(people.filter((c) => c(name).isNull).length, equals(1));
-      expect(people.filter((c) => c(age).isNotNull).length, equals(4));
-      expect(people.filter((c) => c(age).eq(null)).length, equals(1));
-      expect(names(people.filter((c) => c(admin).isTrue)),
-          equals(['ada', 'barbara']));
-      expect(names(people.filter((c) => c(admin).isFalse)),
-          equals(['grace', 'linus']));
-      expect(names(people.filter((c) => c(name).neq('ada'))),
+      expect(people.filter(name.isNull).length, equals(1));
+      expect(people.filter(age.isNotNull).length, equals(4));
+      expect(people.filter(age.eq(null)).length, equals(1));
+      expect(names(people.filter(admin.isTrue)), equals(['ada', 'barbara']));
+      expect(names(people.filter(admin.isFalse)), equals(['grace', 'linus']));
+      expect(names(people.filter(name.neq('ada'))),
           equals(['grace', 'linus', 'barbara']));
-      expect(names(people.filter((c) => c(age).isIn([29, 52]))),
+      expect(names(people.filter(age.isIn([29, 52]))),
           equals(['linus', 'barbara']));
+      expect(people.filter(name.isIn(['ada', null])).length, equals(2));
       expect(
-          people.filter((c) => c(name).isIn(['ada', null])).length, equals(2));
-      expect(
-        names(people.filter((c) => c(name).satisfies((v) => v!.length == 5))),
+        names(people.filter(name.satisfies((v) => v!.length == 5))),
         equals(['grace', 'linus']),
       );
     });
 
     test('mask, view and filter agree and skip deleted rows', () {
       people.deleteRow(0);
-      Condition hasA(Columns c) => c(name).contains('a');
+      final hasA = name.contains('a');
       expect(people.mask(hasA).toList(), equals([true, false, true, false]));
       expect(people.view(hasA).length, equals(2));
       expect(names(people.filter(hasA)), equals(['grace', 'barbara']));
       expect(
-        people.view(hasA).filter((c) => c(age).gt(50)).column(name).toList(),
+        people.view(hasA).filter(age.gt(50)).column(name).toList(),
         equals(['barbara']),
       );
     });
 
     test('rejects handles that do not match the frame', () {
-      expect(() => people.filter((c) => c(Column.ints('nope')).eq(1)),
-          throwsArgumentError);
+      expect(
+          () => people.filter(Column.ints('nope').eq(1)), throwsArgumentError);
       // same name, but the frame declares it nullable
-      expect(() => people.filter((c) => c(Column.ints('age')).gt(3)),
-          throwsArgumentError);
-      expect(() => people.filter((c) => c(Column.longs('age').nullable).gt(3)),
+      expect(
+          () => people.filter(Column.ints('age').gt(3)), throwsArgumentError);
+      expect(() => people.filter(Column.longs('age').nullable.gt(3)),
           throwsArgumentError);
     });
 
     test('filter results keep typed columns and cached totals', () {
-      final adults = people.filter((c) => c(age).gte(36));
+      final adults = people.filter(age.gte(36));
       expect(adults.toSeries(age), isA<IntSeries>());
       expect(adults.toSeries(admin), isA<BoolSeries>());
       expect(adults.sum(age), equals(133));
@@ -387,9 +379,8 @@ void main() {
           counts.column(Column.ints('count')).toList(), equals([2, 1, 1, 1]));
 
       final total = Agg.sum(units);
-      final south = sales
-          .filter((c) => c(region).eq('south'))
-          .groupBy([rep]).agg([total]);
+      final south =
+          sales.filter(region.eq('south')).groupBy([rep]).agg([total]);
       expect(south.column(total.column).toList(), equals([4, 6]));
     });
 
