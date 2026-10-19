@@ -14,6 +14,7 @@ import 'text_series.dart';
 part 'condition.dart';
 part 'group_by.dart';
 part 'index.dart';
+part 'join.dart';
 part 'derived.dart';
 part 'expr.dart';
 part 'live_group_by.dart';
@@ -847,6 +848,39 @@ class DataFrame {
   }
 
   // combining and compacting
+
+  /// Combines this table with [other], matching rows whose keys are
+  /// equal.
+  ///
+  /// [on] lists this table's keys: columns, or expressions such as
+  /// `at.date`. The other table's keys are the same columns unless
+  /// [otherOn] names them. [keep] decides which rows come back:
+  ///
+  /// - [Keep.everyLeftRow]: every row of this table, with the other
+  ///   table's columns added, missing where nothing matched.
+  /// - [Keep.onlyMatches]: only rows matched in both tables.
+  /// - [Keep.everyKey]: every row of both, side by side where they match.
+  ///
+  /// A row that matches several rows appears once per match, in the other
+  /// table's order, and rows without a key never match. Key columns appear
+  /// once. Columns that may now be missing become nullable, so read them
+  /// with their `.nullable` handle. When both tables have a column of the
+  /// same name, give the other one a new name with [rename], and read it
+  /// with `column.named(newName)`.
+  ///
+  /// ```dart
+  /// final withNames = orders.join(customers, on: [customerId]);
+  /// withNames.get(customerName.nullable, 0);
+  /// ```
+  DataFrame join(DataFrame other,
+      {required List<Expr<Object?>> on,
+      List<Expr<Object?>>? otherOn,
+      Keep keep = Keep.everyLeftRow,
+      Map<Column<Object?>, String> rename = const {}}) {
+    _flushPending();
+    other._flushPending();
+    return _join(other, on, otherOn ?? on, keep, rename);
+  }
 
   /// Combines this frame and [other] by linking their chunks.
   ///

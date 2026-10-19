@@ -334,6 +334,38 @@ everyone.sum(age); // 158
 Stacking is instant: the new table shares the rows of both originals instead
 of copying them, and edits to one table never leak into another.
 
+## Joining tables
+
+`join` matches rows of two tables by key. Say which rows to keep with
+`Keep`: `everyLeftRow` (the default), `onlyMatches` or `everyKey`.
+
+```dart
+final customerId = Column.ints('customerId');
+final customerName = Column.strings('customerName');
+final spent = Column.doubles('spent');
+
+final customers = DataFrame.of([
+  customerId.of([1, 2]),
+  customerName.of(['ada', 'grace']),
+]);
+final sales = DataFrame.of([
+  customerId.of([2, 1, 3]),
+  spent.of([9.5, 4.0, 7.25]),
+]);
+
+final named = sales.join(customers, on: [customerId]);
+named.values(customerName.nullable); // [grace, ada, null]
+
+sales.join(customers, on: [customerId], keep: Keep.onlyMatches).length; // 2
+sales.filter(~customerId.foundIn(customers)).values(spent); // [7.25]
+```
+
+Columns that might now be missing become nullable, and the types say so:
+read them with `.nullable`. Keys can have different names in each table
+(`otherOn:`) or be expressions such as `at.date`. If both tables have a
+column of the same name, Vectored asks you to rename one with `rename:`
+rather than guessing.
+
 ## Exact numbers, any size
 
 Pick the storage that fits each column: `ints` and `floats` are packed 32-bit

@@ -287,12 +287,18 @@ class TextSeries {
     final count = sourceOf.length;
     var byteCount = 0;
     for (var i = 0; i < count; i++) {
+      if (sourceOf[i] < 0) continue;
       byteCount += sources[sourceOf[i]].byteLength(rowOf[i]);
     }
     final bytes = Uint8List(byteCount);
     final offsets = Int32List(count + 1);
     var at = 0;
     for (var i = 0; i < count; i++) {
+      // a negative source is a row with no value: empty text
+      if (sourceOf[i] < 0) {
+        offsets[i] = at;
+        continue;
+      }
       final source = sources[sourceOf[i]];
       final start = source._offsets[rowOf[i]];
       final end = source._offsets[rowOf[i] + 1];

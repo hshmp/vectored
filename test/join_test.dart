@@ -1,0 +1,279 @@
+import 'dart:math';
+
+import 'package:test/test.dart';
+import 'package:vectored/vectored.dart';
+
+typedef Order = (int, int?, String, double);
+typedef Customer = (int?, String, String, DateTime);
+
+void main() {
+  // orders: id, customer (nullable), region, amount
+  final orderId = Column.ints('orderId');
+  final customer = Column.ints('customer').nullable;
+  final region = Column.strings('region');
+  final amount = Column.doubles('amount');
+
+  // customers: customer (nullable), region, name, joined
+  final name = Column.strings('name');
+  final joined = Column.dates('joined');
+
+  Order randomOrder(Random random, int id) => (
+        id,
+        random.nextInt(8) == 0 ? null : random.nextInt(12),
+        'r${random.nextInt(3)}',
+        random.nextInt(1000) / 4,
+      );
+
+  Customer randomCustomer(Random random, int i) => (
+        random.nextInt(8) == 0 ? null : random.nextInt(12),
+        'r${random.nextInt(3)}',
+        'c$i',
+        DateTime(2020, 1, 1 + random.nextInt(900)),
+      );
+
+  DataFrame ordersOf(List<Order> rows) {
+    final frame = DataFrame([orderId, customer, region, amount], chunkSize: 7);
+    for (final row in rows) {
+      frame.add((r) => r
+        ..set(orderId, row.$1)
+        ..set(customer, row.$2)
+        ..set(region, row.$3)
+        ..set(amount, row.$4));
+    }
+    return frame;
+  }
+
+  DataFrame customersOf(List<Customer> rows) {
+    final frame = DataFrame([customer, region, name, joined], chunkSize: 5);
+    for (final row in rows) {
+      frame.add((r) => r
+        ..set(customer, row.$1)
+        ..set(region, row.$2)
+        ..set(name, row.$3)
+        ..set(joined, row.$4));
+    }
+    return frame;
+  }
+
+  // the reference: a nested loop over live rows
+  List<(Order?, Customer?)> reference(
+      List<Order> orders, List<Customer> customers, Keep keep,
+      {required bool byRegion}) {
+    bool matches(Order o, Customer c) =>
+        o.$2 != null &&
+        c.$1 != null &&
+        o.$2 == c.$1 &&
+        (!byRegion || o.$3 == c.$2);
+    final out = <(Order?, Customer?)>[];
+    final matched = <int>{};
+    for (final o in orders) {
+      var any = false;
+      for (var i = 0; i < customers.length; i++) {
+        if (!matches(o, customers[i])) continue;
+        out.add((o, customers[i]));
+        matched.add(i);
+        any = true;
+      }
+      if (!any && keep != Keep.onlyMatches) out.add((o, null));
+    }
+    if (keep == Keep.everyKey) {
+      for (var i = 0; i < customers.length; i++) {
+        if (!matched.contains(i)) out.add((null, customers[i]));
+      }
+    }
+    return out;
+  }
+
+  test('every keep mode matches a nested-loop reference', () {
+    final random = Random(1);
+    for (var trial = 0; trial < 12; trial++) {
+      final orders = [for (var i = 0; i < 60; i++) randomOrder(random, i)];
+      final customers = [
+        for (var i = 0; i < 25; i++) randomCustomer(random, i)
+      ];
+      final left = ordersOf(orders);
+      final right = customersOf(customers);
+      // deletes leave holes the join must skip
+      for (var i = 0; i < 10; i++) {
+        final at = random.nextInt(orders.length);
+        left.deleteRow(at);
+        orders.removeAt(at);
+      }
+      for (var i = 0; i < 4; i++) {
+        final at = random.nextInt(customers.length);
+        right.deleteRow(at);
+        customers.removeAt(at);
+      }
+      final otherRegion = region.named('their_region');
+      for (final byRegion in [false, true]) {
+        for (final keep in Keep.values) {
+          final result = byRegion
+              ? left.join(right, on: [customer, region], keep: keep)
+              : left.join(right,
+                  on: [customer],
+                  keep: keep,
+                  rename: {region: otherRegion.name});
+          final expected =
+              reference(orders, customers, keep, byRegion: byRegion);
+          final reason = 'trial $trial, $keep, by region $byRegion';
+          expect(result.length, equals(expected.length), reason: reason);
+
+          final missLeft = keep == Keep.everyKey;
+          final missRight = keep != Keep.onlyMatches;
+          Column<T?> leftSide<T>(Column<T> c) =>
+              missLeft ? c.nullable : c as Column<T?>;
+          Column<T?> rightSide<T>(Column<T> c) =>
+              missRight ? c.nullable : c as Column<T?>;
+
+          expect(result.values(leftSide(orderId)),
+              equals([for (final (o, _) in expected) o?.$1]),
+              reason: reason);
+          expect(result.values(leftSide(amount)),
+              equals([for (final (o, _) in expected) o?.$4]),
+              reason: reason);
+          expect(result.values(customer),
+              equals([for (final (o, c) in expected) o == null ? c!.$1 : o.$2]),
+              reason: '$reason: keys taken from whichever side has them');
+          expect(result.values(rightSide(name)),
+              equals([for (final (_, c) in expected) c?.$3]),
+              reason: reason);
+          expect(
+              result.values(rightSide(joined)),
+              equals([
+                for (final (_, c) in expected)
+                  c == null
+                      ? null
+                      : DateTime.utc(c.$4.year, c.$4.month, c.$4.day)
+              ]),
+              reason: reason);
+          if (byRegion) {
+            // a merged key always has a value from one side or the other
+            expect(result.values(region),
+                equals([for (final (o, c) in expected) o?.$3 ?? c!.$2]),
+                reason: reason);
+          } else {
+            expect(result.values(rightSide(otherRegion)),
+                equals([for (final (_, c) in expected) c?.$2]),
+                reason: reason);
+          }
+          // results are ordinary frames with their own totals
+          expect(
+              result.sum(leftSide(amount)),
+              closeTo(expected.fold<double>(0, (a, e) => a + (e.$1?.$4 ?? 0)),
+                  1e-9));
+        }
+      }
+    }
+  });
+
+  test('result columns say when values may be missing', () {
+    final orders = ordersOf([(1, 7, 'a', 10.0), (2, 8, 'b', 20.0)]);
+    final customers = customersOf([(7, 'a', 'ann', DateTime(2021))]);
+    final all = orders.join(customers, on: [customer, region]);
+    expect(
+        all.schema.toString(),
+        equals('{orderId: int, customer: int?, region: String, amount: double, '
+            'name: String?, joined: Date?}'));
+    expect(all.values(name.nullable), equals(['ann', null]));
+    expect(() => all.values(name), throwsArgumentError,
+        reason: 'the non-null handle no longer fits');
+    final matched =
+        orders.join(customers, on: [customer, region], keep: Keep.onlyMatches);
+    expect(matched.values(name), equals(['ann']));
+  });
+
+  test('keys can have other names, be expressions or be dates', () {
+    final id = Column.ints('id');
+    final label = Column.strings('label');
+    final codes = DataFrame.of([
+      id.of([0, 1, 2]),
+      label.of(['zero', 'one', 'two']),
+    ]);
+    final orders =
+        ordersOf([(10, 4, 'a', 1.0), (11, 5, 'b', 2.0), (12, null, 'c', 3.0)]);
+    final byRemainder =
+        orders.join(codes, on: [customer.orElse(0) % 3], otherOn: [id]);
+    expect(byRemainder.values(label.nullable), equals(['one', 'two', 'zero']));
+    expect(byRemainder.values(id.nullable), equals([1, 2, 0]),
+        reason: 'expression keys keep the other key column');
+
+    final at = Column.dateTimes('at');
+    final day = Column.dates('day');
+    final note = Column.strings('note');
+    final events = DataFrame.of([
+      at.of([DateTime.utc(2024, 3, 9, 23), DateTime.utc(2024, 3, 10, 1)]),
+    ]);
+    final notes = DataFrame.of([
+      day.of([DateTime(2024, 3, 10)]),
+      note.of(['sunday']),
+    ]);
+    expect(
+        events.join(notes, on: [at.date], otherOn: [day]).values(note.nullable),
+        equals([null, 'sunday']));
+  });
+
+  test('bad joins fail before doing any work', () {
+    final orders = ordersOf([(1, 1, 'a', 1.0)]);
+    final customers = customersOf([(1, 'a', 'ann', DateTime(2021))]);
+    expect(() => orders.join(customers, on: [customer]), throwsArgumentError,
+        reason: 'region is in both tables');
+    expect(() => orders.join(customers, on: []), throwsArgumentError);
+    expect(
+        () =>
+            orders.join(customers, on: [customer], otherOn: [customer, region]),
+        throwsArgumentError);
+    expect(() => orders.join(customers, on: [amount], otherOn: [customer]),
+        throwsArgumentError);
+    expect(() => orders.join(customers, on: [orderId], otherOn: [joined]),
+        throwsArgumentError);
+    expect(() => orders.join(customers, on: [name]), throwsArgumentError,
+        reason: 'name is not in orders');
+    expect(
+        () =>
+            orders.join(customers, on: [customer], rename: {region: 'orderId'}),
+        throwsArgumentError);
+    expect(orders.length, equals(1));
+  });
+
+  test('foundIn filters by keys of another table and sees its edits', () {
+    final random = Random(2);
+    final orders = [for (var i = 0; i < 80; i++) randomOrder(random, i)];
+    final customers = [for (var i = 0; i < 10; i++) randomCustomer(random, i)];
+    final left = ordersOf(orders);
+    final right = customersOf(customers);
+    final found = customer.foundIn(right);
+    List<int> expected(bool Function(Order o) test) => [
+          for (final o in orders)
+            if (test(o)) o.$1
+        ];
+    bool has(Order o) => o.$2 != null && customers.any((c) => c.$1 == o.$2);
+
+    expect(left.filter(found).values(orderId), equals(expected(has)));
+    expect(
+        left.filter(~found).values(orderId), equals(expected((o) => !has(o))));
+    expect(left.filter(found & region.eq('r1')).values(orderId),
+        equals(expected((o) => has(o) && o.$3 == 'r1')));
+
+    right.add((r) => r
+      ..set(customer, 11)
+      ..set(region, 'r0')
+      ..set(name, 'new')
+      ..set(joined, DateTime(2024)));
+    customers.add((11, 'r0', 'new', DateTime(2024)));
+    expect(left.filter(found).values(orderId), equals(expected(has)));
+
+    final codes = Column.ints('code');
+    final lookup = DataFrame.of([
+      codes.of([0, 3])
+    ]);
+    expect(left.filter(customer.foundIn(lookup, codes)).values(orderId),
+        equals(expected((o) => o.$2 == 0 || o.$2 == 3)));
+    expect(() => customer.foundIn(right, name).evaluateOn(left),
+        throwsArgumentError);
+  });
+}
+
+extension on Condition {
+  // filter runs the same checks a join does
+  void evaluateOn(DataFrame frame) => frame.filter(this);
+}

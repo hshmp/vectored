@@ -661,15 +661,22 @@ sealed class _Gatherer {
       };
 
   /// Returns a series whose row `i` is row `rowOf[i]` of source
-  /// `sourceOf[i]`.
+  /// `sourceOf[i]`; a negative source gives a row with no value.
   Series<Object?> build(Int32List sourceOf, Int32List rowOf);
 
   Bitset? _gatherNulls(Int32List sourceOf, Int32List rowOf) {
-    if (!_anyNulls) return null;
-    final out = Bitset(sourceOf.length);
+    Bitset? out;
     for (var i = 0; i < sourceOf.length; i++) {
-      final nulls = _nulls[sourceOf[i]];
-      if (nulls != null && nulls[rowOf[i]]) out.set(i);
+      final source = sourceOf[i];
+      if (source < 0) {
+        (out ??= Bitset(sourceOf.length)).set(i);
+        continue;
+      }
+      if (!_anyNulls) continue;
+      final nulls = _nulls[source];
+      if (nulls != null && nulls[rowOf[i]]) {
+        (out ??= Bitset(sourceOf.length)).set(i);
+      }
     }
     return out;
   }
@@ -704,6 +711,7 @@ final class _IntGatherer extends _Gatherer {
     final out = Int32List(sourceOf.length);
     for (var i = 0; i < out.length; i++) {
       final source = sourceOf[i];
+      if (source < 0) continue;
       out[i] = _data[source][_offsets[source] + rowOf[i]];
     }
     return IntSeries(name, IntTensor.wrap(out),
@@ -725,6 +733,7 @@ final class _LongGatherer extends _Gatherer {
     final out = Int64List(sourceOf.length);
     for (var i = 0; i < out.length; i++) {
       final source = sourceOf[i];
+      if (source < 0) continue;
       out[i] = _data[source][_offsets[source] + rowOf[i]];
     }
     return LongSeries(name, LongTensor.wrap(out),
@@ -746,6 +755,7 @@ final class _FloatGatherer extends _Gatherer {
     final out = Float32List(sourceOf.length);
     for (var i = 0; i < out.length; i++) {
       final source = sourceOf[i];
+      if (source < 0) continue;
       out[i] = _data[source][_offsets[source] + rowOf[i]];
     }
     return FloatSeries(name, FloatTensor.wrap(out),
@@ -767,6 +777,7 @@ final class _DoubleGatherer extends _Gatherer {
     final out = Float64List(sourceOf.length);
     for (var i = 0; i < out.length; i++) {
       final source = sourceOf[i];
+      if (source < 0) continue;
       out[i] = _data[source][_offsets[source] + rowOf[i]];
     }
     return DoubleSeries(name, DoubleTensor.wrap(out),
@@ -797,7 +808,7 @@ final class _FlagGatherer extends _Gatherer {
   Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
     final out = Bitset(sourceOf.length);
     for (var i = 0; i < sourceOf.length; i++) {
-      if (_flags[sourceOf[i]][rowOf[i]]) out.set(i);
+      if (sourceOf[i] >= 0 && _flags[sourceOf[i]][rowOf[i]]) out.set(i);
     }
     return BoolSeries(name, out, nulls: _gatherNulls(sourceOf, rowOf));
   }

@@ -395,10 +395,16 @@ final class _GroupEncoder {
       _pairs.isEmpty ? _encoders.first.count : _pairs.last.count;
 
   /// Returns the group id of every row of [chunk]; -1 for deleted rows.
-  Int32List encode(_FrameSegment chunk, Bitset? deleted) {
+  Int32List encode(_FrameSegment chunk, Bitset? deleted) =>
+      encodeWith(_keys, chunk, deleted);
+
+  /// Like [encode], reading the key values through [keys] instead, so a
+  /// second frame shares these ids: equal keys get equal ids.
+  Int32List encodeWith(
+      List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted) {
     final parts = [
-      for (var k = 0; k < _keys.length; k++)
-        _encoders[k].encode(_keys[k]._series(chunk), deleted),
+      for (var k = 0; k < keys.length; k++)
+        _encoders[k].encode(keys[k]._series(chunk), deleted),
     ];
     if (_pairs.isEmpty) return parts.first;
 

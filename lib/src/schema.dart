@@ -113,6 +113,11 @@ final class Column<T> extends Expr<T> {
   /// The same column, allowing rows without a value.
   Column<T?> get nullable => Column<T?>._(name, kind, true);
 
+  /// A handle of the same type for a column called [name], such as one
+  /// renamed by [DataFrame.join].
+  Column<T> named(String name) =>
+      Column<T>._(_checkName(name), kind, isNullable);
+
   /// Pairs this column with its [values] for [DataFrame.of].
   ColumnData<T> of(List<T> values) => ColumnData._(this, values);
 
