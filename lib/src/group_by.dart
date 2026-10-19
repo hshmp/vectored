@@ -20,17 +20,12 @@ final class GroupBy {
   /// Read the results with the same key handles and each agg's [Agg.column]:
   ///
   /// ```dart
-  /// final average = Agg.mean(salary);
+  /// final average = salary.mean();
   /// final byTeam = staff.groupBy([team]).agg([Agg.count(), average]);
   /// byTeam.get(average.column, 0);
   /// ```
   DataFrame agg(List<Agg<Object?>> aggs) {
-    if (aggs.isEmpty) {
-      throw ArgumentError.value(aggs, 'aggs', 'Ask for at least one agg');
-    }
-    for (final agg in aggs) {
-      if (agg.source case final source?) _frame._schema._indexOf(source);
-    }
+    _checkAggs(aggs);
     final output = DataFrame(
       [..._keys, for (final agg in aggs) agg.column],
       chunkSize: _frame._chunkSize,
@@ -38,15 +33,25 @@ final class GroupBy {
 
     final frame = _frame.._flushPending();
     final encoder = _GroupEncoder(_keys);
-    final accumulators = [for (final agg in aggs) agg._accumulator()];
+    // each distinct part is accumulated once, however many aggs share it
+    final parts = _AggPart._distinct(aggs);
+    final accumulators = [for (final part in parts) part._accumulator()];
+    final sources = <Expr<Object?>>{
+      for (final part in parts)
+        if (part.source case final source?) source,
+    };
 
     for (var c = 0; c < frame._chunks.length; c++) {
       final chunk = frame._chunks[c];
       final ids = encoder.encode(chunk, frame._deleted[chunk.id]);
-      for (var i = 0; i < aggs.length; i++) {
-        final source = aggs[i].source;
+      // an expression is computed once per chunk, however many parts read it
+      final values = {
+        for (final source in sources) source: source._series(chunk)
+      };
+      for (var i = 0; i < parts.length; i++) {
+        final source = parts[i].source;
         accumulators[i].add(
-          source == null ? null : chunk.columns[source.name]!,
+          source == null ? null : values[source],
           ids,
           encoder.groupCount,
           c,
@@ -55,10 +60,13 @@ final class GroupBy {
     }
 
     final groups = encoder.groupCount;
+    final results = <_AggPart, List<Object?>>{
+      for (var i = 0; i < parts.length; i++)
+        parts[i]: accumulators[i].finish(groups, frame._chunks),
+    };
     output._load([
       ...encoder.keyColumns(),
-      for (final accumulator in accumulators)
-        accumulator.finish(groups, frame._chunks),
+      for (final agg in aggs) agg._perGroup(results, groups),
     ]);
     return output;
   }
@@ -74,12 +82,7 @@ final class GroupBy {
   /// byTeam.toFrame(); // always up to date
   /// ```
   LiveGroupBy live(List<Agg<Object?>> aggs) {
-    if (aggs.isEmpty) {
-      throw ArgumentError.value(aggs, 'aggs', 'Ask for at least one agg');
-    }
-    for (final agg in aggs) {
-      if (agg.source case final source?) _frame._schema._indexOf(source);
-    }
+    _checkAggs(aggs);
     if (!_frame._aggregateCaching) {
       throw StateError('Frames over shared series cannot keep live groups');
     }
@@ -95,136 +98,190 @@ final class GroupBy {
     _frame._liveGroups.add(live);
     return live;
   }
+
+  void _checkAggs(List<Agg<Object?>> aggs) {
+    if (aggs.isEmpty) {
+      throw ArgumentError.value(aggs, 'aggs', 'Ask for at least one agg');
+    }
+    for (final agg in aggs) {
+      if (agg._column == null) {
+        throw ArgumentError.value(agg, 'aggs',
+            'Give $agg a result column with into: to use it in a group');
+      }
+      for (final part in agg._parts) {
+        part.source?._validate(_frame._schema);
+      }
+    }
+  }
 }
 
-/// One aggregation for [GroupBy.agg]: an [aggregation] computed over
-/// [source] in each group, with a typed [column] for its result.
+/// An aggregation over a column or expression, such as `salary.sum()`,
+/// with a typed [column] for reading its result from a grouped frame.
 ///
-/// The built-ins name their result `source_op` (for example `age_mean`)
-/// unless `as` is given, and run on typed fast paths. [Agg.fold] runs any
-/// [Monoid] or [Derived] aggregation, including your own. Null values are
-/// skipped, and every group is folded in row order, so non-commutative
-/// monoids are well defined.
-final class Agg<T> {
-  /// What is computed over each group.
-  final Aggregation<Object?, Object?> aggregation;
+/// Build one from an expression's methods (`count`, `sum`, `mean`, `min`,
+/// `max`, `first`, `last`, `variance`, `standardDeviation`), from your own
+/// [Monoid] or [Derived] aggregation with [AggregationOver.over], or count
+/// rows with [Agg.count]. Use it with [DataFrame.compute],
+/// [DataFrame.track], [GroupBy.agg] and [GroupBy.live].
+///
+/// Aggs combine into typed formulas with arithmetic, [map] and [zip]. A
+/// formula keeps no state of its own: each agg inside it is computed, or
+/// tracked, once and shared, and the formula runs when the result is read.
+///
+/// ```dart
+/// final margin = (revenue.sum() - cost.sum()) / revenue.sum();
+/// frame.compute(margin);
+/// frame.groupBy([region]).live([margin.named('margin')]);
+/// ```
+///
+/// Built-in results are named `source_op` (for example `age_mean`) unless
+/// `as` is given. Missing values are skipped, and every group is folded in
+/// row order, so monoids that care about order are well defined.
+final class Agg<T> implements Trackable {
+  // the aggregations this result is computed from
+  final List<_AggPart> _parts;
 
-  /// The column being aggregated, or `null` for [Agg.count], which counts
-  /// rows.
-  final Column<Object?>? source;
+  // turns the parts' results into this result; null for a single part
+  final T Function(List<Object?> results)? _formula;
 
-  /// The result column; use it to read the grouped frame.
-  final Column<T> column;
+  final Column<T>? _column;
 
-  // built-ins only; picks a typed kernel instead of calling the monoid
-  final _Kernel? _kernel;
+  Agg._(this._parts, this._formula, this._column);
 
-  Agg._(this.aggregation, this.source, this.column, this._kernel);
+  Agg._single(_AggPart part, Column<T> column) : this._([part], null, column);
 
-  /// Computes any [aggregation] over [source] into the [into] column.
+  /// The number of rows; in a group, the rows in each group.
+  static Agg<int> count({String as = 'count'}) => Agg._single(
+      const _AggPart(null, Monoids.count, _Kernel.count), Column.ints(as));
+
+  /// The result column; use it to read a grouped frame.
   ///
-  /// A [Derived] aggregation keeps one state per part per group, each at
-  /// that part's own cost.
-  ///
-  /// ```dart
-  /// final squares = Agg.fold(price, sumOfSquares, Column.doubles('sq'));
-  /// final spread = Agg.fold(
-  ///     price, Derived.standardDeviation, Column.doubles('sd').nullable);
-  /// staff.groupBy([team]).agg([squares, spread]);
-  /// ```
-  static Agg<R> fold<V, R>(
-          Column<V?> source, Aggregation<V, R> aggregation, Column<R> into) =>
-      Agg._(aggregation, source, into, null);
+  /// Throws for an agg made by [AggregationOver.over], [map] or [zip]
+  /// without an `into` column.
+  Column<T> get column =>
+      _column ??
+      (throw StateError('This agg has no result column; give one with into:'));
 
-  /// The number of rows in each group.
-  static Agg<int> count({String as = 'count'}) =>
-      Agg._(Monoids.count, null, Column.ints(as), _Kernel.count);
-
-  /// The sum of [source] in each group.
-  ///
-  /// Whole-number columns sum into a long column, decimals into a double.
-  static Agg<num> sum(Column<num?> source, {String? as}) {
-    final kind = _isWhole(source.kind) ? ColumnKind.longs : ColumnKind.doubles;
-    return Agg._(Monoids.sum, source,
-        Column<num>._(as ?? '${source.name}_sum', kind, false), _Kernel.sum);
+  /// The same agg with its result column called [name].
+  Agg<T> named(String name) {
+    final column = this.column;
+    return Agg._(
+        _parts, _formula, Column<T>._(name, column.kind, column.isNullable));
   }
 
-  /// The mean of [source] in each group, or `null` when it has no values.
-  static Agg<double?> mean(Column<num?> source, {String? as}) => Agg._(
-      Derived.mean,
-      source,
-      Column.doubles(as ?? '${source.name}_mean').nullable,
-      _Kernel.mean);
+  /// A formula turning this result into another, kept as current as this
+  /// one.
+  ///
+  /// ```dart
+  /// final spread = price.variance().map((v) => v == null ? null : sqrt(v));
+  /// ```
+  Agg<R> map<R>(R Function(T value) formula, {Column<R>? into}) =>
+      Agg._(_parts, (results) => formula(_finish(results)), into);
 
-  /// The smallest value of [source] in each group.
-  static Agg<T> min<T extends Comparable<Object>?>(Column<T> source,
-          {String? as}) =>
-      Agg._(Monoids.min<Comparable<Object>>(), source,
-          _like(source, as ?? '${source.name}_min'), _Kernel.min);
+  /// A formula over this result and [other]'s.
+  ///
+  /// ```dart
+  /// final share = sales.sum().zip(Agg.count(), (total, rows) => total / rows);
+  /// ```
+  Agg<R> zip<U, R>(Agg<U> other, R Function(T a, U b) formula,
+      {Column<R>? into}) {
+    final split = _parts.length;
+    return Agg._(
+      [..._parts, ...other._parts],
+      (results) => formula(_finish(results.sublist(0, split)),
+          other._finish(results.sublist(split))),
+      into,
+    );
+  }
 
-  /// The largest value of [source] in each group.
-  static Agg<T> max<T extends Comparable<Object>?>(Column<T> source,
-          {String? as}) =>
-      Agg._(Monoids.max<Comparable<Object>>(), source,
-          _like(source, as ?? '${source.name}_max'), _Kernel.max);
+  /// This result from its parts' [results], in the order of [_parts].
+  T _finish(List<Object?> results) {
+    final formula = _formula;
+    return formula == null ? results[0] as T : formula(results);
+  }
 
-  /// The first value of [source] seen in each group.
-  static Agg<T> first<T>(Column<T> source, {String? as}) => Agg._(
-      Monoids.first<Object>(),
-      source,
-      _like(source, as ?? '${source.name}_first'),
-      _Kernel.first);
+  /// One result per group, given each part's per-group [results].
+  List<Object?> _perGroup(Map<_AggPart, List<Object?>> results, int groups) {
+    if (_formula == null) return results[_parts.single]!;
+    final columns = [for (final part in _parts) results[part]!];
+    return [
+      for (var group = 0; group < groups; group++)
+        _finish([for (final column in columns) column[group]]),
+    ];
+  }
 
-  /// The last value of [source] seen in each group.
-  static Agg<T> last<T>(Column<T> source, {String? as}) => Agg._(
-      Monoids.last<Object>(),
-      source,
-      _like(source, as ?? '${source.name}_last'),
-      _Kernel.last);
+  String get _label => _column?.name ?? 'agg';
 
-  /// A result column with [source]'s kind and nullability.
-  static Column<T> _like<T>(Column<T> source, String name) =>
-      Column<T>._(name, source.kind, source.isNullable);
-
-  static bool _isWhole(ColumnKind kind) =>
-      kind == ColumnKind.ints || kind == ColumnKind.longs;
-
-  _Accumulator _accumulator() => switch (_kernel) {
-        null => switch (aggregation) {
-            final Monoid<Object?, Object?, Object?> monoid =>
-              _partAccumulator(monoid, source!),
-            final Derived<Object?, Object?> derived => _DerivedAccumulator(
-                derived,
-                [
-                  for (final part in derived.parts)
-                    _partAccumulator(part, source!)
-                ],
-              ),
-            final other => throw ArgumentError.value(other, 'aggregation',
-                'Build aggregations from Monoid or Derived'),
-          },
-        _Kernel.count => _CountAccumulator(),
-        _Kernel.sum =>
-          _SumAccumulator(whole: _isWhole(source!.kind), mean: false),
-        _Kernel.mean =>
-          _SumAccumulator(whole: _isWhole(source!.kind), mean: true),
-        _Kernel.min || _Kernel.max => source!.kind.isNumeric
-            ? _NumericExtremeAccumulator(
-                whole: _isWhole(source!.kind),
-                keepSmaller: _kernel == _Kernel.min)
-            : _ExtremeAccumulator(source!.name,
-                keepSmaller: _kernel == _Kernel.min),
-        _Kernel.first => _PickAccumulator(source!.name, keepFirst: true),
-        _Kernel.last => _PickAccumulator(source!.name, keepFirst: false),
-      };
+  @override
+  String toString() => 'Agg($_label)';
 }
+
+/// One aggregation over one source: the unit that is accumulated, tracked
+/// and shared between [Agg]s.
+final class _AggPart {
+  /// What is aggregated, or `null` to count rows.
+  final Expr<Object?>? source;
+
+  final Aggregation<Object?, Object?> aggregation;
+
+  // built-ins only; picks a typed kernel instead of calling the monoid
+  final _Kernel? kernel;
+
+  const _AggPart(this.source, this.aggregation, this.kernel);
+
+  /// The distinct parts of [aggs], in first-seen order.
+  static List<_AggPart> _distinct(List<Agg<Object?>> aggs) =>
+      {for (final agg in aggs) ...agg._parts}.toList();
+
+  _Accumulator _accumulator() {
+    final source = this.source;
+    if (source == null) return _CountAccumulator();
+    final kind = source._kind;
+    return switch (kernel) {
+      null || _Kernel.count => switch (aggregation) {
+          final Monoid<Object?, Object?, Object?> monoid =>
+            _partAccumulator(monoid, source),
+          final Derived<Object?, Object?> derived => _DerivedAccumulator(
+              derived,
+              [
+                for (final part in derived.parts) _partAccumulator(part, source)
+              ],
+            ),
+          final other => throw ArgumentError.value(other, 'aggregation',
+              'Build aggregations from Monoid or Derived'),
+        },
+      _Kernel.sum => _SumAccumulator(whole: _isWhole(kind), mean: false),
+      _Kernel.mean => _SumAccumulator(whole: _isWhole(kind), mean: true),
+      _Kernel.min || _Kernel.max => kind.isNumeric
+          ? _NumericExtremeAccumulator(
+              whole: _isWhole(kind), keepSmaller: kernel == _Kernel.min)
+          : _ExtremeAccumulator(keepSmaller: kernel == _Kernel.min),
+      _Kernel.first => _PickAccumulator(source, keepFirst: true),
+      _Kernel.last => _PickAccumulator(source, keepFirst: false),
+    };
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _AggPart &&
+      other.source == source &&
+      other.aggregation == aggregation &&
+      other.kernel == kernel;
+
+  @override
+  int get hashCode => Object.hash(source, aggregation, kernel);
+}
+
+bool _isWhole(ColumnKind kind) =>
+    kind == ColumnKind.ints || kind == ColumnKind.longs;
 
 /// The accumulator for one monoid over [source]: a typed kernel for the
 /// built-ins, the general path otherwise.
 _Accumulator _partAccumulator(
-    Monoid<Object?, Object?, Object?> monoid, Column<Object?> source) {
-  if (monoid is _Builtin && source.kind.isNumeric) {
-    final whole = Agg._isWhole(source.kind);
+    Monoid<Object?, Object?, Object?> monoid, Expr<Object?> source) {
+  final kind = source._kind;
+  if (monoid is _Builtin && kind.isNumeric) {
+    final whole = _isWhole(kind);
     switch ((monoid as _Builtin).kernel) {
       case _Kernel.sum:
         return _SumAccumulator(whole: whole, mean: false);
@@ -1042,11 +1099,10 @@ final class _NumericExtremeAccumulator extends _Accumulator {
 
 /// Min or max of a text column, compared as strings.
 final class _ExtremeAccumulator extends _Accumulator {
-  final String column;
   final bool keepSmaller;
   final List<Comparable<Object?>?> _best = [];
 
-  _ExtremeAccumulator(this.column, {required this.keepSmaller});
+  _ExtremeAccumulator({required this.keepSmaller});
 
   @override
   void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
@@ -1082,13 +1138,13 @@ final class _ExtremeAccumulator extends _Accumulator {
 /// Remembers only where the value lives (chunk and row) and reads each
 /// group's value once, when the result is built.
 final class _PickAccumulator extends _Accumulator {
-  final String column;
+  final Expr<Object?> source;
   final bool keepFirst;
   Int64List _chunks = Int64List(0);
   Int64List _rows = Int64List(0);
   Bitset _seen = Bitset(0);
 
-  _PickAccumulator(this.column, {required this.keepFirst});
+  _PickAccumulator(this.source, {required this.keepFirst});
 
   @override
   void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
@@ -1111,9 +1167,7 @@ final class _PickAccumulator extends _Accumulator {
     final seen = _growBits(_seen, groupCount);
     return [
       for (var id = 0; id < groupCount; id++)
-        !seen[id]
-            ? null
-            : chunks[_chunks[id]].columns[column]!.valueAt(_rows[id]),
+        !seen[id] ? null : source._valueAt(chunks[_chunks[id]], _rows[id]),
     ];
   }
 }

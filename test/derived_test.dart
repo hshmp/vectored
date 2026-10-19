@@ -45,36 +45,36 @@ void main() {
     final values = [2.0, 4.0, null, 4.0, 5.0, 7.0, 9.0];
     final frame = DataFrame.of([x.of(values)], tracked: []);
     final present = values.whereType<double>().toList();
-    expect(frame.fold(x, Derived.mean), equals(31 / 6));
-    expect(frame.fold(x, Derived.variance),
+    expect(frame.compute(Derived.mean.over(x)), equals(31 / 6));
+    expect(frame.compute(Derived.variance.over(x)),
         closeTo(referenceVariance(present)!, 1e-12));
-    expect(frame.fold(x, Derived.standardDeviation),
+    expect(frame.compute(Derived.standardDeviation.over(x)),
         closeTo(sqrt(referenceVariance(present)!), 1e-12));
 
     final single = DataFrame.of([
       x.of([3.0])
     ]);
-    expect(single.fold(x, Derived.variance), isNull);
-    expect(DataFrame([x]).fold(x, Derived.mean), isNull);
+    expect(single.compute(Derived.variance.over(x)), isNull);
+    expect(DataFrame([x]).compute(Derived.mean.over(x)), isNull);
   });
 
   test('parts are shared, and default totals already cover the mean', () {
     final frame = DataFrame.of([
       x.of([1.0, 2.0])
     ]);
-    expect(frame.isTracked(x, Derived.mean), isTrue);
-    expect(frame.isTracked(x, Derived.variance), isFalse);
+    expect(frame.isTracked(Derived.mean.over(x)), isTrue);
+    expect(frame.isTracked(Derived.variance.over(x)), isFalse);
 
-    frame.track(x, Derived.variance);
+    frame.track(Derived.variance.over(x));
     // standard deviation needs nothing new
-    expect(frame.isTracked(x, Derived.standardDeviation), isTrue);
-    expect(frame.isTracked(x, Monoids.sumOfSquares), isTrue);
+    expect(frame.isTracked(Derived.standardDeviation.over(x)), isTrue);
+    expect(frame.isTracked(Monoids.sumOfSquares.over(x)), isTrue);
 
     // untracking a shared part stops it for everyone
-    frame.untrack(x, Monoids.sumOfSquares);
-    expect(frame.isTracked(x, Derived.standardDeviation), isFalse);
-    expect(frame.isTracked(x, Derived.mean), isTrue);
-    expect(frame.fold(x, Derived.variance), equals(0.5));
+    frame.untrack(Monoids.sumOfSquares.over(x));
+    expect(frame.isTracked(Derived.standardDeviation.over(x)), isFalse);
+    expect(frame.isTracked(Derived.mean.over(x)), isTrue);
+    expect(frame.compute(Derived.variance.over(x)), equals(0.5));
   });
 
   test('mixed tiers: each part costs only its own tier, reads never scan', () {
@@ -90,12 +90,12 @@ void main() {
         ],
         chunkSize: chunkSize,
         tracked: []);
-    frame.track(x, both);
+    frame.track(both.over(x));
     expect(lifts['sum'], equals(rows));
     expect(lifts['max'], equals(rows));
 
     lifts.clear();
-    expect(frame.fold(x, both), equals((frame.sum(x), 96.0)));
+    expect(frame.compute(both.over(x)), equals((frame.sum(x), 96.0)));
     expect(lifts, isEmpty, reason: 'a tracked read lifts nothing');
 
     frame.deleteRow(rows ~/ 2);
@@ -104,7 +104,7 @@ void main() {
     expect(lifts['max'], lessThan(chunkSize));
 
     lifts.clear();
-    frame.fold(x, both);
+    frame.compute(both.over(x));
     expect(lifts, isEmpty, reason: 'mixing tiers never forces a rescan');
 
     // only a part that isn't tracked is scanned
@@ -112,7 +112,7 @@ void main() {
     final partly = Derived<num, num>(
         [sum, untracked], (r) => (r[0] as num) + (r[1] as num));
     lifts.clear();
-    frame.fold(x, partly);
+    frame.compute(partly.over(x));
     expect(lifts['sum'], isNull);
     expect(lifts['untracked'], equals(rows - 1));
   });
@@ -136,8 +136,8 @@ void main() {
       addRow();
     }
     final spread =
-        Agg.fold(x, Derived.standardDeviation, Column.doubles('sd').nullable);
-    final average = Agg.fold(x, Derived.mean, Column.doubles('avg').nullable);
+        Derived.standardDeviation.over(x, into: Column.doubles('sd').nullable);
+    final average = Derived.mean.over(x, into: Column.doubles('avg').nullable);
     final live = frame.groupBy([g]).live([spread, average]);
 
     for (var step = 0; step < 300; step++) {

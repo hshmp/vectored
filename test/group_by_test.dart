@@ -71,11 +71,11 @@ void main() {
       final names = [for (final k in keys) k.name];
       final expected = _reference(rows, names);
       final count = Agg.count();
-      final total = Agg.sum(price);
-      final low = Agg.min(store);
-      final high = Agg.max(price);
-      final first = Agg.first(city);
-      final last = Agg.last(store);
+      final total = price.sum();
+      final low = store.min();
+      final high = price.max();
+      final first = city.first();
+      final last = store.last();
       final result =
           frame.groupBy(keys).agg([count, total, low, high, first, last]);
 

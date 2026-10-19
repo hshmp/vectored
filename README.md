@@ -15,6 +15,9 @@ rebuild the table and never wait for a recount.
   table in order at any time, even while rows keep changing. The index stays
   sorted as you edit, so answers come back in microseconds instead of after a
   full re-sort.
+- **Column maths and live formulas:** write `price * qty` or
+  `revenue.sum() / qty.sum()` and use it anywhere. Tracked formulas stay
+  current on every edit.
 - **Mistakes caught before you run:** every column has a declared type, so
   your editor flags a wrong value, a misspelled filter or a text search on a
   number column while you type.
@@ -35,6 +38,7 @@ rebuild the table and never wait for a recount.
 | Add and delete rows without rebuilding | ✅ | ❌ | ❌ | ❌ |
 | Totals stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Sorted indexes stay current as you edit | ✅ | ❌ | ❌ | ❌ |
+| Formulas over totals stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Column mistakes caught before running | ✅ | ❌ | ❌ | ❌ |
 | Stack tables without copying | ✅ | ❌ | ✅ | ❌ |
 | Group by | ✅ | ✅ | ✅ | ❌ |
@@ -188,15 +192,16 @@ final staff = DataFrame.of([
   salary.of([70, 80, 90, 60, 50]),
 ]);
 
-final average = Agg.mean(salary);
+final average = salary.mean();
 final byTeam = staff.groupBy([team]).agg([Agg.count(), average]);
 
 byTeam.rowAt(0);               // {team: web, count: 3, salary_mean: 70.0}
 byTeam.get(average.column, 1); // 70.0
 ```
 
-`Agg` offers `count`, `sum`, `mean`, `min`, `max`, `first` and `last`, and
-each one hands you a typed column for reading its result.
+Every column offers `count`, `sum`, `mean`, `min`, `max`, `first`, `last`,
+`variance` and `standardDeviation`. Each hands you a typed column for
+reading its result, and `Agg.count()` counts the rows in each group.
 
 ## Live grouping
 
@@ -205,7 +210,7 @@ updates only the group it touches, so refreshing a dashboard stays instant
 however big the table is.
 
 ```dart
-final byTeamLive = staff.groupBy([team]).live([Agg.count(), Agg.sum(salary)]);
+final byTeamLive = staff.groupBy([team]).live([Agg.count(), salary.sum()]);
 
 staff.add((row) => row
   ..set(team, 'app')
@@ -213,6 +218,51 @@ staff.add((row) => row
 
 byTeamLive.toFrame().rowAt(1); // {team: app, count: 3, salary_sum: 240}
 ```
+
+## Column maths
+
+Do arithmetic straight on columns. The result works anywhere a column
+does: in filters, totals, groups and tracking. It's computed on the fly, so
+it's never out of date.
+
+```dart
+final price = Column.doubles('price');
+final qty = Column.ints('qty');
+
+final orders = DataFrame.of([
+  price.of([2.5, 4.0, 10.0]),
+  qty.of([4, 1, 3]),
+]);
+
+final revenue = price * qty;
+orders.filter(revenue > 20).length; // 1
+orders.sum(revenue);                // 44.0
+orders.track(revenue);              // instant totals as orders change
+```
+
+The left side decides the type, just like Dart: write `price * qty`, or
+`qty.toDouble() * price`. A whole number times a decimal on the wrong side
+is rejected straight away with a clear error. Put brackets around
+comparisons when combining them, as in `(revenue > 20) & (qty < 3)`.
+
+## Live formulas
+
+Combine aggregations with ordinary arithmetic. The result is fully typed
+and stays live: each piece inside it is tracked once and shared, and the
+formula runs only when you read it.
+
+```dart
+final range = salary.max() - salary.min();
+staff.compute(range);               // 50
+staff.compute(salary.variance());   // 350.0
+staff.compute(salary.pow(2).sum()); // 35500
+
+// the average price paid per item
+orders.compute(revenue.sum() / qty.sum()); // 5.5
+```
+
+Formulas work in groups too: name the result with `.named('range')` and
+pass it to `agg` or `live`.
 
 ## Your own live aggregations
 
@@ -225,33 +275,19 @@ you edit, just like the built-in totals. Pick the type that fits:
   nothing extra, however big the table.
 
 ```dart
-final sumOfSquares = CommGroup<num, num, num>.of(
-  identity: 0,
-  lift: (x) => x * x,
-  combine: (a, b) => a + b,
-  inverse: (a) => -a,
-  result: (s) => s,
+final roster = Monoid<String, String, String>.of(
+  identity: '',
+  lift: (name) => name,
+  combine: (a, b) => a.isEmpty || b.isEmpty ? a + b : '$a, $b',
+  result: (names) => names,
 );
 
-staff.track(salary, sumOfSquares);
-staff.fold(salary, sumOfSquares); // 35500
-
-final squares = Agg.fold(salary, sumOfSquares, Column.longs('squares'));
-staff.groupBy([team]).agg([squares]).get(squares.column, 0); // 15500
+staff.track(roster.over(team));
+staff.compute(roster.over(team)); // web, app, web, app, web, app
 ```
 
-Formulas over aggregations, like a mean or a spread, are `Derived`. They
-keep no state of their own: their parts are tracked once and shared, so
-`mean` and `variance` cost nothing extra on columns that already keep the
-default totals.
-
-```dart
-staff.track(salary, Derived.variance); // adds only a sum of squares
-staff.fold(salary, Derived.variance); // 350.0
-```
-
-Not sure your aggregation obeys the rules? `Monoids.verify(sumOfSquares,
-[1, 2, 3])` checks it and names any law it breaks.
+Not sure your aggregation obeys the rules? `Monoids.verify(roster,
+['a', 'b'])` checks it and names any law it breaks.
 
 ## Missing values and yes/no columns
 

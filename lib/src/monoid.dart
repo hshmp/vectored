@@ -43,8 +43,8 @@ abstract interface class Aggregation<V, R> {}
 ///   inverse: (a) => -a,
 ///   result: (s) => s,
 /// );
-/// frame.track(price, sumOfSquares);
-/// frame.fold(price, sumOfSquares);
+/// frame.track(sumOfSquares.over(price));
+/// frame.compute(sumOfSquares.over(price));
 /// ```
 ///
 /// [V] is the column value type, [S] the state type and [R] the result type.

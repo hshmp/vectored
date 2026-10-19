@@ -320,10 +320,10 @@ void main() {
 
     test('aggregates per group in first-seen order', () {
       final count = Agg.count();
-      final total = Agg.sum(units);
-      final average = Agg.mean(units);
-      final cheapest = Agg.min(price);
-      final dearest = Agg.max(price);
+      final total = units.sum();
+      final average = units.mean();
+      final cheapest = price.min();
+      final dearest = price.max();
       final result = sales
           .groupBy([region]).agg([count, total, average, cheapest, dearest]);
       expect(
@@ -346,8 +346,8 @@ void main() {
     test('groups by several keys with first, last and custom names', () {
       final result = sales.groupBy([region, rep]).agg([
         Agg.count(as: 'n'),
-        Agg.first(units, as: 'firstUnits'),
-        Agg.last(price),
+        units.first(as: 'firstUnits'),
+        price.last(),
       ]);
       expect(result.length, equals(5));
       expect(
@@ -363,7 +363,7 @@ void main() {
     });
 
     test('sums decimals into doubles', () {
-      final total = Agg.sum(price);
+      final total = price.sum();
       final result = sales.groupBy([region]).agg([total]);
       expect(
           result.column(total.column).toList(), equals([4.0, 5.0, 4.0, 1.0]));
@@ -378,7 +378,7 @@ void main() {
       expect(
           counts.column(Column.ints('count')).toList(), equals([2, 1, 1, 1]));
 
-      final total = Agg.sum(units);
+      final total = units.sum();
       final south =
           sales.filter(region.eq('south')).groupBy([rep]).agg([total]);
       expect(south.column(total.column).toList(), equals([4, 6]));
@@ -389,7 +389,7 @@ void main() {
       expect(
           () => sales.groupBy([Column.strings('nope')]), throwsArgumentError);
       expect(
-        () => sales.groupBy([region]).agg([Agg.sum(Column.ints('nope'))]),
+        () => sales.groupBy([region]).agg([(Column.ints('nope')).sum()]),
         throwsArgumentError,
       );
       expect(() => sales.groupBy([region]).agg([]), throwsArgumentError);

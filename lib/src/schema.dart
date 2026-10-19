@@ -37,8 +37,12 @@ enum ColumnKind {
 /// ```
 ///
 /// Handles compare equal when their name, kind and nullability match.
-final class Column<T> {
+///
+/// A column is also an [Expr], so it filters, aggregates and does
+/// arithmetic directly: `age.gt(30)`, `salary.sum()`, `price * qty`.
+final class Column<T> extends Expr<T> {
   /// The column name.
+  @override
   final String name;
 
   /// How the column stores its values.
@@ -84,6 +88,22 @@ final class Column<T> {
 
   /// Pairs this column with its [values] for [DataFrame.of].
   ColumnData<T> of(List<T> values) => ColumnData._(this, values);
+
+  @override
+  ColumnKind get _kind => kind;
+
+  @override
+  bool get _nullable => isNullable;
+
+  @override
+  Iterable<Column<Object?>> get _columns => [this];
+
+  @override
+  Series<Object?> _series(_FrameSegment chunk) => chunk.columns[name]!;
+
+  @override
+  Object? _valueAt(_FrameSegment chunk, int row) =>
+      chunk.columns[name]!.valueAt(row);
 
   @override
   bool operator ==(Object other) =>

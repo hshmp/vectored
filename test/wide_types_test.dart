@@ -197,8 +197,8 @@ void main() {
       expect(events.filter(amount.eq(0.1)).length, equals(1));
       expect(events.max(ts), equals(t0 + 3000));
 
-      final total = Agg.sum(amount);
-      final latest = Agg.max(ts);
+      final total = amount.sum();
+      final latest = ts.max();
       final byKind = events.groupBy([kind]).agg([total, latest]);
       expect(
           byKind.column(total.column).toList(), equals([0.1 + 0.3, 0.2 + 0.4]));

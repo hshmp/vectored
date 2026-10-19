@@ -1,6 +1,6 @@
 part of 'data_frame.dart';
 
-/// Row conditions on any column, used by [DataFrame.filter],
+/// Row conditions on any column or expression, used by [DataFrame.filter],
 /// [DataFrame.view] and [DataFrame.mask]:
 ///
 /// ```dart
@@ -8,7 +8,7 @@ part of 'data_frame.dart';
 /// ```
 ///
 /// Every condition except [isNull] skips rows that hold no value.
-extension ColumnConditions<T> on Column<T> {
+extension Conditions<T> on Expr<T> {
   /// Rows equal to [value]; `eq(null)` is the same as [isNull].
   Condition eq(T value) =>
       value == null ? isNull : _EqualCondition(this, value);
@@ -33,23 +33,48 @@ extension ColumnConditions<T> on Column<T> {
       _TestCondition(this, (value) => test(value as T));
 }
 
-/// Comparisons for numeric columns.
-extension NumberConditions on Column<num?> {
-  /// Rows greater than [value].
-  Condition gt(num value) => _CompareCondition(this, _Compare.gt, value);
+/// Comparisons for numeric columns and expressions.
+///
+/// Each takes a number or another numeric expression, so `price.gt(cost)`
+/// keeps the rows sold at a profit. The operators read the same way, but
+/// bracket them when combining, since `&` binds tighter than `>` in Dart:
+/// `(age > 30) & (score < 5)`.
+extension NumberConditions on Expr<num?> {
+  /// Rows greater than [other].
+  Condition gt(Object other) => _compare(this, _Compare.gt, other);
 
-  /// Rows greater than or equal to [value].
-  Condition gte(num value) => _CompareCondition(this, _Compare.gte, value);
+  /// Rows greater than or equal to [other].
+  Condition gte(Object other) => _compare(this, _Compare.gte, other);
 
-  /// Rows less than [value].
-  Condition lt(num value) => _CompareCondition(this, _Compare.lt, value);
+  /// Rows less than [other].
+  Condition lt(Object other) => _compare(this, _Compare.lt, other);
 
-  /// Rows less than or equal to [value].
-  Condition lte(num value) => _CompareCondition(this, _Compare.lte, value);
+  /// Rows less than or equal to [other].
+  Condition lte(Object other) => _compare(this, _Compare.lte, other);
+
+  /// Rows greater than [other]; the same as [gt].
+  Condition operator >(Object other) => gt(other);
+
+  /// Rows greater than or equal to [other]; the same as [gte].
+  Condition operator >=(Object other) => gte(other);
+
+  /// Rows less than [other]; the same as [lt].
+  Condition operator <(Object other) => lt(other);
+
+  /// Rows less than or equal to [other]; the same as [lte].
+  Condition operator <=(Object other) => lte(other);
 
   /// Rows from [low] to [high], inclusive.
   Condition between(num low, num high) => gte(low) & lte(high);
 }
+
+Condition _compare(Expr<num?> left, _Compare op, Object right) =>
+    switch (right) {
+      final num value => _CompareCondition(left, op, value),
+      final Expr<num?> other => _PairCompareCondition(left, op, other),
+      _ => throw ArgumentError.value(
+          right, 'other', 'Compare with a number or a numeric expression'),
+    };
 
 /// Matching for text columns.
 extension TextConditions on Column<String?> {
@@ -148,18 +173,19 @@ final class _NotCondition extends Condition {
   Bitset _evaluate(_FrameSegment chunk) => inner._evaluate(chunk).invert();
 }
 
-/// A condition on one column's values; null rows never match.
+/// A condition on one column's or expression's values; null rows never
+/// match.
 sealed class _ColumnCondition extends Condition {
-  final Column<Object?> column;
+  final Expr<Object?> column;
 
   const _ColumnCondition(this.column);
 
   @override
-  void _validate(DataFrame frame) => frame._schema._indexOf(column);
+  void _validate(DataFrame frame) => column._validate(frame._schema);
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
-    final series = chunk.columns[column.name]!;
+    final series = column._series(chunk);
     final out = Bitset(series.length);
     _mark(series, out);
     final nulls = series.nulls;
@@ -439,17 +465,64 @@ final class _InCondition extends _ColumnCondition {
   }
 }
 
+/// Compares two numeric expressions row by row.
+final class _PairCompareCondition extends Condition {
+  final Expr<num?> left;
+  final _Compare op;
+  final Expr<num?> right;
+
+  const _PairCompareCondition(this.left, this.op, this.right);
+
+  @override
+  void _validate(DataFrame frame) {
+    left._validate(frame._schema);
+    right._validate(frame._schema);
+  }
+
+  @override
+  Bitset _evaluate(_FrameSegment chunk) {
+    final a = left._series(chunk);
+    final b = right._series(chunk);
+    final out = Bitset(a.length);
+    final whole = _Arithmetic._wholeKind(left._kind) &&
+        _Arithmetic._wholeKind(right._kind);
+    final List<num> x = whole ? _wholeValues(a) : _decimalValues(a);
+    final List<num> y = whole ? _wholeValues(b) : _decimalValues(b);
+    switch (op) {
+      case _Compare.gt:
+        for (var i = 0; i < x.length; i++) {
+          if (x[i] > y[i]) out.set(i);
+        }
+      case _Compare.gte:
+        for (var i = 0; i < x.length; i++) {
+          if (x[i] >= y[i]) out.set(i);
+        }
+      case _Compare.lt:
+        for (var i = 0; i < x.length; i++) {
+          if (x[i] < y[i]) out.set(i);
+        }
+      case _Compare.lte:
+        for (var i = 0; i < x.length; i++) {
+          if (x[i] <= y[i]) out.set(i);
+        }
+    }
+    if (a.nulls case final nulls?) out.andNot(nulls);
+    if (b.nulls case final nulls?) out.andNot(nulls);
+    return out;
+  }
+}
+
 final class _NullCondition extends Condition {
-  final Column<Object?> column;
+  final Expr<Object?> column;
 
   const _NullCondition(this.column);
 
   @override
-  void _validate(DataFrame frame) => frame._schema._indexOf(column);
+  void _validate(DataFrame frame) => column._validate(frame._schema);
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
-    final series = chunk.columns[column.name]!;
+    final series = column._series(chunk);
     final nulls = series.nulls;
     if (nulls != null) return nulls.copy();
     final out = Bitset(series.length);

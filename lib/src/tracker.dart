@@ -1,6 +1,7 @@
 part of 'data_frame.dart';
 
-/// The monoids tracked on one column, each kept current on every edit.
+/// The monoids tracked on one column or expression, each kept current on
+/// every edit.
 final class _ColumnTracking {
   final Map<Monoid<Object?, Object?, Object?>, _Tracker> _byMonoid;
 
@@ -34,7 +35,7 @@ final class _ColumnTracking {
   /// Starts tracking [monoid] on a column of [kind], counting [frame]'s
   /// live rows once.
   void add(Monoid<Object?, Object?, Object?> monoid, ColumnKind kind,
-      DataFrame frame, String name) {
+      DataFrame frame, Expr<Object?> source) {
     if (_byMonoid.containsKey(monoid)) return;
     final shared = _sharedExtreme(monoid);
     final tracker = _trackerFor(monoid, kind);
@@ -42,7 +43,7 @@ final class _ColumnTracking {
     // a shared tracker has already counted the rows
     if (identical(tracker, shared)) return;
     for (final chunk in frame._chunks) {
-      tracker.addChunk(chunk, name, frame._deleted[chunk.id]);
+      tracker.addChunk(chunk, source, frame._deleted[chunk.id]);
     }
   }
 
@@ -72,17 +73,17 @@ final class _ColumnTracking {
   }
 
   /// Folds a new chunk into every tracker.
-  void addChunk(_FrameSegment chunk, String name, Bitset? deleted) {
+  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     for (final tracker in _trackers) {
-      tracker.addChunk(chunk, name, deleted);
+      tracker.addChunk(chunk, source, deleted);
     }
   }
 
   /// Removes [value], whose row in [chunk] was just deleted.
-  void removeValue(
-      Object value, _FrameSegment chunk, DataFrame frame, String name) {
+  void removeValue(Object value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
     for (final tracker in _trackers) {
-      tracker.remove(value, chunk, frame, name);
+      tracker.remove(value, chunk, frame, source);
     }
   }
 
@@ -126,14 +127,15 @@ sealed class _Tracker {
   bool broken = false;
 
   /// Folds the live rows of a new [chunk] into the result.
-  void addChunk(_FrameSegment chunk, String name, Bitset? deleted);
+  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted);
 
   /// Removes [value], whose row in [chunk] is already marked deleted.
-  void remove(Object value, _FrameSegment chunk, DataFrame frame, String name);
+  void remove(
+      Object value, _FrameSegment chunk, DataFrame frame, Expr<Object?> source);
 
   /// The current answer for [monoid].
-  Object? result(
-      Monoid<Object?, Object?, Object?> monoid, DataFrame frame, String name);
+  Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
+      Expr<Object?> source);
 
   /// The same result, for a frame holding the same rows.
   _Tracker copy();
@@ -188,22 +190,23 @@ final class _GroupTracker extends _Tracker {
   _GroupTracker(this.monoid) : state = monoid.identity;
 
   @override
-  void addChunk(_FrameSegment chunk, String name, Bitset? deleted) {
+  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (broken) return;
-    final part = _foldSeries(monoid, chunk.columns[name]!, deleted);
+    final part = _foldSeries(monoid, source._series(chunk), deleted);
     state = monoid.combine(state, part);
     if (monoid is _Builtin && _unsafeState(state)) broken = true;
   }
 
   @override
-  void remove(Object value, _FrameSegment chunk, DataFrame frame, String name) {
+  void remove(Object value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
     if (broken) return;
     state = monoid.combine(state, monoid.inverse(monoid.lift(value)));
   }
 
   @override
   Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
-          String name) =>
+          Expr<Object?> source) =>
       this.monoid.result(state);
 
   @override
@@ -239,30 +242,31 @@ final class _ChunkTracker extends _Tracker {
   _ChunkTracker(this.monoid) : _total = monoid.identity;
 
   @override
-  void addChunk(_FrameSegment chunk, String name, Bitset? deleted) {
+  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (stale) return;
-    final part = _foldSeries(monoid, chunk.columns[name]!, deleted);
+    final part = _foldSeries(monoid, source._series(chunk), deleted);
     _partials[chunk.id] = part;
     // chunks are only ever added at the end
     if (_totalValid) _total = monoid.combine(_total, part);
   }
 
   @override
-  void remove(Object value, _FrameSegment chunk, DataFrame frame, String name) {
+  void remove(Object value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
     if (stale) return;
     _partials[chunk.id] =
-        _foldSeries(monoid, chunk.columns[name]!, frame._deleted[chunk.id]);
+        _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
     _totalValid = false;
   }
 
   @override
-  Object? result(
-      Monoid<Object?, Object?, Object?> monoid, DataFrame frame, String name) {
+  Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
+      Expr<Object?> source) {
     if (stale || _partials.length != frame._chunks.length) {
       _partials.clear();
       for (final chunk in frame._chunks) {
         _partials[chunk.id] = _foldSeries(
-            this.monoid, chunk.columns[name]!, frame._deleted[chunk.id]);
+            this.monoid, source._series(chunk), frame._deleted[chunk.id]);
       }
       stale = false;
       _totalValid = false;
@@ -302,9 +306,9 @@ final class _ExtremeTracker extends _Tracker {
   num? _maximum;
 
   @override
-  void addChunk(_FrameSegment chunk, String name, Bitset? deleted) {
+  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (broken) return;
-    final series = chunk.columns[name]!;
+    final series = source._series(chunk);
     for (var row = 0; row < series.length; row++) {
       if (deleted != null && deleted[row]) continue;
       final value = series.valueAt(row);
@@ -330,7 +334,8 @@ final class _ExtremeTracker extends _Tracker {
   static const int _rescanLimit = 4;
 
   @override
-  void remove(Object value, _FrameSegment chunk, DataFrame frame, String name) {
+  void remove(Object value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
     if (broken) return;
     final number = value as num;
     _count--;
@@ -340,15 +345,15 @@ final class _ExtremeTracker extends _Tracker {
       // an extreme left: a typed rescan is cheap, but if it keeps
       // happening, sorted frequencies make each later delete O(log n)
       if (++_rescans > _rescanLimit) {
-        _rebuild(frame, name);
+        _rebuild(frame, source);
       } else {
-        _rescan(frame, name);
+        _rescan(frame, source);
       }
       return;
     }
     final frequency = frequencies[number];
     if (frequency == null) {
-      _rebuild(frame, name);
+      _rebuild(frame, source);
     } else if (frequency == 1) {
       frequencies.remove(number);
       if (frequencies.isEmpty) {
@@ -365,12 +370,12 @@ final class _ExtremeTracker extends _Tracker {
 
   /// Finds the live min and max again with typed loops, keeping no
   /// frequencies.
-  void _rescan(DataFrame frame, String name) {
+  void _rescan(DataFrame frame, Expr<Object?> source) {
     num? low;
     num? high;
     for (final chunk in frame._chunks) {
       final (chunkLow, chunkHigh) =
-          _typedExtremes(chunk.columns[name]!, frame._deleted[chunk.id]);
+          _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
       if (chunkLow == null) continue;
       if (low == null || chunkLow < low) low = chunkLow;
       if (high == null || chunkHigh! > high) high = chunkHigh;
@@ -380,19 +385,19 @@ final class _ExtremeTracker extends _Tracker {
   }
 
   /// Rebuilds with value frequencies, so later deletes stay cheap.
-  void _rebuild(DataFrame frame, String name) {
+  void _rebuild(DataFrame frame, Expr<Object?> source) {
     _frequencies = SplayTreeMap<num, int>();
     _count = 0;
     _minimum = null;
     _maximum = null;
     for (final chunk in frame._chunks) {
-      addChunk(chunk, name, frame._deleted[chunk.id]);
+      addChunk(chunk, source, frame._deleted[chunk.id]);
     }
   }
 
   @override
   Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
-          String name) =>
+          Expr<Object?> source) =>
       _count == 0
           ? null
           : ((monoid as _Builtin).kernel == _Kernel.min ? _minimum : _maximum);

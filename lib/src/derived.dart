@@ -17,7 +17,11 @@ part of 'data_frame.dart';
 ///   [Monoids.sum] keeps one sum, and the default totals of a numeric
 ///   column already cover [mean], [variance] and [standardDeviation].
 ///
-/// [compute] receives the parts' results in the order of [parts].
+/// [compute] receives the parts' results in the order of [parts]. For a
+/// formula over particular columns, arithmetic on [Agg]s is typed and
+/// shorter, such as `price.max() - price.min()`; a [Derived] aggregation
+/// is a reusable formula you can apply to any column with
+/// [AggregationOver.over].
 ///
 /// ```dart
 /// final range = Derived<num, num?>(
@@ -26,7 +30,7 @@ part of 'data_frame.dart';
 ///       ? null
 ///       : (results[1] as num) - (results[0] as num),
 /// );
-/// frame.fold(price, range);
+/// frame.compute(range.over(price));
 /// ```
 final class Derived<V, R> implements Aggregation<V, R> {
   /// The monoids whose results [compute] combines, in order.

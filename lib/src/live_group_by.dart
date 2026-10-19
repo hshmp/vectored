@@ -7,7 +7,7 @@ part of 'data_frame.dart';
 /// the result never regroups the whole frame.
 ///
 /// ```dart
-/// final average = Agg.mean(salary);
+/// final average = salary.mean();
 /// final byTeam = staff.groupBy([team]).live([Agg.count(), average]);
 ///
 /// staff.add((row) => row..set(team, 'web')..set(salary, 100));
@@ -31,6 +31,9 @@ final class LiveGroupBy {
   final List<Column<Object?>> _keys;
   final List<Agg<Object?>> _aggs;
 
+  // each distinct part of [_aggs], kept once however many aggs share it
+  final List<_AggPart> _parts;
+
   late _GroupEncoder _encoder;
 
   // group id of every row, per chunk id; deleted rows hold -1
@@ -43,7 +46,8 @@ final class LiveGroupBy {
   int _layout = -1;
   bool _closed = false;
 
-  LiveGroupBy._(this._frame, this._keys, this._aggs) {
+  LiveGroupBy._(this._frame, this._keys, this._aggs)
+      : _parts = _AggPart._distinct(_aggs) {
     _rebuild();
   }
 
@@ -69,12 +73,16 @@ final class LiveGroupBy {
       [..._keys, for (final agg in _aggs) agg.column],
       chunkSize: _frame._chunkSize,
     );
+    final results = <_AggPart, List<Object?>>{
+      for (var i = 0; i < _parts.length; i++)
+        _parts[i]: _states[i].results(groupCount, this),
+    };
     output._load([
       for (final values in keys) [for (final group in live) values[group]],
-      for (final state in _states)
+      for (final agg in _aggs)
         () {
-          final results = state.results(groupCount, this);
-          return [for (final group in live) results[group]];
+          final values = agg._perGroup(results, groupCount);
+          return [for (final group in live) values[group]];
         }(),
     ]);
     return output;
@@ -98,7 +106,7 @@ final class LiveGroupBy {
     _ids.clear();
     _rows = Int64List(0);
     _liveGroups = 0;
-    _states = [for (final agg in _aggs) _LiveAgg.of(agg)];
+    _states = [for (final part in _parts) _LiveAgg.of(part)];
     _layout = _frame._layout;
     for (final chunk in _frame._chunks) {
       _absorb(chunk, _frame._deleted[chunk.id]);
@@ -122,8 +130,13 @@ final class LiveGroupBy {
       if (group < 0) continue;
       if (rows[group]++ == 0) _liveGroups++;
     }
-    for (final state in _states) {
-      state.addChunk(chunk, ids, groupCount);
+    // an expression is computed once per chunk, however many parts read it
+    final values = <Expr<Object?>, Series<Object?>>{};
+    for (var i = 0; i < _parts.length; i++) {
+      final source = _parts[i].source;
+      final series =
+          source == null ? null : values[source] ??= source._series(chunk);
+      _states[i].addChunk(series, chunk, ids, groupCount);
     }
   }
 
@@ -143,22 +156,20 @@ final class LiveGroupBy {
 
   bool _uses(String column) =>
       _keys.any((key) => key.name == column) ||
-      _aggs.any((agg) => agg.source?.name == column);
+      _parts.any((part) => part.source?._uses(column) ?? false);
 }
 
 /// One aggregation's per-group state inside a [LiveGroupBy].
 sealed class _LiveAgg {
-  factory _LiveAgg.of(Agg<Object?> agg) {
-    final kernel = agg._kernel;
-    if (kernel == _Kernel.count) return _LiveRowCount();
+  factory _LiveAgg.of(_AggPart part) {
+    final kernel = part.kernel;
+    final source = part.source;
+    if (source == null) return _LiveRowCount();
     if (kernel == _Kernel.sum || kernel == _Kernel.mean) {
-      final kind = agg.source!.kind;
-      return _LiveSum(agg.source!.name,
-          whole: kind == ColumnKind.ints || kind == ColumnKind.longs,
-          mean: kernel == _Kernel.mean);
+      return _LiveSum(source,
+          whole: _isWhole(source._kind), mean: kernel == _Kernel.mean);
     }
-    final source = agg.source!;
-    return switch (agg.aggregation) {
+    return switch (part.aggregation) {
       final Monoid<Object?, Object?, Object?> monoid =>
         _livePart(monoid, source),
       final Derived<Object?, Object?> derived => _LiveDerived(derived, [
@@ -170,7 +181,10 @@ sealed class _LiveAgg {
   }
 
   /// Folds a new chunk's rows into their groups; ids of -1 are skipped.
-  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount);
+  /// [values] holds the source's values for [chunk], or `null` when rows
+  /// are counted.
+  void addChunk(Series<Object?>? values, _FrameSegment chunk, Int32List ids,
+      int groupCount);
 
   /// Takes back [row] of [chunk], which belonged to [group]. Its entry in
   /// [ids] is already -1.
@@ -182,21 +196,20 @@ sealed class _LiveAgg {
 
 /// The live state for one monoid over [source], at that monoid's own tier.
 _LiveAgg _livePart(
-    Monoid<Object?, Object?, Object?> monoid, Column<Object?> source) {
-  if (monoid is _Builtin && source.kind.isNumeric) {
+    Monoid<Object?, Object?, Object?> monoid, Expr<Object?> source) {
+  if (monoid is _Builtin && source._kind.isNumeric) {
     final kernel = (monoid as _Builtin).kernel;
-    final whole =
-        source.kind == ColumnKind.ints || source.kind == ColumnKind.longs;
+    final whole = _isWhole(source._kind);
     if (kernel == _Kernel.sum) {
-      return _LiveSum(source.name, whole: whole, mean: false);
+      return _LiveSum(source, whole: whole, mean: false);
     }
     if (kernel == _Kernel.count) {
-      return _LiveSum(source.name, whole: whole, mean: false, counting: true);
+      return _LiveSum(source, whole: whole, mean: false, counting: true);
     }
   }
   return monoid is CommGroup<Object?, Object?, Object?>
-      ? _LiveGroupMonoid(monoid, source.name)
-      : _LiveChunkMonoid(monoid, source.name);
+      ? _LiveGroupMonoid(monoid, source)
+      : _LiveChunkMonoid(monoid, source);
 }
 
 /// A [Derived] aggregation: each part keeps its own live state at its own
@@ -208,9 +221,10 @@ final class _LiveDerived implements _LiveAgg {
   _LiveDerived(this.derived, this.parts);
 
   @override
-  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+  void addChunk(Series<Object?>? values, _FrameSegment chunk, Int32List ids,
+      int groupCount) {
     for (final part in parts) {
-      part.addChunk(chunk, ids, groupCount);
+      part.addChunk(values, chunk, ids, groupCount);
     }
   }
 
@@ -234,7 +248,8 @@ final class _LiveDerived implements _LiveAgg {
 /// [Agg.count]: read straight from the live row counts.
 final class _LiveRowCount implements _LiveAgg {
   @override
-  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {}
+  void addChunk(Series<Object?>? values, _FrameSegment chunk, Int32List ids,
+      int groupCount) {}
 
   @override
   void remove(_FrameSegment chunk, int row, int group, Int32List ids) {}
@@ -246,7 +261,7 @@ final class _LiveRowCount implements _LiveAgg {
 
 /// Built-in sum and mean: typed arrays, exact for whole numbers.
 final class _LiveSum implements _LiveAgg {
-  final String source;
+  final Expr<Object?> source;
   final bool whole;
   final bool mean;
 
@@ -260,8 +275,9 @@ final class _LiveSum implements _LiveAgg {
       {required this.whole, required this.mean, this.counting = false});
 
   @override
-  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
-    final series = chunk.columns[source]!;
+  void addChunk(Series<Object?>? values, _FrameSegment chunk, Int32List ids,
+      int groupCount) {
+    final series = values!;
     final nulls = series.nulls;
     final counts = _counts = _growInts(_counts, groupCount);
     if (whole) {
@@ -289,7 +305,7 @@ final class _LiveSum implements _LiveAgg {
 
   @override
   void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
-    final value = chunk.columns[source]!.valueAt(row);
+    final value = source._valueAt(chunk, row);
     if (value == null) return;
     _counts[group]--;
     if (whole) {
@@ -322,7 +338,7 @@ final class _LiveSum implements _LiveAgg {
 /// Any [CommGroup]: one state per group, deletes apply the inverse.
 final class _LiveGroupMonoid implements _LiveAgg {
   final CommGroup<Object?, Object?, Object?> monoid;
-  final String source;
+  final Expr<Object?> source;
   final List<Object?> _states = [];
 
   _LiveGroupMonoid(this.monoid, this.source);
@@ -334,9 +350,10 @@ final class _LiveGroupMonoid implements _LiveAgg {
   }
 
   @override
-  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+  void addChunk(Series<Object?>? values, _FrameSegment chunk, Int32List ids,
+      int groupCount) {
     _grow(groupCount);
-    final series = chunk.columns[source]!;
+    final series = values!;
     for (var row = 0; row < ids.length; row++) {
       final group = ids[row];
       if (group < 0) continue;
@@ -348,7 +365,7 @@ final class _LiveGroupMonoid implements _LiveAgg {
 
   @override
   void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
-    final value = chunk.columns[source]!.valueAt(row);
+    final value = source._valueAt(chunk, row);
     if (value == null) return;
     _states[group] =
         monoid.combine(_states[group], monoid.inverse(monoid.lift(value)));
@@ -374,7 +391,7 @@ final class _LiveGroupMonoid implements _LiveAgg {
 /// re-added, since deleting rows can't give a chunk new values.
 final class _LiveChunkMonoid implements _LiveAgg {
   final Monoid<Object?, Object?, Object?> monoid;
-  final String source;
+  final Expr<Object?> source;
 
   // group id -> chunk id -> partial, in chunk order
   final List<Map<int, Object?>> _partials = [];
@@ -391,9 +408,10 @@ final class _LiveChunkMonoid implements _LiveAgg {
   }
 
   @override
-  void addChunk(_FrameSegment chunk, Int32List ids, int groupCount) {
+  void addChunk(Series<Object?>? values, _FrameSegment chunk, Int32List ids,
+      int groupCount) {
     _grow(groupCount);
-    final series = chunk.columns[source]!;
+    final series = values!;
     final partial = <int, Object?>{};
     for (var row = 0; row < ids.length; row++) {
       final group = ids[row];
@@ -414,7 +432,7 @@ final class _LiveChunkMonoid implements _LiveAgg {
 
   @override
   void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
-    final series = chunk.columns[source]!;
+    final series = source._series(chunk);
     var state = monoid.identity;
     var any = false;
     for (var at = 0; at < ids.length; at++) {

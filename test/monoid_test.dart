@@ -105,19 +105,21 @@ void main() {
     test('through random adds, deletes, compaction and derived frames', () {
       final random = Random(4);
       final frame = DataFrame([id, bits, name], chunkSize: 16);
-      frame.track(bits, sumOfSquares);
-      frame.track(bits, anyBits);
-      frame.track(name, joined);
-      expect(frame.isTracked(bits, sumOfSquares), isTrue);
-      expect(frame.isTracked(name, joined), isTrue);
+      frame.track(sumOfSquares.over(bits));
+      frame.track(anyBits.over(bits));
+      frame.track(joined.over(name));
+      expect(frame.isTracked(sumOfSquares.over(bits)), isTrue);
+      expect(frame.isTracked(joined.over(name)), isTrue);
 
       final rows = <(int, int?, String)>[];
       void check(DataFrame f, List<(int, int?, String)> expected) {
         final values = expected.map((r) => r.$2).whereType<int>();
-        expect(f.fold(bits, sumOfSquares),
+        expect(f.compute(sumOfSquares.over(bits)),
             values.fold<num>(0, (a, b) => a + b * b));
-        expect(f.fold(bits, anyBits), values.fold<int>(0, (a, b) => a | b));
-        expect(f.fold(name, joined), expected.map((r) => '${r.$3};').join());
+        expect(f.compute(anyBits.over(bits)),
+            values.fold<int>(0, (a, b) => a | b));
+        expect(f.compute(joined.over(name)),
+            expected.map((r) => '${r.$3};').join());
       }
 
       for (var step = 0; step < 800; step++) {
@@ -144,7 +146,7 @@ void main() {
 
       // derived frames keep tracking the same monoids
       final sorted = frame.sort([id.desc]);
-      expect(sorted.isTracked(bits, anyBits), isTrue);
+      expect(sorted.isTracked(anyBits.over(bits)), isTrue);
       check(sorted, rows.reversed.toList());
       final evens = frame.filter(id.satisfies((v) => v.isEven));
       check(evens, rows.where((r) => r.$1.isEven).toList());
@@ -159,10 +161,10 @@ void main() {
         name.of(['a', 'b', 'c']),
       ], tracked: []);
       expect(frame.isTracked(bits), isFalse);
-      expect(frame.fold(bits, sumOfSquares), equals(52));
-      expect(frame.fold(name, joined), equals('a;b;c;'));
-      expect(frame.fold(name, Monoids.max<String>()), equals('c'));
-      expect(frame.fold(bits, Derived.mean), equals(5.0));
+      expect(frame.compute(sumOfSquares.over(bits)), equals(52));
+      expect(frame.compute(joined.over(name)), equals('a;b;c;'));
+      expect(frame.compute(Monoids.max<String>().over(name)), equals('c'));
+      expect(frame.compute(Derived.mean.over(bits)), equals(5.0));
       expect(frame.count(name), equals(3));
     });
 
@@ -170,23 +172,23 @@ void main() {
       final frame = DataFrame.of([
         id.of([3, 1, 2])
       ], tracked: []);
-      frame.track(id, Monoids.min<int>());
-      expect(frame.isTracked(id, Monoids.min<num>()), isTrue);
+      frame.track(Monoids.min<int>().over(id));
+      expect(frame.isTracked(Monoids.min<num>().over(id)), isTrue);
       expect(frame.isTracked(id), isFalse);
       frame.track(id);
       expect(frame.isTracked(id), isTrue);
       expect(frame.min(id), equals(1));
-      frame.untrack(id, Monoids.min<num>());
+      frame.untrack(Monoids.min<num>().over(id));
       expect(frame.isTracked(id), isFalse);
       expect(frame.min(id), equals(1));
       frame.untrack(id);
-      expect(frame.isTracked(id, Monoids.sum), isFalse);
+      expect(frame.isTracked(Monoids.sum.over(id)), isFalse);
     });
 
     test('default totals need a numeric column', () {
       final frame = DataFrame([name]);
       expect(() => frame.track(name), throwsArgumentError);
-      frame.track(name, Monoids.count);
+      frame.track(Monoids.count.over(name));
       frame.add((r) => r.set(name, 'x'));
       expect(frame.count(name), equals(1));
     });
@@ -205,9 +207,9 @@ void main() {
       ], chunkSize: 2);
       frame.deleteRow(2);
 
-      final squares = Agg.fold(score, sumOfSquares, Column.longs('sq'));
-      final names = Agg.fold(who, joined, Column.strings('names'));
-      final count = Agg.fold(score, Monoids.count, Column.ints('scored'));
+      final squares = sumOfSquares.over(score, into: Column.longs('sq'));
+      final names = joined.over(who, into: Column.strings('names'));
+      final count = Monoids.count.over(score, into: Column.ints('scored'));
       final result = frame.groupBy([team]).agg([squares, names, count]);
 
       expect(result.column(team).toList(), equals(['a', 'b']));
@@ -215,8 +217,6 @@ void main() {
       expect(
           result.column(names.column).toList(), equals(['ann;ed;', 'bo;di;']));
       expect(result.column(count.column).toList(), equals([2, 1]));
-      expect(squares.aggregation, same(sumOfSquares));
-      expect(Agg.mean(score).aggregation, same(Derived.mean));
     });
   });
 }

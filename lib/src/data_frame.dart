@@ -15,6 +15,7 @@ part 'condition.dart';
 part 'group_by.dart';
 part 'index.dart';
 part 'derived.dart';
+part 'expr.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
 part 'schema.dart';
@@ -38,8 +39,8 @@ class DataFrame {
   final Map<int, Bitset> _deleted;
   int _deletedCount;
 
-  // monoids kept current per column; see [track]
-  final Map<String, _ColumnTracking> _tracking;
+  // monoids kept current per column or expression; see [track]
+  final Map<Expr<Object?>, _ColumnTracking> _tracking;
   final bool _aggregateCaching;
 
   final List<SortedIndex<Object?>> _indexes = [];
@@ -90,21 +91,20 @@ class DataFrame {
   }) {
     _validateChunkSize(chunkSize);
     final schema = Schema._(columns);
-    final names = <String>{};
+    final defaults = <Column<Object?>>{};
     if (tracked == null) {
-      names.addAll([
+      defaults.addAll([
         for (final column in schema)
-          if (column.kind.isNumeric) column.name,
+          if (column.kind.isNumeric) column,
       ]);
     } else {
       for (final column in tracked) {
-        schema._indexOf(column);
-        names.add(column.name);
+        defaults.add(schema._columns[schema._indexOf(column)]);
       }
     }
     final frame = DataFrame._(schema, chunkSize, [], {}, {}, true);
-    for (final name in names) {
-      frame._trackDefaults(name);
+    for (final column in defaults) {
+      frame._trackDefaults(column);
     }
     return frame;
   }
@@ -265,9 +265,9 @@ class DataFrame {
     for (final live in _liveGroups) {
       live._onRowDeleted(chunk, location.row);
     }
-    for (final MapEntry(key: name, value: tracking) in _tracking.entries) {
-      final value = chunk.columns[name]!.valueAt(location.row);
-      if (value != null) tracking.removeValue(value, chunk, this, name);
+    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+      final value = source._valueAt(chunk, location.row);
+      if (value != null) tracking.removeValue(value, chunk, this, source);
     }
   }
 
@@ -295,7 +295,7 @@ class DataFrame {
     _rowBuilder = null;
     _segmentsById = null;
     if (column.kind.isNumeric && _aggregateCaching && track) {
-      _trackDefaults(column.name);
+      _trackDefaults(column);
     }
     return column;
   }
@@ -315,118 +315,152 @@ class DataFrame {
     _builders = [..._builders]..removeAt(index);
     _rowBuilder = null;
     _segmentsById = null;
-    _tracking.remove(column.name);
+    _tracking.removeWhere((source, _) => source._uses(column.name));
     _indexes.removeWhere((index) => index.column.name == column.name);
     _liveGroups.removeWhere((live) => live._uses(column.name));
   }
 
   // tracking
 
-  /// Keeps [aggregation]'s result for [column] current on every edit, so
-  /// [fold] answers instantly.
+  /// Keeps [target] current on every edit, so reading it is instant.
   ///
-  /// Without an [aggregation], tracks the totals behind [sum], [mean],
-  /// [min], [max] and [count]; the column must be numeric. Counts the live
-  /// rows once now. A [CommGroup] then updates in constant time on every
-  /// edit; any other monoid refolds only the chunk a delete touches. A
-  /// [Derived] aggregation tracks each of its parts at that part's own
-  /// cost, sharing any part that is already tracked.
+  /// - An [Agg] tracks what it is computed from. Each part is kept at its
+  ///   own cost: a [CommGroup] such as a sum updates in constant time, and
+  ///   any other monoid refolds only the chunk a delete touches. Parts
+  ///   already tracked are shared, and formulas such as
+  ///   `revenue.sum() / qty.sum()` track every agg inside them.
+  /// - A numeric column or expression tracks its default totals, the ones
+  ///   behind [sum], [mean], [min], [max] and [count].
+  ///
+  /// Counts the live rows once now.
   ///
   /// ```dart
-  /// frame.track(price);                   // the built-in totals
-  /// frame.track(price, sumOfSquares);     // your own monoid
-  /// frame.track(price, Derived.variance); // count, sum and sum of squares
+  /// frame.track(price);                    // the built-in totals
+  /// frame.track(price * qty);              // totals of an expression
+  /// frame.track(price.variance());         // count, sum and sum of squares
+  /// frame.track(sumOfSquares.over(price)); // your own monoid
   /// ```
-  void track<V>(Column<V?> column, [Aggregation<V, Object?>? aggregation]) {
-    _schema._indexOf(column);
+  void track(Trackable target) {
     if (!_aggregateCaching) {
       throw StateError('Frames over shared series cannot track totals');
     }
+    final monoids = _monoidsOf(target);
     _flushPending();
-    if (aggregation == null) {
-      if (!column.kind.isNumeric) {
-        throw ArgumentError.value(column.name, 'column',
-            'Only numeric columns have default totals; pass an aggregation');
-      }
-      _trackDefaults(column.name);
-      return;
-    }
-    final tracking = _tracking[column.name] ??= _ColumnTracking();
-    for (final part in _partsOf(aggregation)) {
-      tracking.add(part, column.kind, this, column.name);
+    for (final (source, monoid) in monoids) {
+      final tracking = _tracking[source] ??= _ColumnTracking();
+      tracking.add(monoid, source._kind, this, source);
     }
   }
 
-  /// Stops keeping [aggregation]'s result for [column] current; without
-  /// an [aggregation], stops tracking the column altogether. Untracked
-  /// results are computed on demand.
+  /// Stops keeping [target] current; its results are then computed on
+  /// demand.
   ///
-  /// Parts are shared, so untracking a [Derived] aggregation stops its
-  /// parts for everything that uses them.
-  void untrack(Column<Object?> column,
-      [Aggregation<Object?, Object?>? aggregation]) {
-    _schema._indexOf(column);
-    final tracking = _tracking[column.name];
-    if (tracking == null) return;
-    if (aggregation == null) {
-      _tracking.remove(column.name);
-      return;
+  /// For an [Agg], stops its parts. Parts are shared, so this stops them
+  /// for every agg that uses them. For a column or expression, stops
+  /// everything tracked on it.
+  void untrack(Trackable target) {
+    switch (target) {
+      case Expr<Object?>():
+        target._validate(_schema);
+        _tracking.remove(target);
+      case Agg<Object?>():
+        for (final (source, monoid) in _monoidsOf(target)) {
+          final tracking = _tracking[source];
+          if (tracking == null) continue;
+          tracking.remove(monoid);
+          if (tracking.isEmpty) _tracking.remove(source);
+        }
     }
-    _partsOf(aggregation).forEach(tracking.remove);
-    if (tracking.isEmpty) _tracking.remove(column.name);
   }
 
-  /// Whether [aggregation]'s result for [column] is kept current, which for
-  /// a [Derived] aggregation means every part is; without an
-  /// [aggregation], whether the built-in totals are.
-  bool isTracked(Column<Object?> column,
-      [Aggregation<Object?, Object?>? aggregation]) {
-    _schema._indexOf(column);
-    final tracking = _tracking[column.name];
-    if (tracking == null) return false;
-    return aggregation == null
-        ? tracking.hasDefaults
-        : _partsOf(aggregation).every(tracking.contains);
+  /// Whether [target] is kept current: every part of an [Agg], or the
+  /// default totals of a column or expression.
+  bool isTracked(Trackable target) {
+    switch (target) {
+      case Expr<Object?>():
+        target._validate(_schema);
+        return _tracking[target]?.hasDefaults ?? false;
+      case Agg<Object?>():
+        return _monoidsOf(target)
+            .every((entry) => _tracking[entry.$1]?.contains(entry.$2) ?? false);
+    }
   }
 
-  /// Computes [aggregation] over [column]'s live values, skipping nulls.
+  /// Computes [agg] over the live rows.
   ///
-  /// Instant when tracked on [column]; otherwise one scan. A [Derived]
-  /// aggregation reads each part separately: tracked parts answer
-  /// instantly and only untracked parts scan.
+  /// Each tracked part answers instantly; only untracked parts scan, and
+  /// each distinct part is computed once, however often it appears.
   ///
   /// ```dart
-  /// frame.fold(price, Monoids.max<double>());
-  /// frame.fold(price, Derived.standardDeviation);
+  /// frame.compute(salary.mean());
+  /// frame.compute((price * qty).sum() / qty.sum());
   /// ```
-  R fold<V, R>(Column<V?> column, Aggregation<V, R> aggregation) {
-    _schema._indexOf(column);
+  T compute<T>(Agg<T> agg) {
+    for (final part in agg._parts) {
+      part.source?._validate(_schema);
+    }
     _flushPending();
-    return switch (aggregation) {
-      Monoid<V, Object?, R>() => _foldMonoid(column.name, aggregation) as R,
-      Derived<V, R>() => aggregation.compute([
-          for (final part in aggregation.parts) _foldMonoid(column.name, part),
+    final known = <_AggPart, Object?>{};
+    return agg._finish([
+      for (final part in agg._parts)
+        known.putIfAbsent(part, () => _computePart(part)),
+    ]);
+  }
+
+  Object? _computePart(_AggPart part) {
+    final source = part.source;
+    if (source == null) return length;
+    return switch (part.aggregation) {
+      final Monoid<Object?, Object?, Object?> monoid =>
+        _foldMonoid(source, monoid),
+      final Derived<Object?, Object?> derived => derived.compute([
+          for (final monoid in derived.parts) _foldMonoid(source, monoid),
         ]),
-      _ => throw ArgumentError.value(aggregation, 'aggregation',
-          'Build aggregations from Monoid or Derived'),
+      final other => throw ArgumentError.value(
+          other, 'aggregation', 'Build aggregations from Monoid or Derived'),
     };
   }
 
-  /// One monoid's result for column [name]: the tracker's answer when one
-  /// is current, otherwise a scan of this monoid alone.
-  Object? _foldMonoid(String name, Monoid<Object?, Object?, Object?> monoid) {
-    final tracking = _aggregateCaching ? _tracking[name] : null;
+  /// One monoid's result over [source]: the tracker's answer when one is
+  /// current, otherwise a scan of this monoid alone.
+  Object? _foldMonoid(
+      Expr<Object?> source, Monoid<Object?, Object?, Object?> monoid) {
+    final tracking = _aggregateCaching ? _tracking[source] : null;
     final tracker = tracking == null ? null : tracking[monoid];
     if (tracker != null && !tracker.broken) {
-      return tracker.result(monoid, this, name);
+      return tracker.result(monoid, this, source);
     }
     var state = monoid.identity;
     for (final chunk in _chunks) {
       final part =
-          _foldSeries(monoid, chunk.columns[name]!, _deleted[chunk.id]);
+          _foldSeries(monoid, source._series(chunk), _deleted[chunk.id]);
       state = monoid.combine(state, part);
     }
     return monoid.result(state);
+  }
+
+  /// The (source, monoid) pairs [target] is kept current by.
+  List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoidsOf(
+      Trackable target) {
+    switch (target) {
+      case Expr<Object?>():
+        target._validate(_schema);
+        if (!target._kind.isNumeric) {
+          throw ArgumentError.value('$target', 'target',
+              'Only numeric columns have default totals; track an Agg');
+        }
+        return [
+          for (final monoid in _ColumnTracking.numericDefaults)
+            (target, monoid),
+        ];
+      case Agg<Object?>():
+        return [
+          for (final part in target._parts)
+            if (part.source case final source?)
+              for (final monoid in _partsOf(part.aggregation))
+                (source.._validate(_schema), monoid),
+        ];
+    }
   }
 
   /// The monoids an aggregation is made of.
@@ -439,11 +473,10 @@ class DataFrame {
             'Build aggregations from Monoid or Derived'),
       };
 
-  void _trackDefaults(String name) {
-    final kind = _schema[name]!.kind;
-    final tracking = _tracking[name] ??= _ColumnTracking();
+  void _trackDefaults(Expr<Object?> source) {
+    final tracking = _tracking[source] ??= _ColumnTracking();
     for (final monoid in _ColumnTracking.numericDefaults) {
-      tracking.add(monoid, kind, this, name);
+      tracking.add(monoid, source._kind, this, source);
     }
   }
 
@@ -634,7 +667,7 @@ class DataFrame {
   /// Groups rows by the values of the [keys] columns.
   ///
   /// ```dart
-  /// frame.groupBy([city]).agg([Agg.count(), Agg.mean(age)]);
+  /// frame.groupBy([city]).agg([Agg.count(), age.mean()]);
   /// ```
   GroupBy groupBy(List<Column<Object?>> keys) {
     if (keys.isEmpty) {
@@ -683,9 +716,10 @@ class DataFrame {
       for (final MapEntry(:key, :value) in _tracking.entries)
         key: value.fresh(),
     };
-    for (final MapEntry(key: name, value: columnTracking) in tracking.entries) {
+    for (final MapEntry(key: source, value: columnTracking)
+        in tracking.entries) {
       for (final chunk in chunks) {
-        columnTracking.addChunk(chunk, name, null);
+        columnTracking.addChunk(chunk, source, null);
       }
     }
     return DataFrame._(_schema, _chunkSize, chunks, {}, tracking, true);
@@ -705,28 +739,34 @@ class DataFrame {
 
   // aggregates
 
-  /// Returns the sum of numeric [column] over live rows.
+  /// Returns the sum of numeric [source] over live rows.
   ///
-  /// The built-in [Monoids.sum]: instant when tracked, otherwise a typed
-  /// scan.
-  num sum(Column<num?> column) => fold(column, Monoids.sum);
+  /// Instant when tracked, otherwise a typed scan. [source] can be a column
+  /// or an expression such as `price * qty`.
+  num sum(Expr<num?> source) => _value(source, Monoids.sum) as num;
 
-  /// Returns the number of live non-null values in [column].
-  int count(Column<Object?> column) => fold(column, Monoids.count);
+  /// Returns the number of live rows where [source] holds a value.
+  int count(Expr<Object?> source) => _value(source, Monoids.count) as int;
 
-  /// Returns the mean of numeric [column], or `null` when it has no values.
-  double? mean(Column<num?> column) {
-    final values = count(column);
-    return values == 0 ? null : sum(column) / values;
+  /// Returns the mean of numeric [source], or `null` when it has no values.
+  double? mean(Expr<num?> source) {
+    final values = count(source);
+    return values == 0 ? null : sum(source) / values;
   }
 
-  /// Returns the smallest live value of [column], or `null` when empty.
-  T? min<T extends num?>(Column<T> column) =>
-      fold(column, Monoids.min<num>()) as T?;
+  /// Returns the smallest live value of [source], or `null` when empty.
+  T? min<T extends num?>(Expr<T> source) =>
+      _value(source, Monoids.min<num>()) as T?;
 
-  /// Returns the largest live value of [column], or `null` when empty.
-  T? max<T extends num?>(Column<T> column) =>
-      fold(column, Monoids.max<num>()) as T?;
+  /// Returns the largest live value of [source], or `null` when empty.
+  T? max<T extends num?>(Expr<T> source) =>
+      _value(source, Monoids.max<num>()) as T?;
+
+  Object? _value(Expr<Object?> source, Monoid<Object?, Object?, Object?> m) {
+    source._validate(_schema);
+    _flushPending();
+    return _foldMonoid(source, m);
+  }
 
   // combining and compacting
 
@@ -745,13 +785,13 @@ class DataFrame {
     final (rightChunks, rightDeletes) = _copySegmentsForConcat(other);
     // monoids tracked on both sides, joined left then right
     final aggregateCaching = _aggregateCaching && other._aggregateCaching;
-    final tracking = <String, _ColumnTracking>{};
+    final tracking = <Expr<Object?>, _ColumnTracking>{};
     if (aggregateCaching) {
-      for (final MapEntry(key: name, value: left) in _tracking.entries) {
-        final right = other._tracking[name];
+      for (final MapEntry(key: source, value: left) in _tracking.entries) {
+        final right = other._tracking[source];
         if (right == null) continue;
         final merged = left.merge(right);
-        if (!merged.isEmpty) tracking[name] = merged;
+        if (!merged.isEmpty) tracking[source] = merged;
       }
     }
     return DataFrame._(
@@ -936,8 +976,8 @@ class DataFrame {
     };
     _addChunk(series);
     final chunk = _chunks.last;
-    for (final MapEntry(key: name, value: tracking) in _tracking.entries) {
-      tracking.addChunk(chunk, name, null);
+    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+      tracking.addChunk(chunk, source, null);
     }
     _pendingLength = 0;
   }

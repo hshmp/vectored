@@ -50,15 +50,15 @@ void main() {
 
     List<Agg<Object?>> aggs() => [
           Agg.count(),
-          Agg.sum(hours),
-          Agg.sum(pay),
-          Agg.mean(pay),
-          Agg.min(hours),
-          Agg.max(pay),
-          Agg.first(who),
-          Agg.last(pay),
-          Agg.fold(hours, sumOfSquares, Column.longs('sq')),
-          Agg.fold(who, joined, Column.strings('names')),
+          hours.sum(),
+          pay.sum(),
+          pay.mean(),
+          hours.min(),
+          pay.max(),
+          who.first(),
+          pay.last(),
+          sumOfSquares.over(hours, into: Column.longs('sq')),
+          joined.over(who, into: Column.strings('names')),
         ];
     final groupings = [
       [team],
@@ -107,7 +107,7 @@ void main() {
       team.of(['a', 'b', 'a']),
       hours.of([1, 2, 3]),
     ]);
-    final total = Agg.sum(hours);
+    final total = hours.sum();
     final live = frame.groupBy([team]).live([total]);
     frame.deleteRow(1);
     expect(live.toFrame().column(team).toList(), equals(['a']));
@@ -134,7 +134,7 @@ void main() {
     expect(closed.toFrame, throwsStateError);
     expect(() => closed.length, throwsStateError);
 
-    final total = Agg.sum(hours);
+    final total = hours.sum();
     final live = frame.groupBy([team]).live([total]);
     expect(live.toFrame().column(total.column).toList(), equals([3]));
     frame.removeColumn(hours);
@@ -149,7 +149,7 @@ void main() {
       hours.of([1]),
     ]);
     expect(() => frame.groupBy([team]).live([]), throwsArgumentError);
-    expect(() => frame.groupBy([team]).live([Agg.sum(Column.ints('nope'))]),
+    expect(() => frame.groupBy([team]).live([(Column.ints('nope')).sum()]),
         throwsArgumentError);
     expect(() => frame.groupBy([team]).live([Agg.count(), Agg.count()]),
         throwsArgumentError);
