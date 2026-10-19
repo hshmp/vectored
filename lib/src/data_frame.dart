@@ -78,10 +78,11 @@ class DataFrame {
 
   /// Creates an empty frame with the given typed [columns].
   ///
-  /// Every numeric column keeps running totals for instant [sum], [mean],
+  /// Every numeric column tracks its totals for instant [sum], [mean],
   /// [min], [max] and [count], unless you list only some of them in
-  /// [tracked]. Untracked columns are summed by scanning when asked, and
-  /// skip the small bookkeeping cost on every edit.
+  /// [tracked]. Tracking is lazy: the first read counts the rows once,
+  /// and every edit after that keeps the totals current. Untracked columns
+  /// are scanned each time they are asked.
   ///
   /// ```dart
   /// final people = DataFrame([Column.ints('age'), Column.strings('name')]);
@@ -289,6 +290,7 @@ class DataFrame {
       live._onRowDeleted(chunk, location.row);
     }
     for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+      if (!tracking.anyWarm) continue;
       final value = source._valueAt(chunk, location.row);
       if (value != null) tracking.removeValue(value, chunk, this, source);
     }
@@ -404,7 +406,9 @@ class DataFrame {
   /// - A numeric column or expression tracks its default totals, the ones
   ///   behind [sum], [mean], [min], [max] and [count].
   ///
-  /// Counts the live rows once now.
+  /// Nothing is counted yet: the first read counts the live rows once, and
+  /// edits keep the result current from then on. To have results ready
+  /// before the first real read, read them once, as in `frame.sum(price)`.
   ///
   /// ```dart
   /// frame.track(price);                    // the built-in totals
@@ -499,8 +503,10 @@ class DataFrame {
       Expr<Object?> source, Monoid<Object?, Object?, Object?> monoid) {
     final tracking = _aggregateCaching ? _tracking[source] : null;
     final tracker = tracking == null ? null : tracking[monoid];
-    if (tracker != null && !tracker.broken) {
-      return tracker.result(monoid, this, source);
+    if (tracker != null) {
+      // the first read counts the rows; later edits keep the result current
+      if (!tracker.warm) tracker.warmUp(this, source);
+      if (!tracker.broken) return tracker.result(monoid, this, source);
     }
     var state = monoid.identity;
     for (final chunk in _chunks) {

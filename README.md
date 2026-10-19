@@ -93,13 +93,15 @@ people.min(age);   // 29
 people.max(age);   // 52
 ```
 
-None of these calls scans the table. Vectored keeps the answers up to date on
-every edit, so they're just as fast with a million rows as with three. After
+The first total you ask for counts the table once. From then on Vectored
+keeps every answer up to date on each edit, so they come back instantly
+with a million rows as with three. Until you ask, totals cost nothing:
+building, filtering and joining tables never count them for you. After
 lots of deletes, call `people.compact()` now and then to free up memory. It
 only rebuilds the parts of the table that changed.
 
-Every number column keeps instant totals by default. If you append huge
-volumes and only need totals for some columns, list just those:
+Every number column offers instant totals by default. If you only need
+them for some columns, list just those:
 
 ```dart
 final reading = Column.doubles('reading');

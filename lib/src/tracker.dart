@@ -1,7 +1,10 @@
 part of 'data_frame.dart';
 
-/// The monoids tracked on one column or expression, each kept current on
-/// every edit.
+/// The monoids tracked on one column or expression.
+///
+/// Tracking is lazy: a tracker starts cold and costs nothing until its
+/// result is first read, which counts the live rows once. From then on it
+/// is warm, and every edit keeps it current.
 final class _ColumnTracking {
   final Map<Monoid<Object?, Object?, Object?>, _Tracker> _byMonoid;
 
@@ -32,19 +35,15 @@ final class _ColumnTracking {
   /// Each tracker once; min and max share one.
   Iterable<_Tracker> get _trackers => _byMonoid.values.toSet();
 
-  /// Starts tracking [monoid] on a column of [kind], counting [frame]'s
-  /// live rows once.
+  /// Whether any tracker is warm, so edits have work to do.
+  bool get anyWarm => _byMonoid.values.any((tracker) => tracker.warm);
+
+  /// Starts tracking [monoid] on a column of [kind]. Nothing is counted
+  /// until the result is first read.
   void add(Monoid<Object?, Object?, Object?> monoid, ColumnKind kind,
       DataFrame frame, Expr<Object?> source) {
     if (_byMonoid.containsKey(monoid)) return;
-    final shared = _sharedExtreme(monoid);
-    final tracker = _trackerFor(monoid, kind);
-    _byMonoid[monoid] = tracker;
-    // a shared tracker has already counted the rows
-    if (identical(tracker, shared)) return;
-    for (final chunk in frame._chunks) {
-      tracker.addChunk(chunk, source, frame._deleted[chunk.id]);
-    }
+    _byMonoid[monoid] = _trackerFor(monoid, kind);
   }
 
   void remove(Monoid<Object?, Object?, Object?> monoid) =>
@@ -72,10 +71,10 @@ final class _ColumnTracking {
     return null;
   }
 
-  /// Folds a new chunk into every tracker.
+  /// Folds a new chunk into every warm tracker.
   void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     for (final tracker in _trackers) {
-      tracker.addChunk(chunk, source, deleted);
+      if (tracker.warm) tracker.addChunk(chunk, source, deleted);
     }
   }
 
@@ -83,7 +82,7 @@ final class _ColumnTracking {
   void removeValue(Object value, _FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
     for (final tracker in _trackers) {
-      tracker.remove(value, chunk, frame, source);
+      if (tracker.warm) tracker.remove(value, chunk, frame, source);
     }
   }
 
@@ -115,7 +114,11 @@ final class _ColumnTracking {
     return _ColumnTracking._({
       for (final MapEntry(:key, :value) in _byMonoid.entries)
         if (right._byMonoid[key] case final other?)
-          key: merged.putIfAbsent(value, () => value.merge(other)),
+          key: merged.putIfAbsent(
+              value,
+              () => value.warm && other.warm
+                  ? (value.merge(other)..warm = true)
+                  : value.fresh()),
     });
   }
 }
@@ -125,6 +128,18 @@ sealed class _Tracker {
   /// Set when the result can no longer be trusted, such as an infinite
   /// value in a running decimal sum; the frame then scans instead.
   bool broken = false;
+
+  /// Whether this tracker has counted the live rows and follows edits;
+  /// cold trackers do no work until [warmUp].
+  bool warm = false;
+
+  /// Counts [frame]'s live rows once, so the result can be read.
+  void warmUp(DataFrame frame, Expr<Object?> source) {
+    warm = true;
+    for (final chunk in frame._chunks) {
+      addChunk(chunk, source, frame._deleted[chunk.id]);
+    }
+  }
 
   /// Folds the live rows of a new [chunk] into the result.
   void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted);
@@ -212,7 +227,8 @@ final class _GroupTracker extends _Tracker {
   @override
   _Tracker copy() => _GroupTracker(monoid)
     ..state = state
-    ..broken = broken;
+    ..broken = broken
+    ..warm = warm;
 
   @override
   _Tracker fresh() => _GroupTracker(monoid);
@@ -283,7 +299,9 @@ final class _ChunkTracker extends _Tracker {
   }
 
   @override
-  _Tracker copy() => _ChunkTracker(monoid)..stale = true;
+  _Tracker copy() => _ChunkTracker(monoid)
+    ..stale = true
+    ..warm = warm;
 
   @override
   _Tracker fresh() => _ChunkTracker(monoid);
@@ -438,7 +456,8 @@ final class _ExtremeTracker extends _Tracker {
       .._count = _count
       .._minimum = _minimum
       .._maximum = _maximum
-      ..broken = broken;
+      ..broken = broken
+      ..warm = warm;
   }
 
   @override

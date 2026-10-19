@@ -91,12 +91,16 @@ void main() {
         chunkSize: chunkSize,
         tracked: []);
     frame.track(both.over(x));
+    expect(lifts, isEmpty, reason: 'tracking is lazy: nothing counted yet');
+
+    // the first read counts the rows once
+    expect(frame.compute(both.over(x)), equals((frame.sum(x), 96.0)));
     expect(lifts['sum'], equals(rows));
     expect(lifts['max'], equals(rows));
 
     lifts.clear();
     expect(frame.compute(both.over(x)), equals((frame.sum(x), 96.0)));
-    expect(lifts, isEmpty, reason: 'a tracked read lifts nothing');
+    expect(lifts, isEmpty, reason: 'a warm read lifts nothing');
 
     frame.deleteRow(rows ~/ 2);
     // the group part undoes one value; the other refolds one chunk only
