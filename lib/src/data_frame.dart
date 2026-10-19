@@ -20,6 +20,7 @@ part 'live_group_by.dart';
 part 'monoid.dart';
 part 'schema.dart';
 part 'sort.dart';
+part 'time.dart';
 part 'tracker.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
@@ -321,7 +322,12 @@ class DataFrame {
       ColumnKind.floats ||
       ColumnKind.doubles =>
         source._kind == ColumnKind.floats || source._kind == ColumnKind.doubles,
-      ColumnKind.strings || ColumnKind.bools => source._kind == column.kind,
+      ColumnKind.strings ||
+      ColumnKind.bools ||
+      ColumnKind.dateTimes ||
+      ColumnKind.dates ||
+      ColumnKind.durations =>
+        source._kind == column.kind,
     };
     if (!fits) {
       throw ArgumentError.value('$source', 'source',
@@ -730,16 +736,22 @@ class DataFrame {
     return DataFrameView._(this, _schema, rows);
   }
 
-  /// Groups rows by the values of the [keys] columns.
+  /// Groups rows by the values of the [keys]: columns, or expressions such
+  /// as `at.date` for one group per day.
+  ///
+  /// Read each key from the result with its [Expr.column].
   ///
   /// ```dart
   /// frame.groupBy([city]).agg([Agg.count(), age.mean()]);
+  /// frame.groupBy([at.local.date]).agg([amount.sum()]);
   /// ```
-  GroupBy groupBy(List<Column<Object?>> keys) {
+  GroupBy groupBy(List<Expr<Object?>> keys) {
     if (keys.isEmpty) {
       throw ArgumentError.value(keys, 'keys', 'Group by at least one column');
     }
-    keys.forEach(_schema._indexOf);
+    for (final key in keys) {
+      key._validate(_schema);
+    }
     return GroupBy._(this, List.unmodifiable(keys));
   }
 
@@ -929,12 +941,18 @@ class DataFrame {
   }
 
   /// Copies the [pieces] rows of [column] into one typed series.
-  static Series<Object?> _gather(Column<Object?> column, List<_Piece> pieces) {
+  static Series<Object?> _gather(Column<Object?> column, List<_Piece> pieces) =>
+      _retag(column.kind, _gatherStored(column, pieces));
+
+  static Series<Object?> _gatherStored(
+      Column<Object?> column, List<_Piece> pieces) {
     final name = column.name;
     final total = pieces.fold(0, (count, piece) => count + piece.rows.length);
     final nulls = _gatherNulls(name, pieces, total);
     var at = 0;
-    switch (column.kind) {
+    switch (_storageKind(column.kind)) {
+      case ColumnKind.dateTimes || ColumnKind.dates || ColumnKind.durations:
+        throw StateError('Not a storage kind');
       case ColumnKind.ints:
         final out = Int32List(total);
         for (final piece in pieces) {
@@ -1124,12 +1142,17 @@ class DataFrame {
   /// Whether [series] is the storage type for [kind].
   static bool _storesKind(Series<Object?> series, ColumnKind kind) =>
       switch (kind) {
-        ColumnKind.ints => series is IntSeries,
-        ColumnKind.longs => series is LongSeries,
+        ColumnKind.ints => series is IntSeries && series is! DateSeries,
+        ColumnKind.longs => series is LongSeries &&
+            series is! DateTimeSeries &&
+            series is! DurationSeries,
         ColumnKind.floats => series is FloatSeries,
         ColumnKind.doubles => series is DoubleSeries,
         ColumnKind.strings => series is StringSeries,
         ColumnKind.bools => series is BoolSeries,
+        ColumnKind.dateTimes => series is DateTimeSeries,
+        ColumnKind.dates => series is DateSeries,
+        ColumnKind.durations => series is DurationSeries,
       };
 
   static void _validateChunkSize(int chunkSize) {

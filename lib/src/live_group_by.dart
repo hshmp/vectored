@@ -28,7 +28,7 @@ part of 'data_frame.dart';
 /// result is no longer needed, so the frame stops updating it.
 final class LiveGroupBy {
   final DataFrame _frame;
-  final List<Column<Object?>> _keys;
+  final List<Expr<Object?>> _keys;
   final List<Agg<Object?>> _aggs;
 
   // each distinct part of [_aggs], kept once however many aggs share it
@@ -70,7 +70,10 @@ final class LiveGroupBy {
     ];
     final keys = _encoder.keyColumns();
     final output = DataFrame(
-      [..._keys, for (final agg in _aggs) agg.column],
+      [
+        for (final key in _keys) key.column,
+        for (final agg in _aggs) agg.column
+      ],
       chunkSize: _frame._chunkSize,
     );
     final results = <_AggPart, List<Object?>>{
@@ -155,7 +158,7 @@ final class LiveGroupBy {
   }
 
   bool _uses(String column) =>
-      _keys.any((key) => key.name == column) ||
+      _keys.any((key) => key._uses(column)) ||
       _parts.any((part) => part.source?._uses(column) ?? false);
 }
 

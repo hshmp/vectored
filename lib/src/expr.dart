@@ -55,6 +55,15 @@ sealed class Expr<T> implements Trackable {
 
   bool _uses(String column) => _columns.any((c) => c.name == column);
 
+  /// A typed handle for this expression's values once stored, such as a
+  /// group key in a grouped frame; a column is its own handle.
+  ///
+  /// ```dart
+  /// final byDay = frame.groupBy([at.date]).agg([Agg.count()]);
+  /// byDay.get(at.date.column, 0); // the first day
+  /// ```
+  Column<T> get column => Column<T>._(name, _kind, _nullable);
+
   /// Sorts by this, smallest first, nulls last.
   SortKey get asc => SortKey._(this, false, false);
 
@@ -578,6 +587,12 @@ Object _fillFor(ColumnKind kind, Object other, String what) {
       other is String || other is Expr<Object?> && other._kind == kind,
     ColumnKind.bools =>
       other is bool || other is Expr<Object?> && other._kind == kind,
+    ColumnKind.dateTimes =>
+      other is DateTime || other is Expr<Object?> && other._kind == kind,
+    ColumnKind.dates => other is DateTime && DateSeries.isDate(other) ||
+        other is Expr<Object?> && other._kind == kind,
+    ColumnKind.durations =>
+      other is Duration || other is Expr<Object?> && other._kind == kind,
   };
   if (!ok) {
     throw ArgumentError.value(
@@ -615,7 +630,8 @@ extension Fallbacks<T extends Object> on Expr<T?> {
   /// ```dart
   /// frame.sum(discount.orElse(0));
   /// ```
-  Expr<T> orElse(T fallback) => _Coalesce<T>(this, fallback);
+  Expr<T> orElse(T fallback) =>
+      _Coalesce<T>(this, _fillFor(_kind, fallback, 'fallback'));
 }
 
 Object _wholeOperand(Object other) => switch (other) {
@@ -756,14 +772,26 @@ extension Aggregations<T> on Expr<T> {
 /// Aggregations for expressions whose values can be ordered.
 extension OrderedAggregations<T extends Comparable<Object>?> on Expr<T> {
   /// The smallest value, or `null` when there are none.
-  Agg<T?> min({String? as}) => Agg._single(
-      _AggPart(this, Monoids.min<Comparable<Object>>(), _Kernel.min),
-      _resultLike(this, as ?? '${name}_min'));
+  Agg<T?> min({String? as}) => _extreme(_Kernel.min, as ?? '${name}_min');
 
   /// The largest value, or `null` when there are none.
-  Agg<T?> max({String? as}) => Agg._single(
-      _AggPart(this, Monoids.max<Comparable<Object>>(), _Kernel.max),
-      _resultLike(this, as ?? '${name}_max'));
+  Agg<T?> max({String? as}) => _extreme(_Kernel.max, as ?? '${name}_max');
+
+  Agg<T?> _extreme(_Kernel kernel, String name) {
+    final monoid = kernel == _Kernel.min
+        ? Monoids.min<Comparable<Object>>()
+        : Monoids.max<Comparable<Object>>();
+    final into = _resultLike(this, name);
+    if (!_kind.isTemporal) {
+      return Agg._single(_AggPart(this, monoid, kernel), into);
+    }
+    // dates and times compare as their stored ints, on the typed paths
+    final kind = _kind;
+    return Agg._([_AggPart(_Raw<int?>(this), monoid, kernel)], (results) {
+      final raw = results[0];
+      return raw == null ? null : _decodeTime(kind, raw as int) as T?;
+    }, into);
+  }
 }
 
 /// A result column storing values like [source].

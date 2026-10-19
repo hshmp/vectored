@@ -354,6 +354,61 @@ payments.column(amount).toList(); // [0.1, 0.2]
 payments.filter(at.gt(1700000000000)).length; // 1
 ```
 
+## Dates and times
+
+Three column types cover time: `dateTimes` for moments, `dates` for
+calendar days and `durations` for lengths of time. Store any Dart
+`DateTime` or `Duration`; filters, sorting and grouping run as fast as on
+plain numbers.
+
+```dart
+final placed = Column.dateTimes('placed');
+final wait = Column.durations('wait');
+
+final deliveries = DataFrame.of([
+  placed.of([
+    DateTime.utc(2024, 3, 9, 22, 15),
+    DateTime.utc(2024, 3, 10, 9, 0),
+    DateTime.utc(2024, 3, 10, 18, 30),
+  ]),
+  wait.of([
+    Duration(minutes: 40),
+    Duration(minutes: 25),
+    Duration(minutes: 55),
+  ]),
+]);
+
+deliveries.filter(placed.hour >= 18).length; // 2
+deliveries.compute(wait.mean());             // 0:40:00.000000
+
+final total = wait.sum();
+final byDay = deliveries.groupBy([placed.date]).agg([total]);
+byDay.get(total.column, 1); // 1:20:00.000000
+
+deliveries.values(placed.format('EEE HH:mm')); // [Sat 22:15, Sun 09:00, Sun 18:30]
+```
+
+Parts like `year`, `hour` and `weekday`, rounding with
+`startOf(TimeUnit.month)`, and `format` read in UTC. Add `.local` to use
+the device's time zone, as in `placed.local.date`, or
+`.atOffset(Duration(hours: 10))` for a fixed one. Dates and times also do
+arithmetic: `placed + Duration(hours: 1)`, `placed.difference(other)` and
+`addMonths(1)`.
+
+Reading dates from text never guesses: give the formats you expect, and
+anything that fits none of them comes back missing instead of crashing.
+
+```dart
+final raw = Column.strings('raw');
+final imported = DataFrame.of([
+  raw.of(['2024-03-10', '10/03/2024', 'soon']),
+]);
+
+final when = raw.toDate(formats: ['yyyy-MM-dd', 'dd/MM/yyyy']);
+imported.values(when); // [2024-03-10 00:00:00.000Z, 2024-03-10 00:00:00.000Z, null]
+imported.filter(when.isNull).values(raw); // [soon]
+```
+
 ## Adding columns
 
 Tables can grow new columns at any time, and each new column comes with its

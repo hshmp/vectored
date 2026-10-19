@@ -11,7 +11,7 @@ part of 'data_frame.dart';
 /// aggregation is a tight loop over typed arrays indexed by group id.
 final class GroupBy {
   final DataFrame _frame;
-  final List<Column<Object?>> _keys;
+  final List<Expr<Object?>> _keys;
 
   GroupBy._(this._frame, this._keys);
 
@@ -27,7 +27,7 @@ final class GroupBy {
   DataFrame agg(List<Agg<Object?>> aggs) {
     _checkAggs(aggs);
     final output = DataFrame(
-      [..._keys, for (final agg in aggs) agg.column],
+      [for (final key in _keys) key.column, for (final agg in aggs) agg.column],
       chunkSize: _frame._chunkSize,
     );
 
@@ -86,7 +86,7 @@ final class GroupBy {
     if (!_frame._aggregateCaching) {
       throw StateError('Frames over shared series cannot keep live groups');
     }
-    final names = <String>{for (final key in _keys) key.name};
+    final names = <String>{for (final key in _keys) key.column.name};
     for (final agg in aggs) {
       if (!names.add(agg.column.name)) {
         throw ArgumentError.value(
@@ -379,7 +379,7 @@ final class _MonoidAccumulator extends _Accumulator {
 /// left to right, `(id0, id1)` packed into one int and looked up in a pair
 /// table, so no per-row key object is ever allocated.
 final class _GroupEncoder {
-  final List<Column<Object?>> _keys;
+  final List<Expr<Object?>> _keys;
   final List<_KeyEncoder> _encoders;
   final List<_IntIdTable> _pairs;
 
@@ -387,7 +387,7 @@ final class _GroupEncoder {
   final List<List<int>> _groupParts;
 
   _GroupEncoder(this._keys)
-      : _encoders = [for (final key in _keys) _KeyEncoder.of(key.kind)],
+      : _encoders = [for (final key in _keys) _KeyEncoder.of(key._kind)],
         _pairs = [for (var k = 1; k < _keys.length; k++) _IntIdTable()],
         _groupParts = [for (final _ in _keys) <int>[]];
 
@@ -398,7 +398,7 @@ final class _GroupEncoder {
   Int32List encode(_FrameSegment chunk, Bitset? deleted) {
     final parts = [
       for (var k = 0; k < _keys.length; k++)
-        _encoders[k].encode(chunk.columns[_keys[k].name]!, deleted),
+        _encoders[k].encode(_keys[k]._series(chunk), deleted),
     ];
     if (_pairs.isEmpty) return parts.first;
 
@@ -447,7 +447,12 @@ sealed class _KeyEncoder {
   _KeyEncoder();
 
   factory _KeyEncoder.of(ColumnKind kind) => switch (kind) {
-        ColumnKind.ints || ColumnKind.longs => _WholeKeyEncoder(),
+        ColumnKind.ints ||
+        ColumnKind.longs ||
+        ColumnKind.dateTimes ||
+        ColumnKind.dates ||
+        ColumnKind.durations =>
+          _WholeKeyEncoder(),
         ColumnKind.floats || ColumnKind.doubles => _DecimalKeyEncoder(),
         ColumnKind.strings => _TextKeyEncoder(),
         ColumnKind.bools => _FlagKeyEncoder(),

@@ -433,6 +433,133 @@ class LongSeries extends Series<int> {
   }
 }
 
+/// Instants in time, stored as microseconds since the Unix epoch.
+///
+/// [operator []] gives the stored microseconds; [valueAt] gives a UTC
+/// [DateTime]. Any [DateTime] can be stored, local or UTC: it is the
+/// instant that is kept.
+class DateTimeSeries extends LongSeries {
+  DateTimeSeries(super.name, super.tensor, {super.index, super.nulls});
+
+  /// Creates a series from [data]; `null` entries are recorded in [nulls].
+  factory DateTimeSeries.from(String name, List<DateTime?> data) {
+    final nulls = _nullsOf(data);
+    return DateTimeSeries(
+        name,
+        LongTensor.fromList(
+            [for (final value in data) value == null ? 0 : encode(value)]),
+        nulls: nulls);
+  }
+
+  /// The stored form of [value]: microseconds since the Unix epoch.
+  static int encode(DateTime value) => value.microsecondsSinceEpoch;
+
+  /// The UTC [DateTime] for stored [micros].
+  static DateTime decode(int micros) =>
+      DateTime.fromMicrosecondsSinceEpoch(micros, isUtc: true);
+
+  @override
+  Object? valueAt(int i) => isNull(i) ? null : decode(this[i]);
+
+  @override
+  DateTimeSeries take(List<int> indices) {
+    final raw = super.take(indices);
+    return DateTimeSeries(name, raw.tensor, nulls: raw.nulls);
+  }
+}
+
+/// Calendar dates without a time of day, stored as days since 1970-01-01.
+///
+/// [operator []] gives the stored day number; [valueAt] gives the date as
+/// a UTC [DateTime] at midnight.
+class DateSeries extends IntSeries {
+  static const int _microsPerDay = 86400000000;
+
+  DateSeries(super.name, super.tensor, {super.index, super.nulls});
+
+  /// Creates a series from [data]; `null` entries are recorded in [nulls].
+  factory DateSeries.from(String name, List<DateTime?> data) {
+    final nulls = _nullsOf(data);
+    return DateSeries(
+        name,
+        IntTensor.fromList(
+            [for (final value in data) value == null ? 0 : encode(value)]),
+        nulls: nulls);
+  }
+
+  /// Whether [value] has no time of day, so it is a plain date.
+  static bool isDate(DateTime value) =>
+      value.hour == 0 &&
+      value.minute == 0 &&
+      value.second == 0 &&
+      value.millisecond == 0 &&
+      value.microsecond == 0;
+
+  /// The stored form of [value]'s calendar date, as written in its own
+  /// time zone: days since 1970-01-01.
+  ///
+  /// Throws when [value] has a time of day, which a date cannot keep.
+  static int encode(DateTime value) {
+    if (!isDate(value)) {
+      throw ArgumentError.value(value, 'value', 'A date has no time of day');
+    }
+    return DateTime.utc(value.year, value.month, value.day)
+            .microsecondsSinceEpoch ~/
+        _microsPerDay;
+  }
+
+  /// The date for stored [days], as a UTC [DateTime] at midnight.
+  static DateTime decode(int days) =>
+      DateTime.fromMicrosecondsSinceEpoch(days * _microsPerDay, isUtc: true);
+
+  @override
+  Object? valueAt(int i) => isNull(i) ? null : decode(this[i]);
+
+  @override
+  DateSeries take(List<int> indices) {
+    final raw = super.take(indices);
+    return DateSeries(name, raw.tensor, nulls: raw.nulls);
+  }
+}
+
+/// Lengths of time, stored as microseconds.
+///
+/// [operator []] gives the stored microseconds; [valueAt] gives a
+/// [Duration].
+class DurationSeries extends LongSeries {
+  DurationSeries(super.name, super.tensor, {super.index, super.nulls});
+
+  /// Creates a series from [data]; `null` entries are recorded in [nulls].
+  factory DurationSeries.from(String name, List<Duration?> data) {
+    final nulls = _nullsOf(data);
+    return DurationSeries(
+        name,
+        LongTensor.fromList(
+            [for (final value in data) value?.inMicroseconds ?? 0]),
+        nulls: nulls);
+  }
+
+  /// The [Duration] for stored [micros].
+  static Duration decode(int micros) => Duration(microseconds: micros);
+
+  @override
+  Object? valueAt(int i) => isNull(i) ? null : decode(this[i]);
+
+  @override
+  DurationSeries take(List<int> indices) {
+    final raw = super.take(indices);
+    return DurationSeries(name, raw.tensor, nulls: raw.nulls);
+  }
+}
+
+Bitset? _nullsOf(List<Object?> data) {
+  Bitset? nulls;
+  for (var i = 0; i < data.length; i++) {
+    if (data[i] == null) (nulls ??= Bitset(data.length)).set(i);
+  }
+  return nulls;
+}
+
 /// string column
 class StringSeries extends Series<String> {
   final TextSeries _text;

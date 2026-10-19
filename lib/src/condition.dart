@@ -11,14 +11,22 @@ part of 'data_frame.dart';
 extension Conditions<T> on Expr<T> {
   /// Rows equal to [value]; `eq(null)` is the same as [isNull].
   Condition eq(T value) =>
-      value == null ? isNull : _EqualCondition(this, value);
+      value == null ? isNull : _EqualCondition(_stored, _storedValue(value));
 
   /// Rows that hold a value other than [value].
-  Condition neq(T value) =>
-      value == null ? isNotNull : ~_EqualCondition(this, value) & isNotNull;
+  Condition neq(T value) => value == null
+      ? isNotNull
+      : ~_EqualCondition(_stored, _storedValue(value)) & isNotNull;
 
   /// Rows whose value is one of [values]; include `null` to keep nulls.
-  Condition isIn(Iterable<T> values) => _InCondition(this, values.toSet());
+  Condition isIn(Iterable<T> values) => _InCondition(_stored,
+      {for (final value in values) value == null ? null : _storedValue(value)});
+
+  // dates and times match on their stored ints, on the typed paths
+  Expr<Object?> get _stored => _kind.isTemporal ? _Raw<int?>(this) : this;
+
+  Object _storedValue(Object value) =>
+      _kind.isTemporal ? _encodeTime(_kind, value) : value;
 
   /// Rows that hold no value.
   Condition get isNull => _NullCondition(this);

@@ -68,6 +68,10 @@ final class _KeyCodec {
         ColumnKind.floats => ofDouble(_toFloat32(value as double)),
         ColumnKind.doubles => ofDouble(value as double),
         ColumnKind.bools => (value as bool) ? 1 : 0,
+        ColumnKind.dateTimes ||
+        ColumnKind.dates ||
+        ColumnKind.durations =>
+          _encodeTime(kind, value),
         ColumnKind.strings => () {
             final bytes = utf8.encode(value as String);
             return ofBytes(bytes, 0, bytes.length);
@@ -637,7 +641,17 @@ sealed class _Gatherer {
         _anyNulls = sources.any((source) => source.nulls != null);
 
   factory _Gatherer.of(Column<Object?> column, List<Series<Object?>> sources) =>
-      switch (column.kind) {
+      column.kind.isTemporal
+          ? _TaggedGatherer(column, sources)
+          : _Gatherer._stored(column, sources);
+
+  factory _Gatherer._stored(
+          Column<Object?> column, List<Series<Object?>> sources) =>
+      switch (_storageKind(column.kind)) {
+        ColumnKind.dateTimes ||
+        ColumnKind.dates ||
+        ColumnKind.durations =>
+          throw StateError('Not a storage kind'),
         ColumnKind.ints => _IntGatherer(column.name, sources),
         ColumnKind.longs => _LongGatherer(column.name, sources),
         ColumnKind.floats => _FloatGatherer(column.name, sources),
@@ -659,6 +673,21 @@ sealed class _Gatherer {
     }
     return out;
   }
+}
+
+/// Gathers temporal values in their stored form, typed back afterwards.
+final class _TaggedGatherer extends _Gatherer {
+  final ColumnKind kind;
+  final _Gatherer _inner;
+
+  _TaggedGatherer(Column<Object?> column, List<Series<Object?>> sources)
+      : kind = column.kind,
+        _inner = _Gatherer._stored(column, sources),
+        super(column.name, sources);
+
+  @override
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) =>
+      _retag(kind, _inner.build(sourceOf, rowOf));
 }
 
 final class _IntGatherer extends _Gatherer {

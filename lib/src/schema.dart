@@ -18,7 +18,16 @@ enum ColumnKind {
   strings('String'),
 
   /// True or false, one bit per row.
-  bools('bool');
+  bools('bool'),
+
+  /// Instants in time, stored as 64-bit microseconds since 1970 (UTC).
+  dateTimes('DateTime'),
+
+  /// Calendar dates without a time of day, stored as days since 1970.
+  dates('Date'),
+
+  /// Lengths of time, stored as 64-bit microseconds.
+  durations('Duration');
 
   /// The name shown in a [Schema].
   final String label;
@@ -27,6 +36,10 @@ enum ColumnKind {
 
   bool get isNumeric =>
       this == ints || this == longs || this == floats || this == doubles;
+
+  /// Whether values are dates, times or durations.
+  bool get isTemporal =>
+      this == dateTimes || this == dates || this == durations;
 }
 
 /// A typed handle to a column; the compiler checks every value against [T].
@@ -77,11 +90,34 @@ final class Column<T> extends Expr<T> {
   static Column<bool> bools(String name) =>
       Column._(_checkName(name), ColumnKind.bools, false);
 
+  /// A column of instants in time, exact to the microsecond.
+  ///
+  /// Any [DateTime] can be stored, local or UTC: the instant is kept, and
+  /// values read back in UTC. Use `.local` on the column to read parts or
+  /// format in the device's time zone.
+  static Column<DateTime> dateTimes(String name) =>
+      Column._(_checkName(name), ColumnKind.dateTimes, false);
+
+  /// A column of calendar dates, such as birthdays or due dates.
+  ///
+  /// Store a [DateTime] with no time of day, like `DateTime(2024, 3, 10)`;
+  /// its date is kept as written. Values read back as UTC midnight. A
+  /// value with a time of day is rejected rather than cut short.
+  static Column<DateTime> dates(String name) =>
+      Column._(_checkName(name), ColumnKind.dates, false);
+
+  /// A column of lengths of time, exact to the microsecond.
+  static Column<Duration> durations(String name) =>
+      Column._(_checkName(name), ColumnKind.durations, false);
+
   /// The same column, allowing rows without a value.
   Column<T?> get nullable => Column<T?>._(name, kind, true);
 
   /// Pairs this column with its [values] for [DataFrame.of].
   ColumnData<T> of(List<T> values) => ColumnData._(this, values);
+
+  @override
+  Column<T> get column => this;
 
   @override
   ColumnKind get _kind => kind;
@@ -229,6 +265,9 @@ sealed class _ColumnBuilder {
         ColumnKind.doubles => _DoubleBuilder(column, capacity),
         ColumnKind.strings => _StringBuilder(column, capacity),
         ColumnKind.bools => _BoolBuilder(column, capacity),
+        ColumnKind.dateTimes => _DateTimeBuilder(column, capacity),
+        ColumnKind.dates => _DateBuilder(column, capacity),
+        ColumnKind.durations => _DurationBuilder(column, capacity),
       };
 
   /// Stages [value] for the next row.
@@ -286,7 +325,7 @@ sealed class _ColumnBuilder {
       value, column.name, 'Does not fit column $column; $hint');
 }
 
-final class _IntBuilder extends _ColumnBuilder {
+class _IntBuilder extends _ColumnBuilder {
   Int32List _data;
 
   _IntBuilder(super.column, super.capacity) : _data = Int32List(capacity);
@@ -312,7 +351,7 @@ final class _IntBuilder extends _ColumnBuilder {
   }
 }
 
-final class _LongBuilder extends _ColumnBuilder {
+class _LongBuilder extends _ColumnBuilder {
   Int64List _data;
 
   _LongBuilder(super.column, super.capacity) : _data = Int64List(capacity);
@@ -407,3 +446,80 @@ final class _BoolBuilder extends _ColumnBuilder {
     return BoolSeries(column.name, values, nulls: nulls);
   }
 }
+
+// temporal values are written in their stored form; values that are
+// already stored ints pass straight through, as when frames are rebuilt
+
+final class _DateTimeBuilder extends _LongBuilder {
+  _DateTimeBuilder(super.column, super.capacity);
+
+  @override
+  void _write(Object value) => super._write(
+      value is int ? value : (value as DateTime).microsecondsSinceEpoch);
+
+  @override
+  Series<Object?> _build(Bitset? nulls) =>
+      _retag(column.kind, super._build(nulls));
+}
+
+final class _DateBuilder extends _IntBuilder {
+  _DateBuilder(super.column, super.capacity);
+
+  @override
+  void _write(Object value) {
+    if (value is int) return super._write(value);
+    final date = value as DateTime;
+    if (!DateSeries.isDate(date)) {
+      _doesNotFit(date, 'a date has no time of day; use Column.dateTimes');
+    }
+    super._write(DateSeries.encode(date));
+  }
+
+  @override
+  Series<Object?> _build(Bitset? nulls) =>
+      _retag(column.kind, super._build(nulls));
+}
+
+final class _DurationBuilder extends _LongBuilder {
+  _DurationBuilder(super.column, super.capacity);
+
+  @override
+  void _write(Object value) =>
+      super._write(value is int ? value : (value as Duration).inMicroseconds);
+
+  @override
+  Series<Object?> _build(Bitset? nulls) =>
+      _retag(column.kind, super._build(nulls));
+}
+
+/// How values of [kind] are physically stored.
+ColumnKind _storageKind(ColumnKind kind) => switch (kind) {
+      ColumnKind.dates => ColumnKind.ints,
+      ColumnKind.dateTimes || ColumnKind.durations => ColumnKind.longs,
+      _ => kind,
+    };
+
+/// [series], in its stored form, typed as values of [kind]; shares the
+/// stored values.
+Series<Object?> _retag(ColumnKind kind, Series<Object?> series) =>
+    switch ((kind, series)) {
+      (ColumnKind.dateTimes, LongSeries(:final tensor))
+          when series is! DateTimeSeries =>
+        DateTimeSeries(series.name, tensor, nulls: series.nulls),
+      (ColumnKind.durations, LongSeries(:final tensor))
+          when series is! DurationSeries =>
+        DurationSeries(series.name, tensor, nulls: series.nulls),
+      (ColumnKind.dates, IntSeries(:final tensor)) when series is! DateSeries =>
+        DateSeries(series.name, tensor, nulls: series.nulls),
+      _ => series,
+    };
+
+/// [series] with temporal values seen as their stored ints.
+Series<Object?> _untag(Series<Object?> series) => switch (series) {
+      DateTimeSeries(:final tensor) ||
+      DurationSeries(:final tensor) =>
+        LongSeries(series.name, tensor, nulls: series.nulls),
+      DateSeries(:final tensor) =>
+        IntSeries(series.name, tensor, nulls: series.nulls),
+      _ => series,
+    };
