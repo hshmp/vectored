@@ -5,6 +5,7 @@ import 'package:vectored/vectored.dart';
 
 typedef Order = (int, int?, String, double);
 typedef Customer = (int?, String, String, DateTime);
+typedef Row = (int?, String);
 
 void main() {
   // orders: id, customer (nullable), region, amount
@@ -270,6 +271,82 @@ void main() {
         equals(expected((o) => o.$2 == 0 || o.$2 == 3)));
     expect(() => customer.foundIn(right, name).evaluateOn(left),
         throwsArgumentError);
+  });
+
+  group('set logic', () {
+    final x = Column.ints('x').nullable;
+    final y = Column.strings('y');
+
+    DataFrame tableOf(List<Row> rows, {bool flipped = false}) {
+      // the same columns in either order
+      final frame = DataFrame(flipped ? [y, x] : [x, y], chunkSize: 4);
+      for (final row in rows) {
+        frame.add((r) => r
+          ..set(x, row.$1)
+          ..set(y, row.$2));
+      }
+      return frame;
+    }
+
+    List<Row> rowsOf(DataFrame frame) {
+      final xs = frame.values(x);
+      final ys = frame.values(y);
+      return [for (var i = 0; i < xs.length; i++) (xs[i], ys[i])];
+    }
+
+    test('match Dart Set semantics, first-seen order, nulls equal', () {
+      final random = Random(3);
+      Row randomRow() => (
+            random.nextInt(5) == 0 ? null : random.nextInt(4),
+            'v${random.nextInt(3)}',
+          );
+      for (var trial = 0; trial < 20; trial++) {
+        final a = [for (var i = 0; i < 30; i++) randomRow()];
+        final b = [for (var i = 0; i < 20; i++) randomRow()];
+        final left = tableOf(a);
+        final right = tableOf(b, flipped: trial.isOdd);
+        for (var i = 0; i < 5; i++) {
+          final at = random.nextInt(a.length);
+          left.deleteRow(at);
+          a.removeAt(at);
+        }
+        final inB = b.toSet();
+        expect(rowsOf(left.distinct()), equals(a.toSet().toList()));
+        expect(rowsOf(left.union(right)), equals({...a, ...b}.toList()));
+        expect(rowsOf(left.intersection(right)),
+            equals(a.toSet().where(inB.contains).toList()));
+        expect(rowsOf(left.difference(right)),
+            equals(a.toSet().where((r) => !inB.contains(r)).toList()));
+        final firstPerY = <String, Row>{};
+        for (final row in a) {
+          firstPerY.putIfAbsent(row.$2, () => row);
+        }
+        expect(
+            rowsOf(left.distinct(on: [y])), equals(firstPerY.values.toList()));
+        expect(
+            left.distinct(on: [x % 2]).length,
+            equals(
+                a.map((r) => r.$1 == null ? null : r.$1! % 2).toSet().length));
+      }
+    });
+
+    test('results are ordinary frames and mismatched tables are rejected', () {
+      final left = tableOf([(1, 'a'), (1, 'a'), (2, 'b')]);
+      final distinct = left.distinct();
+      expect(distinct.sum(x), equals(3));
+      distinct.add((r) => r
+        ..set(x, 5)
+        ..set(y, 'c'));
+      expect(distinct.sum(x), equals(8));
+      expect(left.length, equals(3));
+      final other = DataFrame.of([
+        y.of(['a'])
+      ]);
+      expect(() => left.union(other), throwsArgumentError);
+      expect(() => left.intersection(other), throwsArgumentError);
+      expect(() => left.difference(other), throwsArgumentError);
+      expect(() => left.distinct(on: []), throwsArgumentError);
+    });
   });
 }
 

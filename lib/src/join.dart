@@ -337,3 +337,106 @@ final class _FoundCondition extends Condition {
     return out;
   }
 }
+
+/// The key id of every live row of [frame], read through [keys]; rows
+/// whose keys are missing share ids like any other value.
+(_RowSet, Int32List) _rowIds(
+    DataFrame frame, List<Expr<Object?>> keys, _GroupEncoder encoder) {
+  final rows = _RowSet.live(frame);
+  final ids = Int32List(rows.length);
+  var at = 0;
+  for (final chunk in rows.chunks) {
+    final deleted = frame._deleted[chunk.id];
+    final chunkIds = encoder.encodeWith(keys, chunk, deleted);
+    for (var row = 0; row < chunk.length; row++) {
+      if (deleted != null && deleted[row]) continue;
+      ids[at++] = chunkIds[row];
+    }
+  }
+  return (rows, ids);
+}
+
+extension on DataFrame {
+  void _checkSameColumns(DataFrame other) {
+    if (!_schema._sameColumns(other._schema)) {
+      throw ArgumentError(
+          'Tables must have the same columns: $_schema vs ${other._schema}');
+    }
+  }
+
+  /// The rows whose ids pass [keep], first row per id, in first-seen order.
+  DataFrame _firstRows(
+      _RowSet rows, Int32List ids, int idCount, bool Function(int id) keep) {
+    final seen = Bitset(idCount);
+    final order = <int>[];
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (seen[id]) continue;
+      seen.set(id);
+      if (keep(id)) order.add(row);
+    }
+    return _gatherFrame(rows, Int32List.fromList(order), sameRows: false);
+  }
+
+  /// Marks the ids of this table's rows that also appear in [other].
+  (_RowSet, Int32List, Bitset) _sharedRows(DataFrame other) {
+    _checkSameColumns(other);
+    _flushPending();
+    other._flushPending();
+    final keys = [..._schema];
+    final encoder = _GroupEncoder(keys);
+    final (rows, ids) = _rowIds(this, keys, encoder);
+    final known = encoder.groupCount;
+    final (_, otherIds) = _rowIds(other, keys, encoder);
+    final shared = Bitset(known);
+    for (final id in otherIds) {
+      if (id < known) shared.set(id);
+    }
+    return (rows, ids, shared);
+  }
+}
+
+/// Set logic on whole rows, as in Dart's [Set]: rows are equal when every
+/// column is, two missing values count as equal, and results keep each
+/// distinct row once, in the order it first appears.
+extension SetLogic on DataFrame {
+  /// The rows with duplicates removed, keeping the first of each.
+  ///
+  /// With [on], rows count as duplicates when those columns or
+  /// expressions are equal: `distinct(on: [email])` keeps the first row
+  /// for each email.
+  DataFrame distinct({List<Expr<Object?>>? on}) {
+    final keys = on ?? [..._schema];
+    if (keys.isEmpty) {
+      throw ArgumentError.value(keys, 'on', 'Compare at least one column');
+    }
+    for (final key in keys) {
+      key._validate(_schema);
+    }
+    _flushPending();
+    final encoder = _GroupEncoder(keys);
+    final (rows, ids) = _rowIds(this, keys, encoder);
+    return _firstRows(rows, ids, encoder.groupCount, (_) => true);
+  }
+
+  /// The distinct rows of this table and [other] together.
+  ///
+  /// Both tables must declare the same columns. To keep every row,
+  /// duplicates included, use [DataFrame.concat].
+  DataFrame union(DataFrame other) {
+    _checkSameColumns(other);
+    return concat(other).distinct();
+  }
+
+  /// The distinct rows of this table that are also in [other].
+  DataFrame intersection(DataFrame other) {
+    final (rows, ids, shared) = _sharedRows(other);
+    return _firstRows(rows, ids, shared.length, (id) => shared[id]);
+  }
+
+  /// The distinct rows of this table that are not in [other].
+  DataFrame difference(DataFrame other) {
+    final (rows, ids, shared) = _sharedRows(other);
+    return _firstRows(rows, ids, shared.length, (id) => !shared[id]);
+  }
+}

@@ -366,6 +366,26 @@ read them with `.nullable`. Keys can have different names in each table
 column of the same name, Vectored asks you to rename one with `rename:`
 rather than guessing.
 
+## Set logic
+
+Tables with the same columns work like Dart sets: `union`, `intersection`
+and `difference` compare whole rows, keep each distinct row once and keep
+the order rows first appear. `distinct` removes duplicates, optionally by
+chosen columns, as in `distinct(on: [email])`.
+
+```dart
+final email = Column.strings('email');
+final monday = DataFrame.of([email.of(['ada@x.io', 'bo@x.io', 'ada@x.io'])]);
+final tuesday = DataFrame.of([email.of(['bo@x.io', 'cy@x.io'])]);
+
+monday.distinct().values(email);            // [ada@x.io, bo@x.io]
+monday.union(tuesday).values(email);        // [ada@x.io, bo@x.io, cy@x.io]
+monday.intersection(tuesday).values(email); // [bo@x.io]
+monday.difference(tuesday).values(email);   // [ada@x.io]
+```
+
+To stack tables and keep every row, duplicates included, use `concat`.
+
 ## Exact numbers, any size
 
 Pick the storage that fits each column: `ints` and `floats` are packed 32-bit
