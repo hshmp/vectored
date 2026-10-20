@@ -14,6 +14,69 @@ enum Keep {
   everyKey,
 }
 
+/// Key ids for every stored row of a frame, chunk by chunk.
+///
+/// Ids at or above zero are keys; [deleted] marks deleted rows, which
+/// never appear, and [missing] marks live rows lacking a key, which never
+/// match.
+final class _ChunkIds {
+  static const int deleted = -1;
+  static const int missing = -2;
+
+  final List<Int32List> ids;
+
+  _ChunkIds(this.ids);
+
+  factory _ChunkIds.of(
+      DataFrame frame, List<Expr<Object?>> keys, _GroupEncoder encoder) {
+    return _ChunkIds([
+      for (final chunk in frame._chunks)
+        () {
+          final deletedRows = frame._deleted[chunk.id];
+          // each key is read once, for both its ids and its missing rows
+          final series = [for (final key in keys) key._series(chunk)];
+          final ids = encoder.encodeSeries(series, deletedRows);
+          for (final values in series) {
+            final nulls = values.nulls;
+            if (nulls == null) continue;
+            for (final row in nulls.toIndices()) {
+              if (ids[row] != deleted) ids[row] = missing;
+            }
+          }
+          return ids;
+        }(),
+    ]);
+  }
+}
+
+/// Where each joined row comes from: a chunk and row on each side, with a
+/// negative chunk for a side that has no row.
+final class _JoinPlan {
+  final Int32List leftSource;
+  final Int32List leftRow;
+  final Int32List rightSource;
+  final Int32List rightRow;
+
+  _JoinPlan(int length)
+      : leftSource = Int32List(length),
+        leftRow = Int32List(length),
+        rightSource = Int32List(length),
+        rightRow = Int32List(length);
+
+  _JoinPlan._(this.leftSource, this.leftRow, this.rightSource, this.rightRow);
+
+  int get length => leftSource.length;
+
+  /// The first [length] rows of this plan, sharing its arrays.
+  _JoinPlan trimmed(int length) => length == this.length
+      ? this
+      : _JoinPlan._(
+          Int32List.sublistView(leftSource, 0, length),
+          Int32List.sublistView(leftRow, 0, length),
+          Int32List.sublistView(rightSource, 0, length),
+          Int32List.sublistView(rightRow, 0, length));
+}
+
 /// The live rows of one frame, numbered in order, with their key ids.
 final class _KeyedRows {
   final _RowSet rows;
@@ -150,113 +213,85 @@ extension on DataFrame {
       ));
     }
 
-    // match every row through one set of key ids
+    // match every row through one set of key ids: the other table first,
+    // so an id below [known] is a key it has
     final encoder = _GroupEncoder(on);
-    final right = _KeyedRows.of(other, otherOn, encoder);
+    final right = _ChunkIds.of(other, otherOn, encoder);
     final known = encoder.groupCount;
-    final left = _KeyedRows.of(this, on, encoder);
+    final left = _ChunkIds.of(this, on, encoder);
 
-    // the other table's rows per key id, in row order
+    // the other table's matches per key id, as (chunk, row), in row order
     final starts = Int32List(known + 1);
-    for (final id in right.ids) {
-      if (id >= 0) starts[id + 1]++;
+    for (final ids in right.ids) {
+      for (var row = 0; row < ids.length; row++) {
+        final id = ids[row];
+        if (id >= 0) starts[id + 1]++;
+      }
     }
     for (var id = 0; id < known; id++) {
       starts[id + 1] += starts[id];
     }
-    final members = Int32List(starts[known]);
-    final fill = Int32List.fromList(starts.sublist(0, known));
-    for (var row = 0; row < right.ids.length; row++) {
-      final id = right.ids[row];
-      if (id >= 0) members[fill[id]++] = row;
-    }
-
-    // count first, so the row plan fills fixed typed arrays
-    final leftIds = left.ids;
-    final onlyMatches = keep == Keep.onlyMatches;
-    final seen = everyKey ? Bitset(known) : null;
-    var total = 0;
-    for (var row = 0; row < leftIds.length; row++) {
-      final id = leftIds[row];
-      final matches = id >= 0 && id < known ? starts[id + 1] - starts[id] : 0;
-      if (matches > 0) {
-        total += matches;
-        seen?.set(id);
-      } else if (!onlyMatches) {
-        total++;
-      }
-    }
-    var unmatched = 0;
-    if (seen != null) {
-      for (final id in right.ids) {
-        if (id < 0 || !seen[id]) unmatched++;
+    final matchChunk = Int32List(starts[known]);
+    final matchRow = Int32List(starts[known]);
+    final fill = Int32List.fromList(Int32List.sublistView(starts, 0, known));
+    for (var c = 0; c < right.ids.length; c++) {
+      final ids = right.ids[c];
+      for (var row = 0; row < ids.length; row++) {
+        final id = ids[row];
+        if (id < 0) continue;
+        final at = fill[id]++;
+        matchChunk[at] = c;
+        matchRow[at] = row;
       }
     }
 
-    final leftRows = Int32List(total + unmatched);
-    final rightRows = Int32List(total + unmatched);
-    var at = 0;
-    for (var row = 0; row < leftIds.length; row++) {
-      final id = leftIds[row];
-      final start = id >= 0 && id < known ? starts[id] : 0;
-      final end = id >= 0 && id < known ? starts[id + 1] : 0;
-      if (start == end) {
-        if (onlyMatches) continue;
-        leftRows[at] = row;
-        rightRows[at++] = -1;
-        continue;
-      }
-      for (var match = start; match < end; match++) {
-        leftRows[at] = row;
-        rightRows[at++] = members[match];
+    // the common case: each key at most once in the other table, so
+    // every row has at most one match and one pass builds the plan
+    var unique = true;
+    for (var id = 0; id < known; id++) {
+      if (starts[id + 1] - starts[id] > 1) {
+        unique = false;
+        break;
       }
     }
-    if (seen != null) {
-      for (var row = 0; row < right.ids.length; row++) {
-        final id = right.ids[row];
-        if (id >= 0 && seen[id]) continue;
-        leftRows[at] = -1;
-        rightRows[at++] = row;
-      }
-    }
+    final plan = unique
+        ? _planUnique(left, right, starts, matchChunk, matchRow, known, keep,
+            length + (everyKey ? other.length : 0))
+        : _planMany(left, right, starts, matchChunk, matchRow, known, keep);
 
-    return _joined(other, left.rows, right.rows, leftRows, rightRows,
-        leftColumns, rightColumns, merged);
+    return _joined(other, plan, leftColumns, rightColumns, merged);
   }
 
   /// Gathers the planned rows into a new frame, chunk by chunk.
   DataFrame _joined(
       DataFrame other,
-      _RowSet left,
-      _RowSet right,
-      Int32List leftRows,
-      Int32List rightRows,
+      _JoinPlan plan,
       List<Column<Object?>> leftColumns,
       List<(Column<Object?>, Column<Object?>)> rightColumns,
       Map<String, Column<Object?>> merged) {
     final rightKeyOf = {
       for (final MapEntry(:key, :value) in merged.entries) value.name: key
     };
-    List<Series<Object?>> seriesOf(_RowSet rows, String name) =>
-        [for (final chunk in rows.chunks) chunk.columns[name]!];
+    List<Series<Object?>> seriesOf(DataFrame frame, String name) =>
+        [for (final chunk in frame._chunks) chunk.columns[name]!];
 
     // a merged key reads this table's chunks, then the other's
     final gatherers = <String, (_Gatherer, bool)>{};
     for (final column in leftColumns) {
       final rightName = rightKeyOf[column.name];
       gatherers[column.name] = rightName == null
-          ? (_Gatherer.of(column, seriesOf(left, column.name)), false)
+          ? (_Gatherer.of(column, seriesOf(this, column.name)), false)
           : (
               _Gatherer.of(column, [
-                ...seriesOf(left, column.name),
-                ...seriesOf(right, rightName),
+                ...seriesOf(this, column.name),
+                ...seriesOf(other, rightName),
               ]),
               true
             );
     }
     for (final (source, column) in rightColumns) {
       gatherers[column.name] =
-          (_Gatherer.of(column, seriesOf(right, source.name)), false);
+          (_Gatherer.of(column, seriesOf(other, source.name)), false);
     }
     final rightSide = {for (final (_, column) in rightColumns) column.name};
     final schema = Schema._([
@@ -264,39 +299,18 @@ extension on DataFrame {
       for (final (_, column) in rightColumns) column,
     ]);
 
-    // where every output row comes from, worked out once for all columns
-    final total = leftRows.length;
-    final leftSource = Int32List(total);
-    final leftRow = Int32List(total);
-    final rightSource = Int32List(total);
-    final rightRow = Int32List(total);
-    final leftChunkOf = left.chunkOf;
-    final leftRowOf = left.rowOf;
-    final rightChunkOf = right.chunkOf;
-    final rightRowOf = right.rowOf;
-    for (var i = 0; i < total; i++) {
-      final l = leftRows[i];
-      final r = rightRows[i];
-      if (l < 0) {
-        leftSource[i] = -1;
-      } else {
-        leftSource[i] = leftChunkOf[l];
-        leftRow[i] = leftRowOf[l];
-      }
-      if (r < 0) {
-        rightSource[i] = -1;
-      } else {
-        rightSource[i] = rightChunkOf[r];
-        rightRow[i] = rightRowOf[r];
-      }
-    }
+    final total = plan.length;
+    final leftSource = plan.leftSource;
+    final leftRow = plan.leftRow;
+    final rightSource = plan.rightSource;
+    final rightRow = plan.rightRow;
     // a merged key takes this table's row, or else the other's
     var keySource = leftSource;
     var keyRow = leftRow;
     if (gatherers.values.any((entry) => entry.$2)) {
       keySource = Int32List.fromList(leftSource);
       keyRow = Int32List.fromList(leftRow);
-      final leftChunks = left.chunks.length;
+      final leftChunks = _chunks.length;
       for (var i = 0; i < total; i++) {
         if (leftSource[i] >= 0 || rightSource[i] < 0) continue;
         keySource[i] = leftChunks + rightSource[i];
@@ -330,6 +344,138 @@ extension on DataFrame {
     }
     return frame;
   }
+}
+
+/// Plans a join where each key appears at most once in the other table:
+/// one pass into arrays sized for the largest result, then trimmed.
+@pragma('vm:unsafe:no-bounds-checks')
+_JoinPlan _planUnique(
+    _ChunkIds left,
+    _ChunkIds right,
+    Int32List starts,
+    Int32List matchChunk,
+    Int32List matchRow,
+    int known,
+    Keep keep,
+    int capacity) {
+  final onlyMatches = keep == Keep.onlyMatches;
+  final everyKey = keep == Keep.everyKey;
+  // the match of each key id, or -1
+  final matchOf = Int32List(known);
+  for (var id = 0; id < known; id++) {
+    matchOf[id] = starts[id + 1] > starts[id] ? starts[id] : -1;
+  }
+  final seen = everyKey ? Bitset(known) : null;
+  final plan = _JoinPlan(capacity);
+  final leftSource = plan.leftSource;
+  final leftRow = plan.leftRow;
+  final rightSource = plan.rightSource;
+  final rightRow = plan.rightRow;
+  var at = 0;
+  for (var c = 0; c < left.ids.length; c++) {
+    final ids = left.ids[c];
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id == _ChunkIds.deleted) continue;
+      final match = id >= 0 && id < known ? matchOf[id] : -1;
+      if (match < 0) {
+        if (onlyMatches) continue;
+        leftSource[at] = c;
+        leftRow[at] = row;
+        rightSource[at++] = -1;
+        continue;
+      }
+      seen?.set(id);
+      leftSource[at] = c;
+      leftRow[at] = row;
+      rightSource[at] = matchChunk[match];
+      rightRow[at++] = matchRow[match];
+    }
+  }
+  if (seen != null) {
+    for (var c = 0; c < right.ids.length; c++) {
+      final ids = right.ids[c];
+      for (var row = 0; row < ids.length; row++) {
+        final id = ids[row];
+        if (id == _ChunkIds.deleted || id >= 0 && seen[id]) continue;
+        leftSource[at] = -1;
+        rightSource[at] = c;
+        rightRow[at++] = row;
+      }
+    }
+  }
+  return plan.trimmed(at);
+}
+
+/// Plans a join where keys may repeat in the other table: count the
+/// result first, then fill it.
+_JoinPlan _planMany(_ChunkIds left, _ChunkIds right, Int32List starts,
+    Int32List matchChunk, Int32List matchRow, int known, Keep keep) {
+  final everyKey = keep == Keep.everyKey;
+  // count first, so the plan fills fixed typed arrays
+  final onlyMatches = keep == Keep.onlyMatches;
+  final seen = everyKey ? Bitset(known) : null;
+  var total = 0;
+  for (final ids in left.ids) {
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id == _ChunkIds.deleted) continue;
+      final matches = id >= 0 && id < known ? starts[id + 1] - starts[id] : 0;
+      if (matches > 0) {
+        total += matches;
+        seen?.set(id);
+      } else if (!onlyMatches) {
+        total++;
+      }
+    }
+  }
+  if (seen != null) {
+    for (final ids in right.ids) {
+      for (final id in ids) {
+        if (id == _ChunkIds.missing || id >= 0 && !seen[id]) total++;
+      }
+    }
+  }
+
+  // where every output row comes from, as (chunk, row) on each side
+  final plan = _JoinPlan(total);
+  var at = 0;
+  for (var c = 0; c < left.ids.length; c++) {
+    final ids = left.ids[c];
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id == _ChunkIds.deleted) continue;
+      final start = id >= 0 && id < known ? starts[id] : 0;
+      final end = id >= 0 && id < known ? starts[id + 1] : 0;
+      if (start == end) {
+        if (onlyMatches) continue;
+        plan.leftSource[at] = c;
+        plan.leftRow[at] = row;
+        plan.rightSource[at++] = -1;
+        continue;
+      }
+      for (var match = start; match < end; match++) {
+        plan.leftSource[at] = c;
+        plan.leftRow[at] = row;
+        plan.rightSource[at] = matchChunk[match];
+        plan.rightRow[at++] = matchRow[match];
+      }
+    }
+  }
+  if (seen != null) {
+    for (var c = 0; c < right.ids.length; c++) {
+      final ids = right.ids[c];
+      for (var row = 0; row < ids.length; row++) {
+        final id = ids[row];
+        if (id == _ChunkIds.deleted || id >= 0 && seen[id]) continue;
+        plan.leftSource[at] = -1;
+        plan.rightSource[at] = c;
+        plan.rightRow[at++] = row;
+      }
+    }
+  }
+
+  return plan;
 }
 
 /// Matching keys against another table, for [DataFrame.filter].
@@ -391,10 +537,198 @@ final class _FoundCondition extends Condition {
   }
 }
 
+/// Gives every distinct key, or combination of keys, a dense id in
+/// first-seen order, shared across every chunk it encodes.
+abstract interface class _RowEncoder {
+  /// The number of ids handed out so far.
+  int get groupCount;
+
+  /// The id of every row of [chunk] read through [keys]; -1 for deleted
+  /// rows.
+  Int32List encodeWith(
+      List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted);
+}
+
+/// The encoder for [keys]: one key goes through its typed key encoder,
+/// several through one hash of the whole row.
+_RowEncoder _rowEncoder(List<Expr<Object?>> keys) =>
+    keys.length == 1 ? _GroupEncoder(keys) : _RowTable();
+
+/// Ids for whole rows, found by tiered equality: each row is hashed with
+/// one typed pass per column, the hash picks a slot, and only rows whose
+/// hashes are equal are compared column by column. Two missing values are
+/// equal.
+final class _RowTable implements _RowEncoder {
+  // the key series of every chunk encoded so far
+  final List<List<Series<Object?>>> _chunks = [];
+
+  // per id: where its first row lives, and its hash
+  Int32List _firstChunk = Int32List(1024);
+  Int32List _firstRow = Int32List(1024);
+  Int64List _hashOf = Int64List(1024);
+
+  Int32List _slots = Int32List(1 << 12)..fillRange(0, 1 << 12, -1);
+  int _count = 0;
+
+  @override
+  int get groupCount => _count;
+
+  @override
+  @pragma('vm:unsafe:no-bounds-checks')
+  Int32List encodeWith(
+      List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted) {
+    final series = [for (final key in keys) key._series(chunk)];
+    final c = _chunks.length;
+    _chunks.add(series);
+    final hashes = _rowHashes(series, chunk.length);
+    final ids = Int32List(chunk.length);
+    for (var row = 0; row < ids.length; row++) {
+      if (deleted != null && deleted[row]) {
+        ids[row] = -1;
+        continue;
+      }
+      final hash = hashes[row];
+      final mask = _slots.length - 1;
+      var slot = hash & mask;
+      while (true) {
+        final id = _slots[slot];
+        if (id < 0) {
+          ids[row] = _slots[slot] = _add(c, row, hash);
+          if (_count * 2 > _slots.length) _grow();
+          break;
+        }
+        // tier two: equal hashes; tier three: equal values
+        if (_hashOf[id] == hash && _sameRow(c, row, id)) {
+          ids[row] = id;
+          break;
+        }
+        slot = (slot + 1) & mask;
+      }
+    }
+    return ids;
+  }
+
+  int _add(int chunk, int row, int hash) {
+    if (_count == _hashOf.length) {
+      final size = _count * 2;
+      _firstChunk = Int32List(size)..setRange(0, _count, _firstChunk);
+      _firstRow = Int32List(size)..setRange(0, _count, _firstRow);
+      _hashOf = Int64List(size)..setRange(0, _count, _hashOf);
+    }
+    _firstChunk[_count] = chunk;
+    _firstRow[_count] = row;
+    _hashOf[_count] = hash;
+    return _count++;
+  }
+
+  void _grow() {
+    final size = _slots.length * 2;
+    final mask = size - 1;
+    final slots = Int32List(size)..fillRange(0, size, -1);
+    for (var id = 0; id < _count; id++) {
+      var slot = _hashOf[id] & mask;
+      while (slots[slot] >= 0) {
+        slot = (slot + 1) & mask;
+      }
+      slots[slot] = id;
+    }
+    _slots = slots;
+  }
+
+  /// Whether [row] of chunk [c] equals the first row of [id], column by
+  /// column, with the same equality as the key encoders: `-0.0` equals
+  /// `0.0`, every NaN is equal, and two missing values are equal.
+  bool _sameRow(int c, int row, int id) {
+    final a = _chunks[c];
+    final b = _chunks[_firstChunk[id]];
+    final other = _firstRow[id];
+    for (var k = 0; k < a.length; k++) {
+      final x = a[k];
+      final y = b[k];
+      final xNull = x.isNull(row);
+      final yNull = y.isNull(other);
+      if (xNull || yNull) {
+        if (xNull != yNull) return false;
+        continue;
+      }
+      final bool same;
+      if (x is IntSeries && y is IntSeries) {
+        same = x[row] == y[other];
+      } else if (x is LongSeries && y is LongSeries) {
+        same = x[row] == y[other];
+      } else if (x is FloatSeries && y is FloatSeries) {
+        same = _KeyCodec.ofDouble(x[row]) == _KeyCodec.ofDouble(y[other]);
+      } else if (x is DoubleSeries && y is DoubleSeries) {
+        same = _KeyCodec.ofDouble(x[row]) == _KeyCodec.ofDouble(y[other]);
+      } else if (x is StringSeries && y is StringSeries) {
+        same = _compareBytes(
+                x.text.bytes,
+                x.text.offsets[row],
+                x.text.offsets[row + 1],
+                y.text.bytes,
+                y.text.offsets[other],
+                y.text.offsets[other + 1]) ==
+            0;
+      } else {
+        same = x.valueAt(row) == y.valueAt(other);
+      }
+      if (!same) return false;
+    }
+    return true;
+  }
+}
+
+const int _nullHash = 0x5bd1e9955bd1e995;
+
+/// One 64-bit hash per row over every series, mixed column by column with
+/// a typed pass each; missing values mix in a marker of their own.
+@pragma('vm:unsafe:no-bounds-checks')
+Int64List _rowHashes(List<Series<Object?>> series, int length) {
+  final hashes = Int64List(length);
+  for (final values in series) {
+    if (values is StringSeries) {
+      // text hashes every byte, not just the sort-key prefix
+      final bytes = values.text.bytes;
+      final offsets = values.text.offsets;
+      for (var row = 0; row < length; row++) {
+        var h = 0xcbf29ce484222325;
+        for (var b = offsets[row]; b < offsets[row + 1]; b++) {
+          h = (h ^ bytes[b]) * 0x100000001b3;
+        }
+        hashes[row] = _mixHash(hashes[row], h);
+      }
+    } else {
+      // numbers and flags as order keys: equal values, -0.0 and 0.0, and
+      // every NaN share one key
+      final keys = _chunkKeys(values);
+      for (var row = 0; row < length; row++) {
+        hashes[row] = _mixHash(hashes[row], keys[row]);
+      }
+    }
+    final nulls = values.nulls;
+    if (nulls != null) {
+      for (final row in nulls.toIndices()) {
+        hashes[row] = _mixHash(hashes[row], _nullHash);
+      }
+    }
+  }
+  for (var row = 0; row < length; row++) {
+    var h = hashes[row];
+    h ^= h >>> 33;
+    h *= 0xff51afd7ed558ccd;
+    h ^= h >>> 33;
+    hashes[row] = h;
+  }
+  return hashes;
+}
+
+@pragma('vm:prefer-inline')
+int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
+
 /// The key id of every live row of [frame], read through [keys]; rows
 /// whose keys are missing share ids like any other value.
 (_RowSet, Int32List) _rowIds(
-    DataFrame frame, List<Expr<Object?>> keys, _GroupEncoder encoder) {
+    DataFrame frame, List<Expr<Object?>> keys, _RowEncoder encoder) {
   final rows = _RowSet.live(frame);
   final ids = Int32List(rows.length);
   var at = 0;
@@ -437,7 +771,7 @@ extension on DataFrame {
     _flushPending();
     other._flushPending();
     final keys = [..._schema];
-    final encoder = _GroupEncoder(keys);
+    final encoder = _rowEncoder(keys);
     final (rows, ids) = _rowIds(this, keys, encoder);
     final known = encoder.groupCount;
     final (_, otherIds) = _rowIds(other, keys, encoder);
@@ -467,7 +801,7 @@ extension SetLogic on DataFrame {
       key._validate(_schema);
     }
     _flushPending();
-    final encoder = _GroupEncoder(keys);
+    final encoder = _rowEncoder(keys);
     final (rows, ids) = _rowIds(this, keys, encoder);
     return _firstRows(rows, ids, encoder.groupCount, (_) => true);
   }

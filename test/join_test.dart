@@ -330,6 +330,42 @@ void main() {
       }
     });
 
+    test('whole rows compare with key equality in every tier', () {
+      final d = Column.doubles('d').nullable;
+      final day = Column.dates('day');
+      final note = Column.strings('note');
+      final frame = DataFrame.of([
+        d.of([0.0, -0.0, double.nan, double.nan, null, null, 1.5, 1.5]),
+        day.of([
+          for (var i = 0; i < 8; i++) DateTime(2024, 1, i < 6 ? 1 : 2),
+        ]),
+        // a shared 8-byte prefix forces the full text comparison
+        note.of([
+          'prefix-a',
+          'prefix-a',
+          'longer prefix one',
+          'longer prefix one',
+          '',
+          '',
+          'longer prefix two',
+          'longer prefix one'
+        ]),
+      ]);
+      final rows = frame.distinct();
+      expect(rows.length, equals(5));
+      expect(
+          rows.values(note),
+          equals([
+            'prefix-a',
+            'longer prefix one',
+            '',
+            'longer prefix two',
+            'longer prefix one'
+          ]));
+      expect(frame.intersection(rows).length, equals(5));
+      expect(frame.difference(rows).length, equals(0));
+    });
+
     test('results are ordinary frames and mismatched tables are rejected', () {
       final left = tableOf([(1, 'a'), (1, 'a'), (2, 'b')]);
       final distinct = left.distinct();

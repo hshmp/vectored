@@ -282,32 +282,49 @@ class TextSeries {
 
   /// Builds a series whose row `i` is row `rowOf[i]` of
   /// `sources[sourceOf[i]]`, copying raw bytes in any order.
+  // indexes come from a row plan built over these same sources
+  @pragma('vm:unsafe:no-bounds-checks')
   static TextSeries gatherRows(String name, List<TextSeries> sources,
       Int32List sourceOf, Int32List rowOf) {
     final count = sourceOf.length;
     var byteCount = 0;
     for (var i = 0; i < count; i++) {
-      if (sourceOf[i] < 0) continue;
-      byteCount += sources[sourceOf[i]].byteLength(rowOf[i]);
+      final source = sourceOf[i];
+      if (source < 0) continue;
+      final offsets = sources[source]._offsets;
+      byteCount += offsets[rowOf[i] + 1] - offsets[rowOf[i]];
     }
     final bytes = Uint8List(byteCount);
-    final offsets = Int32List(count + 1);
+    final out = Int32List(count + 1);
     var at = 0;
-    for (var i = 0; i < count; i++) {
+    var i = 0;
+    while (i < count) {
+      final sourceIndex = sourceOf[i];
       // a negative source is a row with no value: empty text
-      if (sourceOf[i] < 0) {
-        offsets[i] = at;
+      if (sourceIndex < 0) {
+        out[i++] = at;
         continue;
       }
-      final source = sources[sourceOf[i]];
-      final start = source._offsets[rowOf[i]];
-      final end = source._offsets[rowOf[i] + 1];
-      offsets[i] = at;
-      bytes.setRange(at, at + end - start, source._bytes, start);
-      at += end - start;
+      final source = sources[sourceIndex];
+      final from = source._bytes;
+      final offsets = source._offsets;
+      do {
+        final start = offsets[rowOf[i]];
+        final end = offsets[rowOf[i] + 1];
+        out[i++] = at;
+        // short text copies faster byte by byte than through setRange
+        if (end - start <= 16) {
+          for (var b = start; b < end; b++) {
+            bytes[at++] = from[b];
+          }
+        } else {
+          bytes.setRange(at, at + end - start, from, start);
+          at += end - start;
+        }
+      } while (i < count && sourceOf[i] == sourceIndex);
     }
-    offsets[count] = at;
-    return TextSeries._(name, bytes, offsets);
+    out[count] = at;
+    return TextSeries._(name, bytes, out);
   }
 
   /// Returns a new series containing the rows at [indices].

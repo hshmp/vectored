@@ -378,7 +378,7 @@ final class _MonoidAccumulator extends _Accumulator {
 /// One key: its dense value ids are the group ids. Several keys: ids fold
 /// left to right, `(id0, id1)` packed into one int and looked up in a pair
 /// table, so no per-row key object is ever allocated.
-final class _GroupEncoder {
+final class _GroupEncoder implements _RowEncoder {
   final List<Expr<Object?>> _keys;
   final List<_KeyEncoder> _encoders;
   final List<_IntIdTable> _pairs;
@@ -391,12 +391,15 @@ final class _GroupEncoder {
         _pairs = [for (var k = 1; k < _keys.length; k++) _IntIdTable()],
         _groupParts = [for (final _ in _keys) <int>[]];
 
+  @override
   int get groupCount =>
       _pairs.isEmpty ? _encoders.first.count : _pairs.last.count;
 
   /// Returns the group id of every row of [chunk]; -1 for deleted rows.
   Int32List encode(_FrameSegment chunk, Bitset? deleted) =>
       encodeWith(_keys, chunk, deleted);
+
+  @override
 
   /// Like [encode], reading the key values through [keys] instead, so a
   /// second frame shares these ids: equal keys get equal ids.
@@ -529,6 +532,7 @@ final class _WholeKeyEncoder extends _KeyEncoder {
   }
 
   // one loop per concrete array type, so reads compile to direct loads
+  @pragma('vm:unsafe:no-bounds-checks')
   void _encodeInts(Int32List data, int offset, Int32List ids, Bitset? skip,
       Bitset? deleted) {
     if (!_sized && ids.isNotEmpty) _chooseDirect(data, offset, ids.length);
@@ -539,6 +543,7 @@ final class _WholeKeyEncoder extends _KeyEncoder {
     }
   }
 
+  @pragma('vm:unsafe:no-bounds-checks')
   void _encodeLongs(Int64List data, int offset, Int32List ids, Bitset? skip,
       Bitset? deleted) {
     if (!_sized && ids.isNotEmpty) _chooseDirect(data, offset, ids.length);

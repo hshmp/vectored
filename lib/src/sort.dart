@@ -706,13 +706,26 @@ final class _IntGatherer extends _Gatherer {
         _offsets = Int32List.fromList(
             [for (final s in sources) (s as IntSeries).tensor.offset]);
 
+  // indexes come from a row plan built over these same sources
   @override
+  @pragma('vm:unsafe:no-bounds-checks')
   Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
-    final out = Int32List(sourceOf.length);
-    for (var i = 0; i < out.length; i++) {
+    final count = sourceOf.length;
+    final out = Int32List(count);
+    var i = 0;
+    while (i < count) {
       final source = sourceOf[i];
-      if (source < 0) continue;
-      out[i] = _data[source][_offsets[source] + rowOf[i]];
+      if (source < 0) {
+        i++;
+        continue;
+      }
+      // copy a run of rows from one source with its array hoisted
+      final data = _data[source];
+      final offset = _offsets[source];
+      do {
+        out[i] = data[offset + rowOf[i]];
+        i++;
+      } while (i < count && sourceOf[i] == source);
     }
     return IntSeries(name, IntTensor.wrap(out),
         nulls: _gatherNulls(sourceOf, rowOf));
@@ -728,13 +741,26 @@ final class _LongGatherer extends _Gatherer {
         _offsets = Int32List.fromList(
             [for (final s in sources) (s as LongSeries).tensor.offset]);
 
+  // indexes come from a row plan built over these same sources
   @override
+  @pragma('vm:unsafe:no-bounds-checks')
   Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
-    final out = Int64List(sourceOf.length);
-    for (var i = 0; i < out.length; i++) {
+    final count = sourceOf.length;
+    final out = Int64List(count);
+    var i = 0;
+    while (i < count) {
       final source = sourceOf[i];
-      if (source < 0) continue;
-      out[i] = _data[source][_offsets[source] + rowOf[i]];
+      if (source < 0) {
+        i++;
+        continue;
+      }
+      // copy a run of rows from one source with its array hoisted
+      final data = _data[source];
+      final offset = _offsets[source];
+      do {
+        out[i] = data[offset + rowOf[i]];
+        i++;
+      } while (i < count && sourceOf[i] == source);
     }
     return LongSeries(name, LongTensor.wrap(out),
         nulls: _gatherNulls(sourceOf, rowOf));
@@ -750,13 +776,26 @@ final class _FloatGatherer extends _Gatherer {
         _offsets = Int32List.fromList(
             [for (final s in sources) (s as FloatSeries).tensor.offset]);
 
+  // indexes come from a row plan built over these same sources
   @override
+  @pragma('vm:unsafe:no-bounds-checks')
   Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
-    final out = Float32List(sourceOf.length);
-    for (var i = 0; i < out.length; i++) {
+    final count = sourceOf.length;
+    final out = Float32List(count);
+    var i = 0;
+    while (i < count) {
       final source = sourceOf[i];
-      if (source < 0) continue;
-      out[i] = _data[source][_offsets[source] + rowOf[i]];
+      if (source < 0) {
+        i++;
+        continue;
+      }
+      // copy a run of rows from one source with its array hoisted
+      final data = _data[source];
+      final offset = _offsets[source];
+      do {
+        out[i] = data[offset + rowOf[i]];
+        i++;
+      } while (i < count && sourceOf[i] == source);
     }
     return FloatSeries(name, FloatTensor.wrap(out),
         nulls: _gatherNulls(sourceOf, rowOf));
@@ -772,13 +811,26 @@ final class _DoubleGatherer extends _Gatherer {
         _offsets = Int32List.fromList(
             [for (final s in sources) (s as DoubleSeries).tensor.offset]);
 
+  // indexes come from a row plan built over these same sources
   @override
+  @pragma('vm:unsafe:no-bounds-checks')
   Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
-    final out = Float64List(sourceOf.length);
-    for (var i = 0; i < out.length; i++) {
+    final count = sourceOf.length;
+    final out = Float64List(count);
+    var i = 0;
+    while (i < count) {
       final source = sourceOf[i];
-      if (source < 0) continue;
-      out[i] = _data[source][_offsets[source] + rowOf[i]];
+      if (source < 0) {
+        i++;
+        continue;
+      }
+      // copy a run of rows from one source with its array hoisted
+      final data = _data[source];
+      final offset = _offsets[source];
+      do {
+        out[i] = data[offset + rowOf[i]];
+        i++;
+      } while (i < count && sourceOf[i] == source);
     }
     return DoubleSeries(name, DoubleTensor.wrap(out),
         nulls: _gatherNulls(sourceOf, rowOf));
