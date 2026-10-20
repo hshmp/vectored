@@ -395,6 +395,13 @@ final class _GroupEncoder implements _RowEncoder {
   int get groupCount =>
       _pairs.isEmpty ? _encoders.first.count : _pairs.last.count;
 
+  /// Looks keys up from now on without adding new ones, which then get
+  /// [_KeyEncoder.absent]. Only one key can be frozen: several keys
+  /// combine their ids, which needs every key to have one.
+  void freeze() {
+    if (_encoders.length == 1) _encoders.single.frozen = true;
+  }
+
   /// Returns the group id of every row of [chunk]; -1 for deleted rows.
   Int32List encode(_FrameSegment chunk, Bitset? deleted) =>
       encodeWith(_keys, chunk, deleted);
@@ -456,6 +463,14 @@ final class _GroupEncoder implements _RowEncoder {
 sealed class _KeyEncoder {
   int _nullId = -1;
   int count = 0;
+
+  /// The id of a key not seen before, once [frozen].
+  static const int absent = -3;
+
+  /// Whether new keys are only looked up, not added: a join that has
+  /// read the other table's keys needs no ids for keys that can't match,
+  /// and leaving them out keeps the table small.
+  bool frozen = false;
 
   _KeyEncoder();
 
@@ -725,56 +740,87 @@ final class _DecimalKeyEncoder extends _KeyEncoder {
   List<Object?> values() => _values;
 }
 
-/// Text keys, hashed and compared as raw UTF-8 bytes; each distinct key is
-/// decoded once, when the result is built.
+/// Text keys, matched by tiered equality on their raw UTF-8 bytes; text
+/// is never decoded.
+///
+/// A 64-bit hash read four bytes at a time picks a slot. Each slot keeps
+/// the key's 32-bit hash beside its key number, so other keys are ruled
+/// out without touching them; then the length, and only then the bytes,
+/// compared four at a time. Every array is a compact typed list, so a
+/// table of many keys stays small enough for the CPU's caches.
 final class _TextKeyEncoder extends _KeyEncoder {
+  // every distinct key's bytes, back to back
   Uint8List _arena = Uint8List(1 << 12);
+  late ByteData _arenaData = _arena.buffer.asByteData();
   int _arenaLength = 0;
-  final List<int> _starts = [];
-  final List<int> _ends = [];
-  final List<int> _ids = [];
 
+  // per key: where its bytes start, how long they are, and its id
+  Int32List _keyStart = Int32List(1 << 10);
+  Int32List _keyLength = Int32List(1 << 10);
+  Int32List _keyId = Int32List(1 << 10);
+  int _keys = 0;
+
+  // open addressing: key number per slot, and that key's hash
   Int32List _slots = Int32List(1 << 10)..fillRange(0, 1 << 10, -1);
-  Uint32List _slotHashes = Uint32List(1 << 10);
+  Int32List _slotHashes = Int32List(1 << 10);
 
   @override
   void _encodeValues(
       Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted) {
     final text = (series as StringSeries).text;
     final bytes = text.bytes;
+    final data =
+        bytes.buffer.asByteData(bytes.offsetInBytes, bytes.lengthInBytes);
     final offsets = text.offsets;
     for (var row = 0; row < ids.length; row++) {
       if (skip != null && skip[row]) {
         ids[row] = _skipped(deleted, row);
         continue;
       }
-      ids[row] = _idOf(bytes, offsets[row], offsets[row + 1]);
+      ids[row] = _idOf(bytes, data, offsets[row], offsets[row + 1]);
     }
   }
 
-  int _idOf(Uint8List bytes, int start, int end) {
-    // fnv-1a over the raw bytes
-    var hash = 0x811c9dc5;
-    for (var i = start; i < end; i++) {
-      hash = ((hash ^ bytes[i]) * 0x01000193) & 0xFFFFFFFF;
-    }
+  @pragma('vm:unsafe:no-bounds-checks')
+  int _idOf(Uint8List bytes, ByteData data, int start, int end) {
+    final hash = _hashText(bytes, data, start, end) & 0x7fffffff;
+    final length = end - start;
     final mask = _slots.length - 1;
     var slot = hash & mask;
     while (true) {
       final key = _slots[slot];
-      if (key < 0) return _insert(slot, hash, bytes, start, end);
-      if (_slotHashes[slot] == hash && _sameBytes(key, bytes, start, end)) {
-        return _ids[key];
+      if (key < 0) {
+        return frozen
+            ? _KeyEncoder.absent
+            : _insert(slot, hash, bytes, start, end);
+      }
+      // tier two: the hash; tier three: the length, then the bytes
+      if (_slotHashes[slot] == hash &&
+          _keyLength[key] == length &&
+          _sameBytes(_keyStart[key], bytes, data, start, end)) {
+        return _keyId[key];
       }
       slot = (slot + 1) & mask;
     }
   }
 
-  bool _sameBytes(int key, Uint8List bytes, int start, int end) {
-    final keyStart = _starts[key];
-    if (_ends[key] - keyStart != end - start) return false;
-    for (var i = 0; i < end - start; i++) {
-      if (_arena[keyStart + i] != bytes[start + i]) return false;
+  /// Whether the arena bytes at [keyStart] equal [start] to [end] of
+  /// [bytes], whose lengths are already known to match.
+  @pragma('vm:unsafe:no-bounds-checks')
+  bool _sameBytes(
+      int keyStart, Uint8List bytes, ByteData data, int start, int end) {
+    var at = start;
+    var key = keyStart;
+    while (at + 4 <= end) {
+      if (data.getUint32(at, Endian.little) !=
+          _arenaData.getUint32(key, Endian.little)) {
+        return false;
+      }
+      at += 4;
+      key += 4;
+    }
+    while (at < end) {
+      if (bytes[at++] != _arena[key++]) return false;
     }
     return true;
   }
@@ -787,18 +833,23 @@ final class _TextKeyEncoder extends _KeyEncoder {
         size *= 2;
       }
       _arena = Uint8List(size)..setRange(0, _arenaLength, _arena);
+      _arenaData = _arena.buffer.asByteData();
     }
     _arena.setRange(_arenaLength, _arenaLength + length, bytes, start);
-    _starts.add(_arenaLength);
-    _ends.add(_arenaLength + length);
+    if (_keys == _keyStart.length) {
+      final size = _keys * 2;
+      _keyStart = Int32List(size)..setRange(0, _keys, _keyStart);
+      _keyLength = Int32List(size)..setRange(0, _keys, _keyLength);
+      _keyId = Int32List(size)..setRange(0, _keys, _keyId);
+    }
+    final key = _keys++;
+    _keyStart[key] = _arenaLength;
+    _keyLength[key] = length;
     _arenaLength += length;
-
-    final key = _ids.length;
-    final id = count++;
-    _ids.add(id);
+    final id = _keyId[key] = count++;
     _slots[slot] = key;
     _slotHashes[slot] = hash;
-    if (_ids.length * 2 > _slots.length) _grow();
+    if (_keys * 2 > _slots.length) _grow();
     return id;
   }
 
@@ -807,7 +858,7 @@ final class _TextKeyEncoder extends _KeyEncoder {
     final oldHashes = _slotHashes;
     final size = oldSlots.length * 2;
     _slots = Int32List(size)..fillRange(0, size, -1);
-    _slotHashes = Uint32List(size);
+    _slotHashes = Int32List(size);
     final mask = size - 1;
     for (var i = 0; i < oldSlots.length; i++) {
       final key = oldSlots[i];
@@ -827,12 +878,38 @@ final class _TextKeyEncoder extends _KeyEncoder {
   @override
   List<Object?> values() {
     final values = List<String?>.filled(count, null);
-    for (var key = 0; key < _ids.length; key++) {
-      values[_ids[key]] =
-          utf8.decode(Uint8List.sublistView(_arena, _starts[key], _ends[key]));
+    for (var key = 0; key < _keys; key++) {
+      final start = _keyStart[key];
+      values[_keyId[key]] = utf8.decode(
+          Uint8List.sublistView(_arena, start, start + _keyLength[key]));
     }
     return values;
   }
+}
+
+/// A 64-bit hash of the UTF-8 bytes from [start] to [end], read four bytes
+/// at a time through [data], a view of [bytes].
+///
+/// Equal text always hashes equal; the mixing spreads every input bit, so
+/// keys that differ by one character land in unrelated slots.
+@pragma('vm:unsafe:no-bounds-checks')
+int _hashText(Uint8List bytes, ByteData data, int start, int end) {
+  var h = (end - start) * 0x9e3779b97f4a7c15;
+  var at = start;
+  while (at + 4 <= end) {
+    h = (h ^ data.getUint32(at, Endian.little)) * 0xff51afd7ed558ccd;
+    h ^= h >>> 29;
+    at += 4;
+  }
+  var tail = 0;
+  var shift = 0;
+  while (at < end) {
+    tail |= bytes[at++] << shift;
+    shift += 8;
+  }
+  h = (h ^ tail) * 0xc4ceb9fe1a85ec53;
+  h ^= h >>> 32;
+  return h;
 }
 
 /// Boolean keys: at most three groups, false, true and null.

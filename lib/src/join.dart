@@ -218,6 +218,8 @@ extension on DataFrame {
     final encoder = _GroupEncoder(on);
     final right = _ChunkIds.of(other, otherOn, encoder);
     final known = encoder.groupCount;
+    // our keys only need looking up: a key the other table lacks can't match
+    encoder.freeze();
     final left = _ChunkIds.of(this, on, encoder);
 
     // the other table's matches per key id, as (chunk, row), in row order
@@ -514,6 +516,7 @@ final class _FoundCondition extends Condition {
     _encoder = _GroupEncoder([key]);
     final rows = _KeyedRows.of(other, [otherKey], _encoder);
     _known = _encoder.groupCount;
+    _encoder.freeze();
     _present = Bitset(_known);
     for (final id in rows.ids) {
       if (id >= 0) _present.set(id);
@@ -689,13 +692,12 @@ Int64List _rowHashes(List<Series<Object?>> series, int length) {
     if (values is StringSeries) {
       // text hashes every byte, not just the sort-key prefix
       final bytes = values.text.bytes;
+      final data =
+          bytes.buffer.asByteData(bytes.offsetInBytes, bytes.lengthInBytes);
       final offsets = values.text.offsets;
       for (var row = 0; row < length; row++) {
-        var h = 0xcbf29ce484222325;
-        for (var b = offsets[row]; b < offsets[row + 1]; b++) {
-          h = (h ^ bytes[b]) * 0x100000001b3;
-        }
-        hashes[row] = _mixHash(hashes[row], h);
+        hashes[row] = _mixHash(hashes[row],
+            _hashText(bytes, data, offsets[row], offsets[row + 1]));
       }
     } else {
       // numbers and flags as order keys: equal values, -0.0 and 0.0, and
