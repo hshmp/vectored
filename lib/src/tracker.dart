@@ -91,6 +91,7 @@ final class _ColumnTracking {
   void chunksChanged() {
     for (final tracker in _trackers) {
       if (tracker is _ChunkTracker) tracker.stale = true;
+      if (tracker is _ExtremeTracker) tracker.chunksChanged();
     }
   }
 
@@ -245,7 +246,10 @@ final class _GroupTracker extends _Tracker {
 /// Any [Monoid]: keeps one partial result per chunk.
 ///
 /// A delete refolds only its chunk; the answer joins the partials in chunk
-/// order, so non-commutative monoids stay correct.
+/// order, so non-commutative monoids stay correct. For a [Selective]
+/// monoid, a delete of a value no partial picked does nothing at all, and
+/// one that a chunk picked refolds that chunk without rejoining the total
+/// unless the total picked it too.
 final class _ChunkTracker extends _Tracker {
   final Monoid<Object?, Object?, Object?> monoid;
   final Map<int, Object?> _partials = {};
@@ -270,6 +274,16 @@ final class _ChunkTracker extends _Tracker {
   void remove(Object value, _FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
     if (stale) return;
+    if (monoid is Selective<Object?, Object?, Object?>) {
+      // a picked partial only changes when its picked value goes
+      final state = monoid.lift(value);
+      if (state != _partials[chunk.id]) return;
+      if (_totalValid && state != _total) {
+        _partials[chunk.id] = _foldSeries(
+            monoid, source._series(chunk), frame._deleted[chunk.id]);
+        return;
+      }
+    }
     _partials[chunk.id] =
         _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
     _totalValid = false;
@@ -310,48 +324,30 @@ final class _ChunkTracker extends _Tracker {
   _Tracker merge(_Tracker other) => _ChunkTracker(monoid)..stale = true;
 }
 
-/// Built-in min and max of a numeric column.
+/// Built-in min and max of a numeric column, from one range per chunk.
 ///
-/// Starts with just the two extremes, so building and appending pay only
-/// two comparisons per value. The first delete that removes the current
-/// min or max recounts once with value frequencies, after which every
-/// delete stays cheap. This is how an idempotent [CommMonoid] like min or
-/// max gets cheap deletes: counting copies makes it invertible.
+/// Each chunk keeps the smallest and largest of its live values, found
+/// with one typed loop; the answer is the extremes of those ranges. Min
+/// and max are [Selective], so a delete only does work when it removes a
+/// chunk's own min or max: that chunk alone is rescanned, and the overall
+/// answer is rejoined from the chunk ranges, once, on the next read.
 final class _ExtremeTracker extends _Tracker {
-  SplayTreeMap<num, int>? _frequencies;
-  int _count = 0;
+  // chunk id -> (min, max) of its live values; absent for chunks with none.
+  // null until needed, or after chunks were reorganised.
+  Map<int, (num, num)>? _ranges = {};
+
+  // the overall answer, while [_valid]
   num? _minimum;
   num? _maximum;
+  bool _valid = true;
 
   @override
   void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (broken) return;
     final series = source._series(chunk);
-    if (_frequencies == null) {
-      _addTyped(series, deleted);
-      return;
-    }
-    for (var row = 0; row < series.length; row++) {
-      if (deleted != null && deleted[row]) continue;
-      final value = series.valueAt(row);
-      if (value == null) continue;
-      if (value is double && !value.isFinite) {
-        broken = true;
-        return;
-      }
-      _add(value as num);
-    }
-  }
-
-  /// Folds a chunk in with one typed loop, while no frequencies are kept.
-  void _addTyped(Series<Object?> series, Bitset? deleted) {
-    final nulls = series.nulls;
-    final skip =
-        nulls == null ? deleted : (deleted == null ? nulls : (nulls | deleted));
-    final values = skip == null ? series.length : series.length - skip.count;
-    if (values == 0) return;
     if (series is FloatSeries || series is DoubleSeries) {
-      // a non-finite decimal can't be undone reliably; scan instead
+      // NaN orders differently in typed loops and in compareTo; scan instead
+      final skip = _rowsLeftOut(series, deleted);
       final data = _decimalValues(series);
       for (var row = 0; row < data.length; row++) {
         if (skip != null && skip[row]) continue;
@@ -362,103 +358,78 @@ final class _ExtremeTracker extends _Tracker {
       }
     }
     final (low, high) = _typedExtremes(series, deleted);
-    if (_count == 0 || low! < _minimum!) _minimum = low;
-    if (_count == 0 || high! > _maximum!) _maximum = high;
-    _count += values;
+    if (low == null) return;
+    _ranges?[chunk.id] = (low, high!);
+    if (!_valid) return;
+    if (_minimum == null || low < _minimum!) _minimum = low;
+    if (_maximum == null || high! > _maximum!) _maximum = high;
   }
-
-  void _add(num value) {
-    if (_count == 0 || value < _minimum!) _minimum = value;
-    if (_count == 0 || value > _maximum!) _maximum = value;
-    _count++;
-    _frequencies?.update(value, (frequency) => frequency + 1,
-        ifAbsent: () => 1);
-  }
-
-  // extremes lost so far; past [_rescanLimit], frequencies take over
-  int _rescans = 0;
-  static const int _rescanLimit = 4;
 
   @override
   void remove(Object value, _FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
     if (broken) return;
     final number = value as num;
-    _count--;
-    final frequencies = _frequencies;
-    if (frequencies == null) {
-      if (number != _minimum && number != _maximum) return;
-      // an extreme left: a typed rescan is cheap, but if it keeps
-      // happening, sorted frequencies make each later delete O(log n)
-      if (++_rescans > _rescanLimit) {
-        _rebuild(frame, source);
-      } else {
-        _rescan(frame, source);
+    final ranges = _ranges;
+    if (ranges != null) {
+      final range = ranges[chunk.id];
+      if (range == null) {
+        // ranges no longer match the chunks; rebuild them when read
+        _ranges = null;
+        _valid = false;
+        return;
       }
-      return;
-    }
-    final frequency = frequencies[number];
-    if (frequency == null) {
-      _rebuild(frame, source);
-    } else if (frequency == 1) {
-      frequencies.remove(number);
-      if (frequencies.isEmpty) {
-        _minimum = null;
-        _maximum = null;
-      } else {
-        if (number == _minimum) _minimum = frequencies.firstKey();
-        if (number == _maximum) _maximum = frequencies.lastKey();
-      }
-    } else {
-      frequencies[number] = frequency - 1;
-    }
-  }
-
-  /// Finds the live min and max again with typed loops, keeping no
-  /// frequencies.
-  void _rescan(DataFrame frame, Expr<Object?> source) {
-    num? low;
-    num? high;
-    for (final chunk in frame._chunks) {
-      final (chunkLow, chunkHigh) =
+      if (number != range.$1 && number != range.$2) return;
+      final (low, high) =
           _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
-      if (chunkLow == null) continue;
-      if (low == null || chunkLow < low) low = chunkLow;
-      if (high == null || chunkHigh! > high) high = chunkHigh;
+      if (low == null) {
+        ranges.remove(chunk.id);
+      } else {
+        ranges[chunk.id] = (low, high!);
+      }
     }
-    _minimum = low;
-    _maximum = high;
+    if (number == _minimum || number == _maximum) _valid = false;
   }
 
-  /// Rebuilds with value frequencies, so later deletes stay cheap.
-  void _rebuild(DataFrame frame, Expr<Object?> source) {
-    _frequencies = SplayTreeMap<num, int>();
-    _count = 0;
-    _minimum = null;
-    _maximum = null;
-    for (final chunk in frame._chunks) {
-      addChunk(chunk, source, frame._deleted[chunk.id]);
-    }
-  }
+  /// Marks the chunk ranges for a rebuild, after the frame's chunks were
+  /// reorganised; the overall answer stays known.
+  void chunksChanged() => _ranges = null;
 
   @override
   Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
-          Expr<Object?> source) =>
-      _count == 0
-          ? null
-          : ((monoid as _Builtin).kernel == _Kernel.min ? _minimum : _maximum);
+      Expr<Object?> source) {
+    if (!_valid) {
+      var ranges = _ranges;
+      if (ranges == null) {
+        ranges = _ranges = {};
+        for (final chunk in frame._chunks) {
+          final (low, high) =
+              _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
+          if (low != null) ranges[chunk.id] = (low, high!);
+        }
+      }
+      num? low;
+      num? high;
+      for (final (chunkLow, chunkHigh) in ranges.values) {
+        if (low == null || chunkLow < low) low = chunkLow;
+        if (high == null || chunkHigh > high) high = chunkHigh;
+      }
+      _minimum = low;
+      _maximum = high;
+      _valid = true;
+    }
+    return (monoid as _Builtin).kernel == _Kernel.min ? _minimum : _maximum;
+  }
 
   @override
-  _Tracker copy() {
-    final frequencies = _frequencies;
-    return _ExtremeTracker()
-      .._frequencies = frequencies == null ? null : SplayTreeMap.of(frequencies)
-      .._count = _count
-      .._minimum = _minimum
-      .._maximum = _maximum
-      ..broken = broken
-      ..warm = warm;
-  }
+  _Tracker copy() => _ExtremeTracker()
+    // a copy's chunks may differ; its ranges are rebuilt when needed
+    .._ranges = null
+    .._minimum = _minimum
+    .._maximum = _maximum
+    .._valid = _valid
+    ..broken = broken
+    ..warm = warm;
 
   @override
   _Tracker fresh() => _ExtremeTracker();
@@ -466,28 +437,27 @@ final class _ExtremeTracker extends _Tracker {
   @override
   _Tracker merge(_Tracker other) {
     final right = other as _ExtremeTracker;
-    final merged = copy() as _ExtremeTracker;
-    merged.broken = broken || right.broken;
-    final rightFrequencies = right._frequencies;
-    if (merged._frequencies != null && rightFrequencies != null) {
-      rightFrequencies.forEach((value, frequency) {
-        merged._frequencies!.update(value, (current) => current + frequency,
-            ifAbsent: () => frequency);
-      });
-    } else {
-      merged._frequencies = null;
+    final merged = _ExtremeTracker()
+      .._ranges = null
+      ..broken = broken || right.broken
+      .._valid = _valid && right._valid;
+    if (merged._valid) {
+      merged._minimum = _pick(_minimum, right._minimum, (a, b) => a < b);
+      merged._maximum = _pick(_maximum, right._maximum, (a, b) => a > b);
     }
-    if (right._count > 0) {
-      if (merged._count == 0 || right._minimum! < merged._minimum!) {
-        merged._minimum = right._minimum;
-      }
-      if (merged._count == 0 || right._maximum! > merged._maximum!) {
-        merged._maximum = right._maximum;
-      }
-    }
-    merged._count += right._count;
     return merged;
   }
+
+  static num? _pick(num? a, num? b, bool Function(num, num) better) =>
+      a == null ? b : (b == null || !better(b, a) ? a : b);
+}
+
+/// The rows of [series] to leave out: missing ones, and [deleted] ones.
+Bitset? _rowsLeftOut(Series<Object?> series, Bitset? deleted) {
+  final nulls = series.nulls;
+  return nulls == null
+      ? deleted
+      : (deleted == null ? nulls : (nulls | deleted));
 }
 
 /// The smallest and largest live, non-null values of a numeric [series],

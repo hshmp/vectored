@@ -389,6 +389,9 @@ final class _LiveGroupMonoid implements _LiveAgg {
 /// rejoined from its own partials on the next read, so the cost depends on
 /// how many chunks that group spans, not on the size of the frame.
 ///
+/// For a [Selective] monoid, deleting a value no partial picked does
+/// nothing, and the group is only rejoined when its total picked it.
+///
 /// Partials are kept in insertion order, which is chunk order: chunks are
 /// absorbed in order, and a partial is only ever updated or dropped, never
 /// re-added, since deleting rows can't give a chunk new values.
@@ -436,6 +439,15 @@ final class _LiveChunkMonoid implements _LiveAgg {
   @override
   void remove(_FrameSegment chunk, int row, int group, Int32List ids) {
     final series = source._series(chunk);
+    var keepTotal = false;
+    if (monoid is Selective<Object?, Object?, Object?>) {
+      // a picked partial only changes when its picked value goes
+      final value = series.valueAt(row);
+      if (value == null) return;
+      final removed = monoid.lift(value);
+      if (removed != _partials[group][chunk.id]) return;
+      keepTotal = !_dirty.contains(group) && removed != _totals[group];
+    }
     var state = monoid.identity;
     var any = false;
     for (var at = 0; at < ids.length; at++) {
@@ -450,7 +462,7 @@ final class _LiveChunkMonoid implements _LiveAgg {
     } else {
       _partials[group].remove(chunk.id);
     }
-    _dirty.add(group);
+    if (!keepTotal) _dirty.add(group);
   }
 
   @override

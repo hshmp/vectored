@@ -286,6 +286,8 @@ you edit, just like the built-in totals. Pick the type that fits:
 - `CommMonoid`: order doesn't matter, like a bitwise OR.
 - `CommGroup`: every value can be undone, like a sum. Deletes then cost
   nothing extra, however big the table.
+- `.selective`: the answer is always one of the values, like a min, a
+  max or "the longest name". Deleting any other value costs nothing.
 
 ```dart
 final roster = Monoid<String, String, String>.of(

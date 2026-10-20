@@ -25,10 +25,14 @@ abstract interface class Aggregation<V, R> {}
 /// | [Monoid]      | none; order matters                | recompute one chunk    |
 /// | [CommMonoid]  | `combine(a, b) == combine(b, a)`   | recompute one chunk    |
 /// | [CommGroup]   | `combine(a, inverse(a)) == identity` | constant time        |
+/// | [Selective]   | `combine(a, b)` is `a` or `b`      | usually nothing        |
 ///
 /// A plain [Monoid] is folded in row order, so order-sensitive results such
 /// as "first value" are well defined. A [CommMonoid] gives the same answer
 /// in any order. A [CommGroup] can undo a value, so a delete never rescans.
+/// A [Selective] monoid picks one of the values, like min, max, first and
+/// last: deleting a value it didn't pick changes nothing, so only deletes
+/// of the picked value recompute, and then only their own chunk.
 ///
 /// States are treated as immutable values: [combine] and [inverse] must
 /// return new states rather than change their arguments.
@@ -60,6 +64,15 @@ abstract class Monoid<V, S, R> implements Aggregation<V, R> {
     required R Function(S state) result,
   }) = _FunctionMonoid<V, S, R>;
 
+  /// A [Selective] monoid built from functions: [combine] must always
+  /// return one of its two arguments, and states must compare with `==`.
+  const factory Monoid.selective({
+    required S identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required R Function(S state) result,
+  }) = _FunctionSelectiveMonoid<V, S, R>;
+
   /// The state of no values at all.
   S get identity;
 
@@ -84,7 +97,45 @@ abstract class CommMonoid<V, S, R> extends Monoid<V, S, R> {
     required S Function(S a, S b) combine,
     required R Function(S state) result,
   }) = _FunctionCommMonoid<V, S, R>;
+
+  /// A [Selective] commutative monoid built from functions, such as
+  /// "the longest text": [combine] must always return one of its two
+  /// arguments, and states must compare with `==`.
+  const factory CommMonoid.selective({
+    required S identity,
+    required S Function(V value) lift,
+    required S Function(S a, S b) combine,
+    required R Function(S state) result,
+  }) = _FunctionSelectiveCommMonoid<V, S, R>;
 }
+
+/// A [Monoid] that picks one of its values: `combine(a, b)` is always `a`
+/// or `b`, as with min, max, first and last.
+///
+/// Picking makes deletes cheap without an inverse. A partial result is one
+/// of the values it covers, so deleting any other value leaves it as it is,
+/// and Vectored checks that with one `==` comparison. Only deleting the
+/// picked value recomputes, and then only the partial for its own chunk.
+///
+/// States must compare with `==`: two states for the same value must be
+/// equal, or a delete could be missed. Values, strings, numbers, dates and
+/// records of them all do.
+///
+/// ```dart
+/// // the longest text; ties go to the first alphabetically, so the
+/// // answer doesn't depend on row order
+/// final longest = CommMonoid<String, String?, String?>.selective(
+///   identity: null,
+///   lift: (s) => s,
+///   combine: (a, b) {
+///     if (a == null || b == null) return a ?? b;
+///     if (a.length != b.length) return a.length > b.length ? a : b;
+///     return a.compareTo(b) <= 0 ? a : b;
+///   },
+///   result: (s) => s,
+/// );
+/// ```
+mixin Selective<V, S, R> on Monoid<V, S, R> {}
 
 /// A [CommMonoid] where every state can be undone:
 /// `combine(a, inverse(a)) == identity`.
@@ -168,6 +219,15 @@ abstract final class Monoids {
       for (final a in states) {
         check(same(monoid.combine(a, monoid.inverse(a)), e), 'inverse',
             'combine($a, inverse($a)) != identity');
+      }
+    }
+    if (monoid is Selective<V, S, R>) {
+      for (final a in states) {
+        for (final b in states) {
+          final picked = monoid.combine(a, b);
+          check(same(picked, a) || same(picked, b), 'selectivity',
+              'combine($a, $b) is $picked, neither $a nor $b');
+        }
       }
     }
     if (monoid is CommMonoid<V, S, R>) {
@@ -259,6 +319,26 @@ final class _FunctionCommMonoid<V, S, R> extends CommMonoid<V, S, R> {
 
   @override
   R result(S state) => _result(state);
+}
+
+final class _FunctionSelectiveMonoid<V, S, R> extends _FunctionMonoid<V, S, R>
+    with Selective<V, S, R> {
+  const _FunctionSelectiveMonoid({
+    required super.identity,
+    required super.lift,
+    required super.combine,
+    required super.result,
+  });
+}
+
+final class _FunctionSelectiveCommMonoid<V, S, R>
+    extends _FunctionCommMonoid<V, S, R> with Selective<V, S, R> {
+  const _FunctionSelectiveCommMonoid({
+    required super.identity,
+    required super.lift,
+    required super.combine,
+    required super.result,
+  });
 }
 
 final class _FunctionCommGroup<V, S, R> extends CommGroup<V, S, R> {
@@ -373,7 +453,7 @@ final class _SumOfSquaresMonoid extends CommGroup<num, num, num> {
 }
 
 final class _ExtremeMonoid<T extends Comparable<Object>>
-    extends CommMonoid<T, T?, T?> with _Builtin {
+    extends CommMonoid<T, T?, T?> with _Builtin, Selective<T, T?, T?> {
   @override
   final _Kernel kernel;
 
@@ -398,7 +478,7 @@ final class _ExtremeMonoid<T extends Comparable<Object>>
 }
 
 final class _PickMonoid<T extends Object> extends Monoid<T, T?, T?>
-    with _Builtin {
+    with _Builtin, Selective<T, T?, T?> {
   final bool _first;
 
   const _PickMonoid(this._first);
