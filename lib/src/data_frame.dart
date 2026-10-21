@@ -9,6 +9,8 @@ import 'float_tensor.dart';
 import 'int_tensor.dart';
 import 'long_tensor.dart';
 import 'mirror_segment_tree.dart';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
 import 'series.dart';
 import 'text_series.dart';
 
@@ -21,6 +23,7 @@ part 'edit.dart';
 part 'expr.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
+part 'parallel_work.dart';
 part 'range_totals.dart';
 part 'schema.dart';
 part 'sort.dart';
@@ -65,6 +68,9 @@ class DataFrame {
 
   RowBuilder? _rowBuilder;
 
+  // the cores this table may use; see [DataFrame.of]
+  WorkerPool? _workers;
+
   static int _nextSegmentId = 0;
 
   DataFrame._(
@@ -89,6 +95,10 @@ class DataFrame {
   /// and every edit after that keeps the totals current. Untracked columns
   /// are scanned each time they are asked.
   ///
+  /// Give a [WorkerPool] as [workers] to spread large operations across
+  /// its cores. Tables made from this one, by filters, joins and so on,
+  /// use the same pool. Results are the same either way.
+  ///
   /// ```dart
   /// final people = DataFrame([Column.ints('age'), Column.strings('name')]);
   /// ```
@@ -96,6 +106,7 @@ class DataFrame {
     List<Column<Object?>> columns, {
     int chunkSize = 1024,
     Iterable<Column<num?>>? tracked,
+    WorkerPool? workers,
   }) {
     _validateChunkSize(chunkSize);
     final schema = Schema._(columns);
@@ -110,7 +121,8 @@ class DataFrame {
         defaults.add(schema._columns[schema._indexOf(column)]);
       }
     }
-    final frame = DataFrame._(schema, chunkSize, [], {}, {}, true);
+    final frame = DataFrame._(schema, chunkSize, [], {}, {}, true)
+      .._workers = workers;
     for (final column in defaults) {
       frame._trackDefaults(column);
     }
@@ -129,11 +141,13 @@ class DataFrame {
     List<ColumnData<Object?>> data, {
     int chunkSize = 1024,
     Iterable<Column<num?>>? tracked,
+    WorkerPool? workers,
   }) {
     final frame = DataFrame(
       [for (final entry in data) entry.column],
       chunkSize: chunkSize,
       tracked: tracked,
+      workers: workers,
     );
     final lengths = {for (final entry in data) entry.values.length};
     if (lengths.length > 1) {
@@ -712,7 +726,7 @@ class DataFrame {
           key: value.copy(),
       },
       _aggregateCaching,
-    );
+    ).._workers = _workers;
   }
 
   /// Where the chunk with segment [id] sits among this frame's chunks.
@@ -736,8 +750,10 @@ class DataFrame {
     final condition = _prepare(where);
     final output = Bitset(length);
     var logicalRow = 0;
-    for (final chunk in _chunks) {
-      final selected = condition._evaluate(chunk);
+    final selections = _selections(condition);
+    for (var i = 0; i < _chunks.length; i++) {
+      final chunk = _chunks[i];
+      final selected = selections[i];
       final deleted = _deleted[chunk.id];
       if (deleted == null) {
         output.orAt(logicalRow, selected);
@@ -762,10 +778,11 @@ class DataFrame {
   DataFrame filter(Condition where) {
     final condition = _prepare(where);
     final selectedChunks = <_FrameSegment>[];
-    for (final chunk in _chunks) {
+    final selections = _selections(condition);
+    for (var i = 0; i < _chunks.length; i++) {
       _appendSelectedChunk(
-        chunk,
-        _liveRows(condition, chunk).toIndices(),
+        _chunks[i],
+        _liveRows(selections[i], _chunks[i]).toIndices(),
         selectedChunks,
       );
     }
@@ -779,8 +796,10 @@ class DataFrame {
   DataFrameView view(Condition where) {
     final condition = _prepare(where);
     final rows = <_RowPointer>[];
-    for (final chunk in _chunks) {
-      for (final row in _liveRows(condition, chunk).toIndices()) {
+    final selections = _selections(condition);
+    for (var i = 0; i < _chunks.length; i++) {
+      final chunk = _chunks[i];
+      for (final row in _liveRows(selections[i], chunk).toIndices()) {
         rows.add(_RowPointer(chunk, row));
       }
     }
@@ -834,9 +853,8 @@ class DataFrame {
     return condition;
   }
 
-  /// Returns the live rows of [chunk] selected by [condition].
-  Bitset _liveRows(Condition condition, _FrameSegment chunk) {
-    final selected = condition._evaluate(chunk);
+  /// Returns the live rows of [chunk] among [selected].
+  Bitset _liveRows(Bitset selected, _FrameSegment chunk) {
     final deleted = _deleted[chunk.id];
     return deleted == null ? selected : selected.andNot(deleted);
   }
@@ -873,7 +891,8 @@ class DataFrame {
         columnTracking.addChunk(chunk, source, null);
       }
     }
-    return DataFrame._(_schema, _chunkSize, chunks, {}, tracking, true);
+    return DataFrame._(_schema, _chunkSize, chunks, {}, tracking, true)
+      .._workers = _workers;
   }
 
   static Series<Object?> _takeSeries(
@@ -985,7 +1004,7 @@ class DataFrame {
       {...leftDeletes, ...rightDeletes},
       tracking,
       aggregateCaching,
-    );
+    ).._workers = _workers;
   }
 
   /// Drops deleted rows and merges small chunks to free memory.

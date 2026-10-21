@@ -136,6 +136,10 @@ sealed class Condition {
 
   /// Returns the physical rows of [chunk] selected by this condition.
   Bitset _evaluate(_FrameSegment chunk);
+
+  /// Whether a worker can evaluate this condition on its own, from just
+  /// the chunk; not when it reads another table.
+  bool get _portable => true;
 }
 
 final class _AndCondition extends Condition {
@@ -157,6 +161,9 @@ final class _AndCondition extends Condition {
   @override
   Bitset _evaluate(_FrameSegment chunk) =>
       left._evaluate(chunk).and(right._evaluate(chunk));
+
+  @override
+  bool get _portable => left._portable && right._portable;
 }
 
 final class _OrCondition extends Condition {
@@ -178,6 +185,9 @@ final class _OrCondition extends Condition {
   @override
   Bitset _evaluate(_FrameSegment chunk) =>
       left._evaluate(chunk).or(right._evaluate(chunk));
+
+  @override
+  bool get _portable => left._portable && right._portable;
 }
 
 final class _NotCondition extends Condition {
@@ -193,6 +203,9 @@ final class _NotCondition extends Condition {
 
   @override
   Bitset _evaluate(_FrameSegment chunk) => inner._evaluate(chunk).invert();
+
+  @override
+  bool get _portable => inner._portable;
 }
 
 /// A condition on one column's or expression's values; null rows never

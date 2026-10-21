@@ -29,6 +29,7 @@ final class GroupBy {
     final output = DataFrame(
       [for (final key in _keys) key.column, for (final agg in aggs) agg.column],
       chunkSize: _frame._chunkSize,
+      workers: _frame._workers,
     );
 
     final frame = _frame.._flushPending();

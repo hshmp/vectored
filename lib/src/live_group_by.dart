@@ -75,6 +75,7 @@ final class LiveGroupBy {
         for (final agg in _aggs) agg.column
       ],
       chunkSize: _frame._chunkSize,
+      workers: _frame._workers,
     );
     final results = <_AggPart, List<Object?>>{
       for (var i = 0; i < _parts.length; i++)

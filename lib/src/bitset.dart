@@ -34,6 +34,19 @@ final class Bitset {
 
   Bitset._(this.length, this._words);
 
+  /// A bitset over existing [words], 32 flags each, without copying them;
+  /// flags past [length] in the last word must be clear.
+  factory Bitset.wrap(int length, Uint32List words) {
+    if (words.length != _wordCount(length)) {
+      throw ArgumentError.value(
+          words.length, 'words', 'Expected ${_wordCount(length)} words');
+    }
+    return Bitset._(length, words);
+  }
+
+  /// The flags, 32 to a word, lowest row in the lowest bit. Read only.
+  Uint32List get words => _words;
+
   static int _wordCount(int length) => (length + 31) >> 5;
 
   /// Returns whether flag [index] is set.

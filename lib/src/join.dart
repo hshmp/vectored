@@ -340,7 +340,8 @@ extension on DataFrame {
         DataFrame._newSegmentId(),
       ));
     }
-    final frame = DataFrame._(schema, _chunkSize, chunks, {}, {}, true);
+    final frame = DataFrame._(schema, _chunkSize, chunks, {}, {}, true)
+      .._workers = _workers;
     for (final column in schema) {
       if (column.kind.isNumeric) frame._trackDefaults(column);
     }
@@ -525,6 +526,10 @@ final class _FoundCondition extends Condition {
 
   @override
   Iterable<Column<Object?>> get _columns => key._columns;
+
+  // reads the other table, which stays with its own isolate
+  @override
+  bool get _portable => false;
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {

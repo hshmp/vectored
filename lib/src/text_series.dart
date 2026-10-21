@@ -41,6 +41,12 @@ class TextSeries {
     return TextSeries._(name, builder.takeBytes(), offsets, index: index);
   }
 
+  /// Wraps already packed UTF-8 [bytes], with row `i` running from
+  /// `offsets[i]` to `offsets[i + 1]`, without copying them.
+  factory TextSeries.fromBytes(
+          String name, Uint8List bytes, Int32List offsets) =>
+      TextSeries._(name, bytes, offsets);
+
   int get length => _offsets.length - 1;
 
   /// The packed UTF-8 bytes of every row, back to back. Read only.
