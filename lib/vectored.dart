@@ -9,6 +9,7 @@ export 'src/int_tensor.dart';
 export 'src/double_tensor.dart';
 export 'src/long_tensor.dart';
 export 'src/mirror_segment_tree.dart';
+export 'src/parallel/pool.dart' show WorkerPool;
 export 'src/series.dart';
 export 'src/text_series.dart';
 export 'src/bitset.dart';
