@@ -86,6 +86,16 @@ final class _ColumnTracking {
     }
   }
 
+  /// Swaps [old] for [value] in every warm tracker, after the edit of one
+  /// row of [chunk]; either may be `null`.
+  void replaceValue(Object? old, Object? value, _FrameSegment chunk,
+      DataFrame frame, Expr<Object?> source) {
+    if (old == value) return;
+    for (final tracker in _trackers) {
+      if (tracker.warm) tracker.replace(old, value, chunk, frame, source);
+    }
+  }
+
   /// Marks per-chunk partial results as needing a rebuild, after the
   /// frame's chunks were reorganised.
   void chunksChanged() {
@@ -148,6 +158,11 @@ sealed class _Tracker {
   /// Removes [value], whose row in [chunk] is already marked deleted.
   void remove(
       Object value, _FrameSegment chunk, DataFrame frame, Expr<Object?> source);
+
+  /// Swaps [old] for [value] after an edit of one row of [chunk], whose
+  /// data already holds [value]; either may be `null`.
+  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source);
 
   /// The current answer for [monoid].
   Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
@@ -221,6 +236,17 @@ final class _GroupTracker extends _Tracker {
   }
 
   @override
+  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
+    if (broken) return;
+    if (old != null) {
+      state = monoid.combine(state, monoid.inverse(monoid.lift(old)));
+    }
+    if (value != null) state = monoid.combine(state, monoid.lift(value));
+    if (monoid is _Builtin && _unsafeState(state)) broken = true;
+  }
+
+  @override
   Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
           Expr<Object?> source) =>
       this.monoid.result(state);
@@ -283,6 +309,38 @@ final class _ChunkTracker extends _Tracker {
             monoid, source._series(chunk), frame._deleted[chunk.id]);
         return;
       }
+    }
+    _partials[chunk.id] =
+        _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
+    _totalValid = false;
+  }
+
+  @override
+  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
+    if (stale) return;
+    final monoid = this.monoid;
+    if (monoid is Selective<Object?, Object?, Object?> &&
+        monoid is CommMonoid<Object?, Object?, Object?>) {
+      // order doesn't matter: unless the old value was picked, the new
+      // value just competes with the current picks
+      final partial = _partials[chunk.id];
+      final removed = old == null ? null : monoid.lift(old);
+      if (removed == null || removed != partial) {
+        if (value == null) return;
+        final added = monoid.lift(value);
+        _partials[chunk.id] = monoid.combine(partial, added);
+        if (_totalValid) _total = monoid.combine(_total, added);
+        return;
+      }
+      _partials[chunk.id] =
+          _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
+      if (_totalValid && removed != _total && value != null) {
+        _total = monoid.combine(_total, monoid.lift(value));
+      } else {
+        _totalValid = false;
+      }
+      return;
     }
     _partials[chunk.id] =
         _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
@@ -389,6 +447,54 @@ final class _ExtremeTracker extends _Tracker {
       }
     }
     if (number == _minimum || number == _maximum) _valid = false;
+  }
+
+  @override
+  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
+    if (broken) return;
+    final removed = old as num?;
+    final added = value as num?;
+    if (added is double && !added.isFinite) {
+      broken = true;
+      return;
+    }
+    final ranges = _ranges;
+    if (ranges != null) {
+      final range = ranges[chunk.id];
+      if (removed != null && range == null) {
+        _ranges = null;
+        _valid = false;
+        return;
+      }
+      if (range != null &&
+          removed != null &&
+          (removed == range.$1 || removed == range.$2)) {
+        // the chunk's own min or max went: rescan it, new value included
+        final (low, high) =
+            _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
+        if (low == null) {
+          ranges.remove(chunk.id);
+        } else {
+          ranges[chunk.id] = (low, high!);
+        }
+      } else if (added != null) {
+        ranges[chunk.id] = range == null
+            ? (added, added)
+            : (
+                added < range.$1 ? added : range.$1,
+                added > range.$2 ? added : range.$2
+              );
+      }
+    }
+    if (!_valid) return;
+    if (removed != null && (removed == _minimum || removed == _maximum)) {
+      _valid = false;
+      return;
+    }
+    if (added == null) return;
+    if (_minimum == null || added < _minimum!) _minimum = added;
+    if (_maximum == null || added > _maximum!) _maximum = added;
   }
 
   /// Marks the chunk ranges for a rebuild, after the frame's chunks were

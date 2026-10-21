@@ -16,6 +16,7 @@ part 'group_by.dart';
 part 'index.dart';
 part 'join.dart';
 part 'derived.dart';
+part 'edit.dart';
 part 'expr.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
@@ -51,6 +52,7 @@ class DataFrame {
   // bumped when chunks are rebuilt, so indexes know to start over
   int _layout = 0;
   Map<int, _FrameSegment>? _segmentsById;
+  Map<int, int>? _positionsById;
 
   // rows stored in chunks, excluding the pending buffer
   int _storedRows;
@@ -276,6 +278,34 @@ class DataFrame {
     if (_pendingLength >= _chunkSize) _flushPending();
   }
 
+  /// Changes the value of [column] in live row [row] to [value].
+  ///
+  /// The value is checked like one being added, and everything kept
+  /// current follows the edit: totals, sorted indexes and live groups.
+  /// Tables linked to the same rows by [concat] keep their own values, and
+  /// a [DataFrameView] of this table sees the new value.
+  ///
+  /// ```dart
+  /// people.set(age, 0, 37);
+  /// ```
+  void set<T>(Column<T> column, int row, T value) =>
+      _edit(row, {_schema._indexOf(column): value});
+
+  /// Changes several cells of live row [row] at once: only the columns
+  /// [fill] sets change. Every value is checked before any changes, so a
+  /// bad value leaves the row as it was.
+  ///
+  /// ```dart
+  /// people.update(0, (row) => row
+  ///   ..set(age, 37)
+  ///   ..set(name, 'ada lovelace'));
+  /// ```
+  void update(int row, void Function(RowBuilder row) fill) {
+    final edits = <int, Object?>{};
+    fill(RowBuilder._(this).._edits = edits);
+    _edit(row, edits);
+  }
+
   /// Marks live row [index] as deleted.
   ///
   /// Row data stays in its chunk until [compact] is called.
@@ -368,6 +398,7 @@ class DataFrame {
     _builders = [..._builders, _ColumnBuilder.of(column, _chunkSize)];
     _rowBuilder = null;
     _segmentsById = null;
+    _positionsById = null;
     if (column.kind.isNumeric && _aggregateCaching && track) {
       _trackDefaults(column);
     }
@@ -389,6 +420,7 @@ class DataFrame {
     _builders = [..._builders]..removeAt(index);
     _rowBuilder = null;
     _segmentsById = null;
+    _positionsById = null;
     _tracking.removeWhere((source, _) => source._uses(column.name));
     _indexes.removeWhere((index) => index.source._uses(column.name));
     _liveGroups.removeWhere((live) => live._uses(column.name));
@@ -675,6 +707,11 @@ class DataFrame {
       _aggregateCaching,
     );
   }
+
+  /// Where the chunk with segment [id] sits among this frame's chunks.
+  int _chunkPosition(int id) => (_positionsById ??= {
+        for (var i = 0; i < _chunks.length; i++) _chunks[i].id: i,
+      })[id]!;
 
   /// Returns the chunk with segment [id].
   _FrameSegment _segment(int id) =>
@@ -974,6 +1011,7 @@ class DataFrame {
     _deletedCount = 0;
     _livePrefix = null;
     _segmentsById = null;
+    _positionsById = null;
     _layout++;
     for (final tracking in _tracking.values) {
       tracking.chunksChanged();
@@ -1112,6 +1150,7 @@ class DataFrame {
     _storedRows += segment.length;
     _livePrefix = null;
     _segmentsById = null;
+    _positionsById = null;
     for (final index in _indexes) {
       index._onChunkAdded(segment);
     }
@@ -1283,7 +1322,8 @@ final class _SeriesChunk {
 }
 
 final class _FrameSegment {
-  final _SeriesChunk data;
+  // replaced, never changed, when a cell is edited; see [DataFrame.set]
+  _SeriesChunk data;
   final int id;
 
   _FrameSegment(this.data, this.id);

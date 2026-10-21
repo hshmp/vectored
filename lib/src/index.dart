@@ -30,6 +30,10 @@ final class SortedIndex<T> {
   int _layout = -1;
   int _deletedBaseline = 0;
 
+  // set once a row was edited: entries may then sit out of row order, so
+  // ties are put in row order explicitly
+  bool _edited = false;
+
   SortedIndex._(this._frame, this.source);
 
   /// Every indexed row in order, smallest first unless [descending].
@@ -91,6 +95,11 @@ final class SortedIndex<T> {
       _main = _Run.merge(_main, _fresh, this);
       _fresh = _Run();
     }
+    final dead = (_main.dead?.length ?? 0) + (_fresh.dead?.length ?? 0);
+    if (dead > 64 && dead * 4 > _main.length + _fresh.length) {
+      _main = _main.live();
+      _fresh = _fresh.live();
+    }
     final deletes = _frame._deletedCount - _deletedBaseline;
     if (deletes > 64 && deletes * 4 > _main.length + _fresh.length) {
       _main = _main.withoutDeleted(_frame);
@@ -106,6 +115,7 @@ final class SortedIndex<T> {
     for (final chunk in _frame._chunks) {
       run.addChunk(chunk, source, _frame._deleted[chunk.id]);
     }
+    _edited = false;
     _main = run.sorted(this);
     _fresh = _Run();
     _freshSorted = true;
@@ -120,28 +130,88 @@ final class SortedIndex<T> {
     _freshSorted = false;
   }
 
+  // editing
+
+  /// Retires the entry for [row] of [chunk] before its value is edited,
+  /// while the old value can still be read.
+  void _beforeEdit(_FrameSegment chunk, int row) {
+    if (_layout != _frame._layout) return;
+    _edited = true;
+    final value = source._valueAt(chunk, row);
+    if (value == null) return;
+    final probe = _probe(value);
+    if (_retire(_main, probe, chunk.id, row, sorted: true)) return;
+    if (_retire(_fresh, probe, chunk.id, row, sorted: _freshSorted)) return;
+    // not found where it should be: start over on the next query
+    _layout = -1;
+  }
+
+  /// Marks the live entry for [row] of segment [segment] in [run] as dead,
+  /// keeping its text, so it still orders as it did.
+  bool _retire(_Run run, (int, Uint8List?) probe, int segment, int row,
+      {required bool sorted}) {
+    final start = sorted ? _bound(run, probe, false) : 0;
+    final end = sorted ? _bound(run, probe, true) : run.length;
+    for (var i = start; i < end; i++) {
+      if (run.segments[i] != segment || run.rows[i] != row) continue;
+      if (run.dead?.contains(i) ?? false) continue;
+      (run.dead ??= {}).add(i);
+      if (probe.$2 case final bytes?) (run.deadText ??= {})[i] = bytes;
+      return true;
+    }
+    return false;
+  }
+
+  /// Adds the entry for [row] of [chunk] after its value was edited.
+  void _afterEdit(_FrameSegment chunk, int row) {
+    if (_layout != _frame._layout) return;
+    final value = source._valueAt(chunk, row);
+    if (value == null) return;
+    final fresh = _fresh.._reserve(_fresh.length + 1);
+    fresh.keys[fresh.length] = _probe(value).$1;
+    fresh.segments[fresh.length] = chunk.id;
+    fresh.rows[fresh.length] = row;
+    fresh.length++;
+    _freshSorted = false;
+  }
+
   // ordering
 
-  /// Orders entry [i] of run [a] against entry [j] of run [b].
+  /// Orders entry [i] of run [a] against entry [j] of run [b]: by value,
+  /// then, for equal values, by row order.
   int _compare(_Run a, int i, _Run b, int j) {
+    final order = _compareValue(a, i, b, j);
+    if (order != 0 || !_edited) return order;
+    return _comparePosition(a, i, b, j);
+  }
+
+  /// Orders two entries by value alone.
+  int _compareValue(_Run a, int i, _Run b, int j) {
     final keyA = a.keys[i];
     final keyB = b.keys[j];
     if (keyA != keyB) return keyA < keyB ? -1 : 1;
     if (source._kind != ColumnKind.strings) return 0;
-    final (textA, rowA) = _text(a, i);
-    final (textB, rowB) = _text(b, j);
-    return _compareBytes(
-        textA.bytes,
-        textA.offsets[rowA],
-        textA.offsets[rowA + 1],
-        textB.bytes,
-        textB.offsets[rowB],
-        textB.offsets[rowB + 1]);
+    final (bytesA, startA, endA) = _text(a, i);
+    final (bytesB, startB, endB) = _text(b, j);
+    return _compareBytes(bytesA, startA, endA, bytesB, startB, endB);
   }
 
-  (TextSeries, int) _text(_Run run, int i) {
+  /// Orders two entries by where their rows sit in the frame.
+  int _comparePosition(_Run a, int i, _Run b, int j) {
+    final chunkA = _frame._chunkPosition(a.segments[i]);
+    final chunkB = _frame._chunkPosition(b.segments[j]);
+    if (chunkA != chunkB) return chunkA < chunkB ? -1 : 1;
+    return a.rows[i].compareTo(b.rows[j]);
+  }
+
+  /// The bytes of entry [i]'s text: its array, start and end. A retired
+  /// entry reads the text it had, not its row's current text.
+  (Uint8List, int, int) _text(_Run run, int i) {
+    if (run.deadText?[i] case final old?) return (old, 0, old.length);
     final segment = _frame._segment(run.segments[i]);
-    return ((source._series(segment) as StringSeries).text, run.rows[i]);
+    final text = (source._series(segment) as StringSeries).text;
+    final row = run.rows[i];
+    return (text.bytes, text.offsets[row], text.offsets[row + 1]);
   }
 
   /// A query value as a key, plus its bytes for text tie-breaks.
@@ -164,9 +234,8 @@ final class SortedIndex<T> {
       var order =
           run.keys[middle] < key ? -1 : (run.keys[middle] > key ? 1 : 0);
       if (order == 0 && bytes != null) {
-        final (text, row) = _text(run, middle);
-        order = _compareBytes(text.bytes, text.offsets[row],
-            text.offsets[row + 1], bytes, 0, bytes.length);
+        final (text, start, end) = _text(run, middle);
+        order = _compareBytes(text, start, end, bytes, 0, bytes.length);
       }
       if (order < 0 || (after && order == 0)) {
         low = middle + 1;
@@ -189,6 +258,7 @@ final class SortedIndex<T> {
 
     void emit(_Run run, int at) {
       if (full()) return;
+      if (run.dead?.contains(at) ?? false) return;
       final segmentId = run.segments[at];
       final row = run.rows[at];
       final deleted = _frame._deleted[segmentId];
@@ -220,20 +290,23 @@ final class SortedIndex<T> {
           (m >= mainStart && _compare(_main, m, _fresh, f) >= 0);
       final (run, at) = fromMain ? (_main, m) : (_fresh, f);
       var mainBlock = m;
-      while (
-          mainBlock >= mainStart && _compare(_main, mainBlock, run, at) == 0) {
+      while (mainBlock >= mainStart &&
+          _compareValue(_main, mainBlock, run, at) == 0) {
         mainBlock--;
       }
       var freshBlock = f;
       while (freshBlock >= freshStart &&
-          _compare(_fresh, freshBlock, run, at) == 0) {
+          _compareValue(_fresh, freshBlock, run, at) == 0) {
         freshBlock--;
       }
-      for (var i = mainBlock + 1; i <= m; i++) {
-        emit(_main, i);
-      }
-      for (var i = freshBlock + 1; i <= f; i++) {
-        emit(_fresh, i);
+      var i = mainBlock + 1;
+      var j = freshBlock + 1;
+      while (i <= m || j <= f) {
+        if (j > f || (i <= m && _compare(_main, i, _fresh, j) <= 0)) {
+          emit(_main, i++);
+        } else {
+          emit(_fresh, j++);
+        }
       }
       m = mainBlock;
       f = freshBlock;
@@ -251,6 +324,10 @@ final class _Run {
   Int32List segments;
   Int32List rows;
   int length;
+
+  // positions of entries retired by edits, and the text they had
+  Set<int>? dead;
+  Map<int, Uint8List>? deadText;
 
   _Run()
       : keys = Int64List(0),
@@ -287,8 +364,55 @@ final class _Run {
     rows = Int32List(capacity)..setRange(0, length, rows);
   }
 
+  /// These entries without retired ones; this run when there are none.
+  _Run live() {
+    final dead = this.dead;
+    if (dead == null) return this;
+    final out = _Run().._reserve(length - dead.length);
+    for (var i = 0; i < length; i++) {
+      if (dead.contains(i)) continue;
+      out.keys[out.length] = keys[i];
+      out.segments[out.length] = segments[i];
+      out.rows[out.length] = rows[i];
+      out.length++;
+    }
+    return out;
+  }
+
   /// Returns these entries in index order.
   _Run sorted(SortedIndex<Object?> index) {
+    if (dead != null) return live().sorted(index);
+    final out = _sortedByValue(index);
+    if (index._edited) out._tiesInRowOrder(index);
+    return out;
+  }
+
+  /// Puts each run of equal values in row order, since an edit adds its
+  /// entry behind rows that may come after it.
+  void _tiesInRowOrder(SortedIndex<Object?> index) {
+    var start = 0;
+    while (start < length) {
+      var end = start + 1;
+      while (end < length && index._compareValue(this, start, this, end) == 0) {
+        end++;
+      }
+      if (end - start > 1) {
+        final order = [for (var i = start; i < end; i++) i]
+          ..sort((a, b) => index._comparePosition(this, a, this, b));
+        final tieKeys = [for (final i in order) keys[i]];
+        final tieSegments = [for (final i in order) segments[i]];
+        final tieRows = [for (final i in order) rows[i]];
+        for (var i = start; i < end; i++) {
+          keys[i] = tieKeys[i - start];
+          segments[i] = tieSegments[i - start];
+          rows[i] = tieRows[i - start];
+        }
+      }
+      start = end;
+    }
+  }
+
+  _Run _sortedByValue(SortedIndex<Object?> index) {
     final identity = Int32List(length);
     for (var i = 0; i < length; i++) {
       identity[i] = i;
@@ -328,7 +452,9 @@ final class _Run {
   }
 
   /// Merges two sorted runs into one.
-  static _Run merge(_Run a, _Run b, SortedIndex<Object?> index) {
+  static _Run merge(_Run left, _Run right, SortedIndex<Object?> index) {
+    final a = left.live();
+    final b = right.live();
     final out = _Run._(
         Int64List(a.length + b.length),
         Int32List(a.length + b.length),
@@ -364,6 +490,7 @@ final class _Run {
   _Run withoutDeleted(DataFrame frame) {
     final out = _Run().._reserve(length);
     for (var i = 0; i < length; i++) {
+      if (dead?.contains(i) ?? false) continue;
       final deleted = frame._deleted[segments[i]];
       if (deleted != null && deleted[rows[i]]) continue;
       out.keys[out.length] = keys[i];

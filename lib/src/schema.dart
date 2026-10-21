@@ -235,11 +235,18 @@ final class RowBuilder {
   final List<int> _stamps;
   int _generation = 0;
 
+  // set while editing a row: values gathered by column position
+  Map<int, Object?>? _edits;
+
   RowBuilder._(this._frame) : _stamps = List.filled(_frame._schema.length, -1);
 
   /// Sets this row's value for [column].
   void set<T>(Column<T> column, T value) {
     final index = _frame._schema._indexOf(column);
+    if (_edits case final edits?) {
+      edits[index] = value;
+      return;
+    }
     final builder = _frame._builders[index];
     if (value == null) {
       builder.stageNull();

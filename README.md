@@ -93,6 +93,25 @@ people.min(age);   // 29
 people.max(age);   // 52
 ```
 
+Cells change in place too, and totals, sorted indexes and live groups
+follow every edit:
+
+```dart
+final edited = people.filter(age.gte(0)); // a copy to edit
+final last = edited.length - 1;           // barbara
+edited.set(age, last, 61);
+
+// several cells at once; nothing changes if any value is invalid
+edited.update(last, (row) => row
+  ..set(age, 60)
+  ..set(name, 'barbara liskov'));
+
+edited.max(age);        // 60
+edited.sum(age);        // 125
+edited.get(name, last); // barbara liskov
+people.max(age);        // 52
+```
+
 The first total you ask for counts the table once. From then on Vectored
 keeps every answer up to date on each edit, so they come back instantly
 with a million rows as with three. Until you ask, totals cost nothing:
