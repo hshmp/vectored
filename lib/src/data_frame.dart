@@ -8,6 +8,7 @@ import 'double_tensor.dart';
 import 'float_tensor.dart';
 import 'int_tensor.dart';
 import 'long_tensor.dart';
+import 'mirror_segment_tree.dart';
 import 'series.dart';
 import 'text_series.dart';
 
@@ -20,6 +21,7 @@ part 'edit.dart';
 part 'expr.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
+part 'range_totals.dart';
 part 'schema.dart';
 part 'sort.dart';
 part 'time.dart';
@@ -48,6 +50,7 @@ class DataFrame {
 
   final List<SortedIndex<Object?>> _indexes = [];
   final List<LiveGroupBy> _liveGroups = [];
+  final List<RangeTotals<Object?>> _rangeTotals = [];
 
   // bumped when chunks are rebuilt, so indexes know to start over
   int _layout = 0;
@@ -319,6 +322,9 @@ class DataFrame {
     for (final live in _liveGroups) {
       live._onRowDeleted(chunk, location.row);
     }
+    for (final ranges in _rangeTotals) {
+      ranges._onChunkChanged(chunk);
+    }
     for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
       if (!tracking.anyWarm) continue;
       final value = source._valueAt(chunk, location.row);
@@ -424,6 +430,7 @@ class DataFrame {
     _tracking.removeWhere((source, _) => source._uses(column.name));
     _indexes.removeWhere((index) => index.source._uses(column.name));
     _liveGroups.removeWhere((live) => live._uses(column.name));
+    _rangeTotals.removeWhere((ranges) => ranges._uses(column.name));
   }
 
   // tracking
@@ -778,6 +785,28 @@ class DataFrame {
       }
     }
     return DataFrameView._(this, _schema, rows);
+  }
+
+  /// [agg] over any range of live rows, kept current as rows are added,
+  /// deleted and edited; see [RangeTotals].
+  ///
+  /// Ranges are answered in about `log(chunks)` steps plus a scan of the
+  /// two chunks at their ends, so a dashboard can ask for the total of any
+  /// stretch of rows, or one value per chart bar, on every frame. Nothing
+  /// is built until the first read.
+  ///
+  /// ```dart
+  /// final peaks = readings.ranges(level.max());
+  /// peaks.over(1000, 1999); // the highest level in those rows
+  /// peaks.buckets(800);     // one peak per pixel column of a chart
+  /// ```
+  RangeTotals<T> ranges<T>(Agg<T> agg) {
+    for (final part in agg._parts) {
+      part.source?._validate(_schema);
+    }
+    final ranges = RangeTotals<T>._(this, agg);
+    _rangeTotals.add(ranges);
+    return ranges;
   }
 
   /// Groups rows by the values of the [keys]: columns, or expressions such
@@ -1156,6 +1185,9 @@ class DataFrame {
     }
     for (final live in _liveGroups) {
       live._onChunkAdded(segment);
+    }
+    for (final ranges in _rangeTotals) {
+      ranges._onChunkAdded(segment);
     }
   }
 

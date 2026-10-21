@@ -296,6 +296,32 @@ orders.compute(revenue.sum() / qty.sum()); // 5.5
 Formulas work in groups too: name the result with `.named('range')` and
 pass it to `agg` or `live`.
 
+## Live range queries
+
+`ranges` answers an aggregation over any stretch of rows, and keeps
+answering as rows are added, deleted and edited. It's made for
+dashboards: the total of a brushed selection, or one value per chart bar,
+on every frame.
+
+```dart
+final level = Column.ints('level');
+final readings = DataFrame.of([
+  level.of([3, 9, 4, 1, 7, 2, 8, 6]),
+]);
+
+// rows 2 to 5, both included
+final peaks = readings.ranges(level.max());
+peaks.over(2, 5); // 7
+peaks.buckets(4); // [9, 4, 7, 8]
+
+readings.set(level, 3, 12);
+peaks.over(2, 5); // 12
+```
+
+Any aggregation works, your own included. Behind each one is a mirror
+iterative segment tree with one leaf per chunk, so a range of a million
+rows costs a few microseconds. Nothing is built until the first read.
+
 ## Your own live aggregations
 
 Describe an aggregation by its algebra, and Vectored keeps it current as

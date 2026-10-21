@@ -1,0 +1,298 @@
+part of 'data_frame.dart';
+
+/// An aggregation over any range of rows, kept current as the table
+/// changes; made by [DataFrame.ranges].
+///
+/// Each part of the aggregation keeps a [MirrorSegmentTree] whose leaves
+/// are the table's chunks, each holding its chunk's partial result. A range
+/// of rows is answered from the tree for the whole chunks inside it, plus
+/// typed scans of the two part-chunks at its ends, so the cost is about
+/// `log(chunks)` plus two chunks, however long the range.
+///
+/// Nothing is built until the first read. After that, an append adds a
+/// leaf, and a delete or an edit refolds its one chunk and updates that
+/// leaf's path to the root.
+///
+/// Rows are numbered as live rows, like [DataFrame.get], and ranges include
+/// both ends.
+///
+/// ```dart
+/// final revenue = sales.ranges(amount.sum());
+/// revenue.over(0, 99);    // the first hundred sales
+/// revenue.buckets(4);     // four equal stretches of rows, in order
+/// ```
+final class RangeTotals<T> {
+  final DataFrame _frame;
+  final Agg<T> _agg;
+
+  // each distinct monoid the aggregation needs, with what it reads
+  final List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoids;
+
+  // one tree per monoid; null until the first read, or after a compaction
+  List<MirrorSegmentTree<Object?>>? _trees;
+  int _layout = -1;
+  bool _closed = false;
+
+  RangeTotals._(this._frame, this._agg) : _monoids = _monoidsIn(_agg);
+
+  static List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoidsIn(
+      Agg<Object?> agg) {
+    final monoids = <(Expr<Object?>, Monoid<Object?, Object?, Object?>)>{};
+    for (final part in agg._parts) {
+      final source = part.source;
+      if (source == null) continue;
+      switch (part.aggregation) {
+        case final Monoid<Object?, Object?, Object?> monoid:
+          monoids.add((source, monoid));
+        case final Derived<Object?, Object?> derived:
+          for (final monoid in derived.parts) {
+            monoids.add((source, monoid));
+          }
+        case final other:
+          throw ArgumentError.value(other, 'aggregation',
+              'Build aggregations from Monoid or Derived');
+      }
+    }
+    return monoids.toList();
+  }
+
+  /// The aggregation over live rows [first] to [last], both included.
+  T over(int first, int last) {
+    final trees = _sync();
+    final length = _frame.length;
+    RangeError.checkValidRange(first, last + 1, length, 'first', 'last');
+    if (first > last) {
+      return _finish(0, [for (final (_, m) in _monoids) m.identity]);
+    }
+    final start = _frame._locationAt(first);
+    final end = _frame._locationAt(last);
+    final states = <Object?>[];
+    for (var m = 0; m < _monoids.length; m++) {
+      final (source, monoid) = _monoids[m];
+      states.add(_rangeState(trees[m], source, monoid, start, end));
+    }
+    return _finish(last - first + 1, states);
+  }
+
+  /// The aggregation over every live row.
+  T get all {
+    final trees = _sync();
+    return _finish(_frame.length, [for (final tree in trees) tree.total]);
+  }
+
+  /// The aggregation over [count] stretches of rows of nearly equal size,
+  /// in order: one value per bar of a chart, say, however many rows there
+  /// are. Fewer come back when there are fewer rows than [count].
+  List<T> buckets(int count) {
+    RangeError.checkNotNegative(count, 'count');
+    _frame._flushPending();
+    final rows = _frame.length;
+    final parts = count < rows ? count : rows;
+    return [
+      for (var b = 0; b < parts; b++)
+        over(b * rows ~/ parts, (b + 1) * rows ~/ parts - 1),
+    ];
+  }
+
+  /// Stops keeping these ranges current; reading them afterwards throws.
+  void close() {
+    _closed = true;
+    _frame._rangeTotals.remove(this);
+  }
+
+  T _finish(int rows, List<Object?> states) {
+    final results = <Object?>[];
+    for (final part in _agg._parts) {
+      final source = part.source;
+      if (source == null) {
+        results.add(rows);
+        continue;
+      }
+      Object? resultOf(Monoid<Object?, Object?, Object?> monoid) {
+        final at = _monoids.indexWhere((e) => e.$1 == source && e.$2 == monoid);
+        return monoid.result(states[at]);
+      }
+
+      results.add(switch (part.aggregation) {
+        final Monoid<Object?, Object?, Object?> monoid => resultOf(monoid),
+        final Derived<Object?, Object?> derived =>
+          derived.compute([for (final m in derived.parts) resultOf(m)]),
+        _ => throw StateError('unreachable'),
+      });
+    }
+    return _agg._finish(results);
+  }
+
+  Object? _rangeState(
+      MirrorSegmentTree<Object?> tree,
+      Expr<Object?> source,
+      Monoid<Object?, Object?, Object?> monoid,
+      ({int chunk, int row}) start,
+      ({int chunk, int row}) end) {
+    final chunks = _frame._chunks;
+    Object? rows(int chunk, int from, int to) {
+      final segment = chunks[chunk];
+      return _foldRows(monoid, source._series(segment),
+          _frame._deleted[segment.id], from, to);
+    }
+
+    if (start.chunk == end.chunk) return rows(start.chunk, start.row, end.row);
+    final head = rows(start.chunk, start.row, chunks[start.chunk].length - 1);
+    final middle = tree.query(start.chunk + 1, end.chunk - 1);
+    final tail = rows(end.chunk, 0, end.row);
+    return monoid.combine(monoid.combine(head, middle), tail);
+  }
+
+  /// The trees, built on the first read or after a compaction.
+  List<MirrorSegmentTree<Object?>> _sync() {
+    if (_closed) throw StateError('These range totals were closed');
+    _frame._flushPending();
+    final trees = _trees;
+    if (trees != null && _layout == _frame._layout) return trees;
+    _layout = _frame._layout;
+    return _trees = [
+      for (final (source, monoid) in _monoids)
+        MirrorSegmentTree<Object?>(
+          identity: monoid.identity,
+          combine: monoid.combine,
+          commutative: monoid is CommMonoid<Object?, Object?, Object?>,
+          leaves: [
+            for (final chunk in _frame._chunks) _leaf(chunk, source, monoid)
+          ],
+        ),
+    ];
+  }
+
+  Object? _leaf(_FrameSegment chunk, Expr<Object?> source,
+          Monoid<Object?, Object?, Object?> monoid) =>
+      _foldRows(monoid, source._series(chunk), _frame._deleted[chunk.id], 0,
+          chunk.length - 1);
+
+  bool get _warm => _trees != null && _layout == _frame._layout;
+
+  /// Notes a chunk the frame just added at the end.
+  void _onChunkAdded(_FrameSegment chunk) {
+    if (!_warm) return;
+    for (var m = 0; m < _monoids.length; m++) {
+      final (source, monoid) = _monoids[m];
+      _trees![m].add(_leaf(chunk, source, monoid));
+    }
+  }
+
+  /// Notes that a row of [chunk] was deleted or edited.
+  void _onChunkChanged(_FrameSegment chunk) {
+    if (!_warm) return;
+    final position = _frame._chunkPosition(chunk.id);
+    for (var m = 0; m < _monoids.length; m++) {
+      final (source, monoid) = _monoids[m];
+      _trees![m][position] = _leaf(chunk, source, monoid);
+    }
+  }
+
+  bool _uses(String column) =>
+      _agg._parts.any((part) => part.source?._uses(column) ?? false);
+}
+
+/// Folds rows [from] to [to] of [series], both included, skipping missing
+/// and [deleted] rows, in row order.
+///
+/// Built-in count, sum, min and max read the typed arrays directly; min and
+/// max compare with `compareTo`, as the monoids do.
+Object? _foldRows(Monoid<Object?, Object?, Object?> monoid,
+    Series<Object?> series, Bitset? deleted, int from, int to) {
+  if (monoid is _Builtin &&
+      (series is IntSeries ||
+          series is LongSeries ||
+          series is FloatSeries ||
+          series is DoubleSeries)) {
+    final skip = _rowsLeftOut(series, deleted);
+    switch ((monoid as _Builtin).kernel) {
+      case _Kernel.count:
+        var count = 0;
+        for (var row = from; row <= to; row++) {
+          if (skip == null || !skip[row]) count++;
+        }
+        return count;
+      case _Kernel.sum:
+        return switch (series) {
+          IntSeries(:final tensor) =>
+            _sumWhole(tensor.buffer, tensor.offset, deleted, from, to),
+          LongSeries(:final tensor) =>
+            _sumWhole(tensor.buffer, tensor.offset, deleted, from, to),
+          FloatSeries(:final tensor) =>
+            _sumDecimal(tensor.buffer, tensor.offset, deleted, from, to),
+          DoubleSeries(:final tensor) =>
+            _sumDecimal(tensor.buffer, tensor.offset, deleted, from, to),
+          _ => throw StateError('Not a numeric series'),
+        };
+      case _Kernel.min || _Kernel.max:
+        final lowest = (monoid as _Builtin).kernel == _Kernel.min;
+        return switch (series) {
+          IntSeries(:final tensor) =>
+            _pickWhole(tensor.buffer, tensor.offset, skip, from, to, lowest),
+          LongSeries(:final tensor) =>
+            _pickWhole(tensor.buffer, tensor.offset, skip, from, to, lowest),
+          FloatSeries(:final tensor) =>
+            _pickDecimal(tensor.buffer, tensor.offset, skip, from, to, lowest),
+          DoubleSeries(:final tensor) =>
+            _pickDecimal(tensor.buffer, tensor.offset, skip, from, to, lowest),
+          _ => throw StateError('Not a numeric series'),
+        };
+      default:
+    }
+  }
+  var state = monoid.identity;
+  for (var row = from; row <= to; row++) {
+    if (deleted != null && deleted[row]) continue;
+    final value = series.valueAt(row);
+    if (value == null) continue;
+    state = monoid.combine(state, monoid.lift(value));
+  }
+  return state;
+}
+
+// missing rows hold a zero placeholder, so sums skip only deleted rows
+
+int _sumWhole(List<int> data, int offset, Bitset? deleted, int from, int to) {
+  var sum = 0;
+  for (var row = from; row <= to; row++) {
+    if (deleted == null || !deleted[row]) sum += data[offset + row];
+  }
+  return sum;
+}
+
+double _sumDecimal(
+    List<double> data, int offset, Bitset? deleted, int from, int to) {
+  var sum = 0.0;
+  for (var row = from; row <= to; row++) {
+    if (deleted == null || !deleted[row]) sum += data[offset + row];
+  }
+  return sum;
+}
+
+int? _pickWhole(
+    List<int> data, int offset, Bitset? skip, int from, int to, bool lowest) {
+  int? best;
+  for (var row = from; row <= to; row++) {
+    if (skip != null && skip[row]) continue;
+    final value = data[offset + row];
+    if (best == null || (lowest ? value < best : value > best)) best = value;
+  }
+  return best;
+}
+
+double? _pickDecimal(List<double> data, int offset, Bitset? skip, int from,
+    int to, bool lowest) {
+  double? best;
+  for (var row = from; row <= to; row++) {
+    if (skip != null && skip[row]) continue;
+    final value = data[offset + row];
+    if (best == null) {
+      best = value;
+      continue;
+    }
+    final order = value.compareTo(best);
+    if (lowest ? order < 0 : order > 0) best = value;
+  }
+  return best;
+}

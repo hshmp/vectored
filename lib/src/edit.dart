@@ -17,6 +17,9 @@ extension on DataFrame {
   /// Replaces the cells of live row [index] given in [values], by column
   /// position. Every value is checked first, so a bad edit changes
   /// nothing.
+  Iterable<RangeTotals<Object?>> _frameRanges(Iterable<String> columns) =>
+      _rangeTotals.where((ranges) => columns.any(ranges._uses));
+
   void _edit(int index, Map<int, Object?> values) {
     if (values.isEmpty) return;
     _flushPending();
@@ -89,6 +92,9 @@ extension on DataFrame {
     }
     for (final live in liveGroups) {
       live._onRowAdded(chunk, row);
+    }
+    for (final ranges in _frameRanges(replacements.keys)) {
+      ranges._onChunkChanged(chunk);
     }
   }
 }
