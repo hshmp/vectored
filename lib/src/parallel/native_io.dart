@@ -98,6 +98,77 @@ Uint8List ownedUint8(int length) {
   return list;
 }
 
+/// A copy of [data] in native memory that nothing owns yet; one isolate
+/// must adopt it, as with [adoptInt32], or it is never freed.
+int rawCopy(TypedData data) {
+  final bytes = data.lengthInBytes;
+  final pointer = _allocate(bytes).cast<Uint8>();
+  pointer
+      .asTypedList(bytes)
+      .setAll(0, data.buffer.asUint8List(data.offsetInBytes, bytes));
+  return pointer.address;
+}
+
+/// Takes ownership of native memory at [address], made by [rawCopy] in
+/// any isolate: it is freed once the returned list is no longer used.
+Int32List adoptInt32(int address, int length) {
+  final pointer = Pointer<Int32>.fromAddress(address);
+  final list = pointer.asTypedList(length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return list;
+}
+
+/// Takes ownership of native memory at [address], made by [rawCopy] in
+/// any isolate: it is freed once the returned list is no longer used.
+Int64List adoptInt64(int address, int length) {
+  final pointer = Pointer<Int64>.fromAddress(address);
+  final list = pointer.asTypedList(length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return list;
+}
+
+/// Takes ownership of native memory at [address], made by [rawCopy] in
+/// any isolate: it is freed once the returned list is no longer used.
+Float32List adoptFloat32(int address, int length) {
+  final pointer = Pointer<Float>.fromAddress(address);
+  final list = pointer.asTypedList(length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return list;
+}
+
+/// Takes ownership of native memory at [address], made by [rawCopy] in
+/// any isolate: it is freed once the returned list is no longer used.
+Float64List adoptFloat64(int address, int length) {
+  final pointer = Pointer<Double>.fromAddress(address);
+  final list = pointer.asTypedList(length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return list;
+}
+
+/// Takes ownership of native memory at [address], made by [rawCopy] in
+/// any isolate: it is freed once the returned list is no longer used.
+Uint32List adoptUint32(int address, int length) {
+  final pointer = Pointer<Uint32>.fromAddress(address);
+  final list = pointer.asTypedList(length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return list;
+}
+
+/// Takes ownership of native memory at [address], made by [rawCopy] in
+/// any isolate: it is freed once the returned list is no longer used.
+Uint8List adoptUint8(int address, int length) {
+  final pointer = Pointer<Uint8>.fromAddress(address);
+  final list = pointer.asTypedList(length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return list;
+}
+
 // views onto memory another isolate owns; they never free it
 
 Int32List viewInt32(int address, int length) =>

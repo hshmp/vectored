@@ -264,3 +264,167 @@ extension on DataFrame {
     ];
   }
 }
+
+// copying rows on the workers
+
+/// Fields per column in a worker's report: length, values, byte length,
+/// offsets and missing-value flags.
+const int _recordFields = 5;
+
+/// [series] copied into native memory nothing owns yet, as a worker
+/// reports it; the waiting table adopts it with [_adopt].
+List<int> _export(Series<Object?> series) {
+  final stored = _untag(series);
+  final missing = stored.nulls;
+  final nulls = missing == null ? 0 : native.rawCopy(missing.words);
+  final length = series.length;
+  return switch (stored) {
+    IntSeries(:final tensor) => [
+        length,
+        native.rawCopy(Int32List.sublistView(
+            tensor.buffer, tensor.offset, tensor.offset + length)),
+        0,
+        0,
+        nulls,
+      ],
+    LongSeries(:final tensor) => [
+        length,
+        native.rawCopy(Int64List.sublistView(
+            tensor.buffer, tensor.offset, tensor.offset + length)),
+        0,
+        0,
+        nulls,
+      ],
+    FloatSeries(:final tensor) => [
+        length,
+        native.rawCopy(Float32List.sublistView(
+            tensor.buffer, tensor.offset, tensor.offset + length)),
+        0,
+        0,
+        nulls,
+      ],
+    DoubleSeries(:final tensor) => [
+        length,
+        native.rawCopy(Float64List.sublistView(
+            tensor.buffer, tensor.offset, tensor.offset + length)),
+        0,
+        0,
+        nulls,
+      ],
+    BoolSeries(:final values) => [
+        length,
+        native.rawCopy(values.words),
+        0,
+        0,
+        nulls
+      ],
+    StringSeries(:final text) => [
+        length,
+        native.rawCopy(text.bytes),
+        text.bytes.length,
+        native.rawCopy(text.offsets),
+        nulls,
+      ],
+    _ => throw StateError('No native form for ${series.runtimeType}'),
+  };
+}
+
+/// The series a worker reported at [at] in [records], taking ownership of
+/// its native memory.
+Series<Object?> _adopt(
+    String name, ColumnKind kind, Int64List records, int at) {
+  final length = records[at];
+  final data = records[at + 1];
+  final words = (length + 31) >> 5;
+  final missing = records[at + 4] == 0
+      ? null
+      : Bitset.wrap(length, native.adoptUint32(records[at + 4], words));
+  final Series<Object?> stored = switch (_storageKind(kind)) {
+    ColumnKind.ints => IntSeries(
+        name, IntTensor.wrap(native.adoptInt32(data, length)),
+        nulls: missing),
+    ColumnKind.longs => LongSeries(
+        name, LongTensor.wrap(native.adoptInt64(data, length)),
+        nulls: missing),
+    ColumnKind.floats => FloatSeries(
+        name, FloatTensor.wrap(native.adoptFloat32(data, length)),
+        nulls: missing),
+    ColumnKind.doubles => DoubleSeries(
+        name, DoubleTensor.wrap(native.adoptFloat64(data, length)),
+        nulls: missing),
+    ColumnKind.bools => BoolSeries(
+        name, Bitset.wrap(length, native.adoptUint32(data, words)),
+        nulls: missing),
+    ColumnKind.strings => StringSeries.fromText(
+        name,
+        TextSeries.fromBytes(name, native.adoptUint8(data, records[at + 2]),
+            native.adoptInt32(records[at + 3], length + 1)),
+        nulls: missing),
+    _ => throw StateError('No native form for ${kind.label}'),
+  };
+  return _retag(kind, stored);
+}
+
+/// Copies each chunk's [selected] rows of every column in [names] into
+/// native memory, reporting where into [out] from chunk [first] on.
+void Function() _filterJob(List<_ChunkView> sources, List<Uint32List> selected,
+        List<String> names, int out, int outLength, int first) =>
+    () {
+      final records = native.viewInt64(out, outLength);
+      for (var i = 0; i < sources.length; i++) {
+        final rows = Bitset.wrap(sources[i].length, selected[i]).toIndices();
+        if (rows.isEmpty) continue;
+        final segment = sources[i].toSegment();
+        final base = (first + i) * names.length * _recordFields;
+        for (var c = 0; c < names.length; c++) {
+          records.setAll(base + c * _recordFields,
+              _export(DataFrame._takeSeries(segment.columns[names[c]]!, rows)));
+        }
+      }
+    };
+
+extension on DataFrame {
+  /// The [live] rows of each chunk as a new table, copied on the pool;
+  /// `null` to copy them on one core instead.
+  DataFrame? _parallelFilter(List<Bitset> live) {
+    final pool = _activePool;
+    if (pool == null) return null;
+    // a few surviving rows copy faster here than handing them out
+    var kept = 0;
+    for (final rows in live) {
+      kept += rows.count;
+    }
+    if (kept < _parallelRows) return null;
+    final columns = _schema._columns;
+    final views = _nativeViews({for (final column in columns) column.name});
+    if (views == null) return null;
+    final names = [for (final column in columns) column.name];
+    final out =
+        native.ownedInt64(_chunks.length * names.length * _recordFields);
+    final address = native.addressOf(out)!;
+    pool.runAndWait([
+      for (final (from, to) in _batches(pool))
+        _filterJob(
+            views.sublist(from, to),
+            [for (var i = from; i < to; i++) live[i].words],
+            names,
+            address,
+            out.length,
+            from),
+    ]);
+    final chunks = <_FrameSegment>[];
+    for (var i = 0; i < _chunks.length; i++) {
+      if (live[i].count == 0) continue;
+      final base = i * names.length * _recordFields;
+      chunks.add(_FrameSegment(
+        _SeriesChunk({
+          for (var c = 0; c < names.length; c++)
+            names[c]: _adopt(
+                names[c], columns[c].kind, out, base + c * _recordFields),
+        }),
+        DataFrame._newSegmentId(),
+      ));
+    }
+    return _fromSelectedChunks(chunks);
+  }
+}

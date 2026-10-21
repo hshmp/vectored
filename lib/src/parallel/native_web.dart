@@ -17,6 +17,15 @@ Float64List ownedFloat64(int length) => _unsupported();
 Uint32List ownedUint32(int length) => _unsupported();
 Uint8List ownedUint8(int length) => _unsupported();
 
+int rawCopy(TypedData data) => _unsupported();
+
+Int32List adoptInt32(int address, int length) => _unsupported();
+Int64List adoptInt64(int address, int length) => _unsupported();
+Float32List adoptFloat32(int address, int length) => _unsupported();
+Float64List adoptFloat64(int address, int length) => _unsupported();
+Uint32List adoptUint32(int address, int length) => _unsupported();
+Uint8List adoptUint8(int address, int length) => _unsupported();
+
 Int32List viewInt32(int address, int length) => _unsupported();
 Int64List viewInt64(int address, int length) => _unsupported();
 Float32List viewFloat32(int address, int length) => _unsupported();

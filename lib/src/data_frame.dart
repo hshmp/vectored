@@ -779,6 +779,13 @@ class DataFrame {
     final condition = _prepare(where);
     final selectedChunks = <_FrameSegment>[];
     final selections = _selections(condition);
+    if (_activePool != null) {
+      final live = [
+        for (var i = 0; i < _chunks.length; i++)
+          _liveRows(selections[i], _chunks[i]),
+      ];
+      if (_parallelFilter(live) case final frame?) return frame;
+    }
     for (var i = 0; i < _chunks.length; i++) {
       _appendSelectedChunk(
         _chunks[i],

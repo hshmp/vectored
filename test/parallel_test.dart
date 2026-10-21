@@ -73,8 +73,10 @@ void main() {
             equals(single.mask(condition).toIndices()));
         final a = pooled.filter(condition);
         final b = single.filter(condition);
-        expect(a.values(n), equals(b.values(n)));
-        expect(a.values(word), equals(b.values(word)));
+        for (final column in [n, x, word, flag, day, at]) {
+          expect(a.values(column), equals(b.values(column)),
+              reason: '${column.name} after $condition');
+        }
         expect(pooled.view(condition).length,
             equals(single.view(condition).length));
       }
@@ -99,6 +101,32 @@ void main() {
     same();
     expect(pooled.sum(n), equals(single.sum(n)));
     expect(linked.values(x), equals(linkedBefore));
+  });
+
+  test('copied rows live on: edit, total and compact them', () {
+    final pooled = DataFrame.of(data(5), workers: pool);
+    final single = DataFrame.of(data(5));
+    final a = pooled.filter(n.gt(-300));
+    final b = single.filter(n.gt(-300));
+    final random = Random(6);
+    for (var i = 0; i < 2000; i++) {
+      final row = random.nextInt(b.length);
+      if (i.isEven) {
+        a.deleteRow(row);
+        b.deleteRow(row);
+      } else {
+        a.set(x, row, i / 8);
+        b.set(x, row, i / 8);
+      }
+    }
+    a.compact();
+    b.compact();
+    for (final column in [n, x, word, flag, day, at]) {
+      expect(a.values(column), equals(b.values(column)));
+    }
+    expect(a.sum(x), equals(b.sum(x)));
+    expect(a.filter(word.contains('5')).values(n),
+        equals(b.filter(word.contains('5')).values(n)));
   });
 
   test('tables made from a pooled table use the pool too', () {
