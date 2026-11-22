@@ -30,8 +30,11 @@ try {
     Write-Host "Compiling Vectored..."
     & dart compile exe bin/frontier_benchmark.dart -o $exePath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Dart compilation failed." }
-    Write-Host "Running Vectored..."
-    $lines += & $exePath
+    foreach ($cores in @("1", "all")) {
+      Write-Host "Running Vectored ($cores)..."
+      $lines += & $exePath $cores
+      if ($LASTEXITCODE -ne 0) { throw "Vectored ($cores) failed." }
+    }
 
     $runs = @(
       @{ Library = "pandas"; Cores = "1 core"; Env = @{} },
@@ -70,7 +73,7 @@ try {
     }
     $table += "| $operation | " + ($cells -join " | ") + " |"
   }
-  $header = "# Frontier benchmark, $stamp`n`n1M rows, 2 warm-up runs then the median of 7 (edits: 200 per run, median of 3), results materialized. Vectored runs on one core.`n"
+  $header = "# Frontier benchmark, $stamp`n`n1M rows, 2 warm-up runs then the median of 7 (edits: 200 per run, median of 3), results materialized. Vectored runs each mode in its own process after one untimed pass of the whole suite; all cores means a worker pool with one worker per core.`n"
   Set-Content -Path $outputPath -Value ($header + "`n" + ($table -join "`n"))
   $results | Export-Csv -NoTypeInformation -Path ([System.IO.Path]::ChangeExtension($outputPath, ".csv"))
   Write-Host ""

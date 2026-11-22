@@ -73,6 +73,7 @@ def run_pandas(_):
     yield lib, "join only-matches on text keys 1M x 50k", timed(lambda: words.merge(half_words, on="word"))
     yield lib, "foundIn filter 1M", timed(lambda: facts[facts["id"].isin(half["id"])])
     yield lib, "not foundIn filter 1M", timed(lambda: facts[~facts["id"].isin(half["id"])])
+    yield lib, "compare filter 1M (keeps half)", timed(lambda: facts[facts["value"] > N / 6])
     yield lib, "distinct on id 1M", timed(lambda: facts.drop_duplicates(subset=["id"]))
     yield lib, "distinct whole rows 1M", timed(lambda: facts.drop_duplicates())
     yield lib, "group by id sum 1M (100k groups)", timed(lambda: facts.groupby("id")["value"].sum())
@@ -108,6 +109,7 @@ def run_polars(cores):
         lambda: words.join(half_words, on="word", how="inner"))
     yield lib, "foundIn filter 1M", timed(lambda: facts.join(half, on="id", how="semi"))
     yield lib, "not foundIn filter 1M", timed(lambda: facts.join(half, on="id", how="anti"))
+    yield lib, "compare filter 1M (keeps half)", timed(lambda: facts.filter(pl.col("value") > N / 6))
     yield lib, "distinct on id 1M", timed(
         lambda: facts.unique(subset=["id"], keep="first", maintain_order=True))
     yield lib, "distinct whole rows 1M", timed(lambda: facts.unique(keep="first", maintain_order=True))
@@ -148,6 +150,7 @@ def run_duckdb(cores):
     yield lib, "join only-matches on text keys 1M x 50k", timed(make("SELECT * FROM words JOIN half_words USING (word)"))
     yield lib, "foundIn filter 1M", timed(make("SELECT * FROM facts SEMI JOIN half USING (id)"))
     yield lib, "not foundIn filter 1M", timed(make("SELECT * FROM facts ANTI JOIN half USING (id)"))
+    yield lib, "compare filter 1M (keeps half)", timed(make(f"SELECT * FROM facts WHERE value > {N / 6}"))
     yield lib, "distinct on id 1M", timed(make("SELECT DISTINCT ON (id) * FROM facts"))
     yield lib, "distinct whole rows 1M", timed(make("SELECT DISTINCT * FROM facts"))
     yield lib, "group by id sum 1M (100k groups)", timed(make("SELECT id, sum(value) FROM facts GROUP BY id"))
