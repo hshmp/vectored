@@ -1,4 +1,5 @@
 @TestOn('vm')
+@Tags(['pool'])
 library;
 
 import 'dart:typed_data';

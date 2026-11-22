@@ -10,21 +10,14 @@ Never _unsupported() =>
 
 int? addressOf(TypedData list) => null;
 
-Int32List ownedInt32(int length) => _unsupported();
-Int64List ownedInt64(int length) => _unsupported();
-Float32List ownedFloat32(int length) => _unsupported();
-Float64List ownedFloat64(int length) => _unsupported();
-Uint32List ownedUint32(int length) => _unsupported();
-Uint8List ownedUint8(int length) => _unsupported();
+Int32List ownedInt32(int length, {bool zeroed = true}) => _unsupported();
+Int64List ownedInt64(int length, {bool zeroed = true}) => _unsupported();
+Float32List ownedFloat32(int length, {bool zeroed = true}) => _unsupported();
+Float64List ownedFloat64(int length, {bool zeroed = true}) => _unsupported();
+Uint32List ownedUint32(int length, {bool zeroed = true}) => _unsupported();
+Uint8List ownedUint8(int length, {bool zeroed = true}) => _unsupported();
 
-int rawCopy(TypedData data) => _unsupported();
-
-Int32List adoptInt32(int address, int length) => _unsupported();
-Int64List adoptInt64(int address, int length) => _unsupported();
-Float32List adoptFloat32(int address, int length) => _unsupported();
-Float64List adoptFloat64(int address, int length) => _unsupported();
-Uint32List adoptUint32(int address, int length) => _unsupported();
-Uint8List adoptUint8(int address, int length) => _unsupported();
+void markAddress(TypedData view, int address) => _unsupported();
 
 Int32List viewInt32(int address, int length) => _unsupported();
 Int64List viewInt64(int address, int length) => _unsupported();
@@ -32,6 +25,17 @@ Float32List viewFloat32(int address, int length) => _unsupported();
 Float64List viewFloat64(int address, int length) => _unsupported();
 Uint32List viewUint32(int address, int length) => _unsupported();
 Uint8List viewUint8(int address, int length) => _unsupported();
+
+void gather32(int source, int target, Int32List rows, int count) =>
+    _unsupported();
+void gather64(int source, int target, Int32List rows, int count) =>
+    _unsupported();
+void gatherBits(int source, int target, Int32List rows, int count) =>
+    _unsupported();
+int textBytes(int offsets, Int32List rows, int count) => _unsupported();
+void gatherText(int bytes, int offsets, int byteLength, Int32List rows,
+        int count, int targetBytes, int targetOffsets) =>
+    _unsupported();
 
 final class Latch {
   final int address = 0;

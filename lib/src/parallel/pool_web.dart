@@ -14,7 +14,7 @@ final class WorkerPool {
 
   bool get isClosed => true;
 
-  void runAndWait(List<void Function()> jobs) =>
+  void runAndWait(List<void Function()> jobs, {Object? keepAlive}) =>
       throw UnsupportedError('Worker pools need dart:ffi');
 
   Future<List<R>> run<R>(List<R Function()> jobs) =>

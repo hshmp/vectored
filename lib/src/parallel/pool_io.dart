@@ -28,6 +28,9 @@ final class WorkerPool {
   int _next = 0;
   bool _closed = false;
 
+  // what running jobs reach only by address; see [runAndWait]
+  final List<Object?> _held = [];
+
   WorkerPool._(this._isolates, this._workers, this._latch);
 
   /// Starts [size] worker isolates; one per CPU core suits most work.
@@ -57,14 +60,21 @@ final class WorkerPool {
   /// ports, native pointers or finalizers. Jobs report back through
   /// native memory they were given the address of. The first job to fail
   /// throws here, once every job has finished.
-  void runAndWait(List<void Function()> jobs) {
+  ///
+  /// Native memory is freed once the lists that own it are no longer used,
+  /// and a job's bare address doesn't count as a use, so pass the lists the
+  /// jobs read or write as [keepAlive]: the pool holds them until every job
+  /// is done.
+  void runAndWait(List<void Function()> jobs, {Object? keepAlive}) {
     _checkOpen();
     if (jobs.isEmpty) return;
     _latch.reset(jobs.length);
+    _held.add(keepAlive);
     for (final job in jobs) {
       _workers[_next++ % _workers.length].send((_latch.address, job));
     }
     final error = _latch.wait();
+    _held.removeLast();
     if (error != null) {
       throw StateError('A worker job failed: ${utf8.decode(error)}');
     }

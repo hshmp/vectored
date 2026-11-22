@@ -1,0 +1,11 @@
+# Worker pools read native memory that the garbage collector frees, and
+# compiled code can end an object's life sooner than the JIT does, so a
+# lifetime mistake that passes `dart test` can crash a compiled app.
+# Before committing pool changes, also run: dart test -P compiled
+tags:
+  pool:
+
+presets:
+  compiled:
+    compilers: [exe]
+    include_tags: pool

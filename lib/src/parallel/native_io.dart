@@ -32,142 +32,75 @@ Pointer<Void> _allocate(int bytes) {
 /// in Dart memory.
 int? addressOf(TypedData list) => _addresses[list];
 
-/// A new zeroed list in native memory, freed when the list is no longer
-/// used.
-Int32List ownedInt32(int length) {
+/// A new list in native memory, freed when the list is no longer used;
+/// zeroed unless [zeroed] is false, for callers that fill every value.
+Int32List ownedInt32(int length, {bool zeroed = true}) {
   final pointer = _allocate(length * 4).cast<Int32>();
   final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast())
-    ..fillRange(0, length, 0);
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  if (zeroed) list.fillRange(0, length, 0);
   _addresses[list] = pointer.address;
   return list;
 }
 
-/// A new zeroed list in native memory, freed when the list is no longer
-/// used.
-Int64List ownedInt64(int length) {
+/// A new list in native memory, freed when the list is no longer used;
+/// zeroed unless [zeroed] is false, for callers that fill every value.
+Int64List ownedInt64(int length, {bool zeroed = true}) {
   final pointer = _allocate(length * 8).cast<Int64>();
   final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast())
-    ..fillRange(0, length, 0);
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  if (zeroed) list.fillRange(0, length, 0);
   _addresses[list] = pointer.address;
   return list;
 }
 
-/// A new zeroed list in native memory, freed when the list is no longer
-/// used.
-Float32List ownedFloat32(int length) {
+/// A new list in native memory, freed when the list is no longer used;
+/// zeroed unless [zeroed] is false, for callers that fill every value.
+Float32List ownedFloat32(int length, {bool zeroed = true}) {
   final pointer = _allocate(length * 4).cast<Float>();
   final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast())
-    ..fillRange(0, length, 0);
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  if (zeroed) list.fillRange(0, length, 0);
   _addresses[list] = pointer.address;
   return list;
 }
 
-/// A new zeroed list in native memory, freed when the list is no longer
-/// used.
-Float64List ownedFloat64(int length) {
+/// A new list in native memory, freed when the list is no longer used;
+/// zeroed unless [zeroed] is false, for callers that fill every value.
+Float64List ownedFloat64(int length, {bool zeroed = true}) {
   final pointer = _allocate(length * 8).cast<Double>();
   final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast())
-    ..fillRange(0, length, 0);
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  if (zeroed) list.fillRange(0, length, 0);
   _addresses[list] = pointer.address;
   return list;
 }
 
-/// A new zeroed list in native memory, freed when the list is no longer
-/// used.
-Uint32List ownedUint32(int length) {
+/// A new list in native memory, freed when the list is no longer used;
+/// zeroed unless [zeroed] is false, for callers that fill every value.
+Uint32List ownedUint32(int length, {bool zeroed = true}) {
   final pointer = _allocate(length * 4).cast<Uint32>();
   final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast())
-    ..fillRange(0, length, 0);
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  if (zeroed) list.fillRange(0, length, 0);
   _addresses[list] = pointer.address;
   return list;
 }
 
-/// A new zeroed list in native memory, freed when the list is no longer
-/// used.
-Uint8List ownedUint8(int length) {
+/// A new list in native memory, freed when the list is no longer used;
+/// zeroed unless [zeroed] is false, for callers that fill every value.
+Uint8List ownedUint8(int length, {bool zeroed = true}) {
   final pointer = _allocate(length).cast<Uint8>();
   final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast())
-    ..fillRange(0, length, 0);
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  if (zeroed) list.fillRange(0, length, 0);
   _addresses[list] = pointer.address;
   return list;
 }
 
-/// A copy of [data] in native memory that nothing owns yet; one isolate
-/// must adopt it, as with [adoptInt32], or it is never freed.
-int rawCopy(TypedData data) {
-  final bytes = data.lengthInBytes;
-  final pointer = _allocate(bytes).cast<Uint8>();
-  pointer
-      .asTypedList(bytes)
-      .setAll(0, data.buffer.asUint8List(data.offsetInBytes, bytes));
-  return pointer.address;
-}
-
-/// Takes ownership of native memory at [address], made by [rawCopy] in
-/// any isolate: it is freed once the returned list is no longer used.
-Int32List adoptInt32(int address, int length) {
-  final pointer = Pointer<Int32>.fromAddress(address);
-  final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast());
-  _addresses[list] = address;
-  return list;
-}
-
-/// Takes ownership of native memory at [address], made by [rawCopy] in
-/// any isolate: it is freed once the returned list is no longer used.
-Int64List adoptInt64(int address, int length) {
-  final pointer = Pointer<Int64>.fromAddress(address);
-  final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast());
-  _addresses[list] = address;
-  return list;
-}
-
-/// Takes ownership of native memory at [address], made by [rawCopy] in
-/// any isolate: it is freed once the returned list is no longer used.
-Float32List adoptFloat32(int address, int length) {
-  final pointer = Pointer<Float>.fromAddress(address);
-  final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast());
-  _addresses[list] = address;
-  return list;
-}
-
-/// Takes ownership of native memory at [address], made by [rawCopy] in
-/// any isolate: it is freed once the returned list is no longer used.
-Float64List adoptFloat64(int address, int length) {
-  final pointer = Pointer<Double>.fromAddress(address);
-  final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast());
-  _addresses[list] = address;
-  return list;
-}
-
-/// Takes ownership of native memory at [address], made by [rawCopy] in
-/// any isolate: it is freed once the returned list is no longer used.
-Uint32List adoptUint32(int address, int length) {
-  final pointer = Pointer<Uint32>.fromAddress(address);
-  final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast());
-  _addresses[list] = address;
-  return list;
-}
-
-/// Takes ownership of native memory at [address], made by [rawCopy] in
-/// any isolate: it is freed once the returned list is no longer used.
-Uint8List adoptUint8(int address, int length) {
-  final pointer = Pointer<Uint8>.fromAddress(address);
-  final list = pointer.asTypedList(length,
-      finalizer: _freePointer.cast(), token: pointer.cast());
-  _addresses[list] = address;
-  return list;
-}
+/// Records that [view], a view into a list this library owns, starts at
+/// [address], so [addressOf] finds it; the view keeps that list alive.
+void markAddress(TypedData view, int address) => _addresses[view] = address;
 
 // views onto memory another isolate owns; they never free it
 
@@ -188,6 +121,88 @@ Uint32List viewUint32(int address, int length) =>
 
 Uint8List viewUint8(int address, int length) =>
     Pointer<Uint8>.fromAddress(address).asTypedList(length);
+
+// copying chosen rows between native addresses, for workers: nothing is
+// allocated, so workers never pause each other for garbage collection
+
+/// Copies the 4-byte values at [rows] of [source] to [target], in order.
+void gather32(int source, int target, Int32List rows, int count) {
+  final from = Pointer<Int32>.fromAddress(source);
+  final to = Pointer<Int32>.fromAddress(target);
+  for (var j = 0; j < count; j++) {
+    to[j] = from[rows[j]];
+  }
+}
+
+/// Copies the 8-byte values at [rows] of [source] to [target], in order.
+void gather64(int source, int target, Int32List rows, int count) {
+  final from = Pointer<Int64>.fromAddress(source);
+  final to = Pointer<Int64>.fromAddress(target);
+  for (var j = 0; j < count; j++) {
+    to[j] = from[rows[j]];
+  }
+}
+
+/// Copies the flag bits at [rows] of the words at [source] into the words
+/// at [target], in order, writing whole words, unused high bits clear.
+void gatherBits(int source, int target, Int32List rows, int count) {
+  final from = Pointer<Uint32>.fromAddress(source);
+  final to = Pointer<Uint32>.fromAddress(target);
+  var word = 0;
+  for (var j = 0; j < count; j++) {
+    final row = rows[j];
+    if ((from[row >> 5] >> (row & 31)) & 1 != 0) word |= 1 << (j & 31);
+    if (j & 31 == 31) {
+      to[j >> 5] = word;
+      word = 0;
+    }
+  }
+  if (count & 31 != 0) to[count >> 5] = word;
+}
+
+/// The UTF-8 bytes the text at [rows] takes, with row offsets at
+/// [offsets].
+int textBytes(int offsets, Int32List rows, int count) {
+  final at = Pointer<Int32>.fromAddress(offsets);
+  var total = 0;
+  for (var j = 0; j < count; j++) {
+    final row = rows[j];
+    total += at[row + 1] - at[row];
+  }
+  return total;
+}
+
+/// Copies the text at [rows], packed as [byteLength] bytes at [bytes] with
+/// row offsets at [offsets], into [targetBytes], writing its row offsets,
+/// from 0, to [targetOffsets].
+void gatherText(int bytes, int offsets, int byteLength, Int32List rows,
+    int count, int targetBytes, int targetOffsets) {
+  final at = Pointer<Int32>.fromAddress(offsets);
+  final from = Pointer<Uint8>.fromAddress(bytes).asTypedList(byteLength);
+  final ends = Pointer<Int32>.fromAddress(targetOffsets);
+  var total = 0;
+  for (var j = 0; j < count; j++) {
+    final row = rows[j];
+    total += at[row + 1] - at[row];
+  }
+  final to = Pointer<Uint8>.fromAddress(targetBytes).asTypedList(total);
+  var out = 0;
+  ends[0] = 0;
+  for (var j = 0; j < count; j++) {
+    final row = rows[j];
+    final start = at[row];
+    final end = at[row + 1];
+    if (end - start < 16) {
+      for (var b = start; b < end; b++) {
+        to[out++] = from[b];
+      }
+    } else {
+      to.setRange(out, out + end - start, from, start);
+      out += end - start;
+    }
+    ends[j + 1] = out;
+  }
+}
 
 // the OS's own lock and condition variable
 
