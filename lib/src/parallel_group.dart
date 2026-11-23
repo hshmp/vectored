@@ -603,6 +603,29 @@ extension on DataFrame {
     );
   }
 
+  /// The first live row of every value of [key], in first-seen order, as
+  /// each one's chunk and row there, found on the pool; `null` to find
+  /// them on one core instead.
+  (Int32List, Int32List)? _parallelFirstRows(Expr<Object?> key) {
+    if (key is! Column<Object?>) return null;
+    final slotted = _slotGroups(key, const [], const [], const []);
+    if (slotted == null) return null;
+    final (:order, :firsts, merged: _, job: _, low: _, span: _) = slotted;
+    final chunkOf = Int32List(order.length);
+    final rowOf = Int32List(order.length);
+    // first rows are stored row numbers, ascending in group order
+    var c = 0;
+    var start = 0;
+    for (var g = 0; g < order.length; g++) {
+      final row = firsts[order[g]];
+      while (row >= start + _chunks[c].length) {
+        start += _chunks[c++].length;
+      }
+      chunkOf[g] = c;
+      rowOf[g] = row - start;
+    }
+    return (chunkOf, rowOf);
+  }
 }
 
 /// Native buffers a pool's grouping reuses from call to call.

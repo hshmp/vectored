@@ -271,6 +271,45 @@ void main() {
         single.groupBy([code]).agg(aggs), 'code after deletes');
   });
 
+  test('pooled distinct keeps the rows one core keeps', () {
+    final code = Column.ints('code').nullable;
+    final serial = Column.longs('serial');
+    final price = Column.doubles('price').nullable;
+    final random = Random(40);
+    List<ColumnData<Object?>> columns() => [
+          code.of([
+            for (var i = 0; i < rows; i++)
+              random.nextInt(9) == 0 ? null : random.nextInt(3000) * 3 - 900,
+          ]),
+          serial.of([for (var i = 0; i < rows; i++) (i * 7919) % 5000]),
+          price.of([
+            for (var i = 0; i < rows; i++)
+              random.nextInt(5) == 0 ? null : random.nextInt(1000) / 8,
+          ]),
+        ];
+    final data = columns();
+    final pooled = DataFrame.of(data, workers: pool);
+    final single = DataFrame.of(data);
+    void same(String reason) {
+      for (final key in [code, serial]) {
+        final a = pooled.distinct(on: [key]);
+        final b = single.distinct(on: [key]);
+        for (final column in [code, serial, price]) {
+          expect(a.values(column), equals(b.values(column)),
+              reason: '$reason, on ${key.name}, ${column.name}');
+        }
+      }
+    }
+
+    same('as made');
+    for (var i = 0; i < 2000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    same('after deletes');
+  });
+
   test('pooled decimal sums are accurate however rows are split', () {
     // each 1.0 hides between 1e16 and -1e16, which plain adding loses;
     // groups span every worker's rows, so their totals must merge

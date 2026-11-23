@@ -844,6 +844,11 @@ extension SetLogic on DataFrame {
       key._validate(_schema);
     }
     _flushPending();
+    if (keys.length == 1) {
+      if (_parallelFirstRows(keys.single) case (final chunkOf, final rowOf)) {
+        return _gatherPicked(chunkOf, rowOf, chunkOf.length);
+      }
+    }
     final encoder = _rowEncoder(keys);
     final (chunkOf, rowOf) = _firstRowsById(this, keys, encoder);
     return _gatherPicked(chunkOf, rowOf, encoder.groupCount);
