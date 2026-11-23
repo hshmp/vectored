@@ -756,22 +756,39 @@ Int64List _rowHashes(List<Series<Object?>> series, int length) {
 @pragma('vm:prefer-inline')
 int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
 
-/// The key id of every live row of [frame], read through [keys]; rows
-/// whose keys are missing share ids like any other value.
-(_RowSet, Int32List) _rowIds(
+/// The first live row of every key id of [frame], read through [keys]:
+/// per id, in first-seen order, its chunk among [frame]'s chunks and its
+/// row there. Rows whose keys are missing share ids like any other value.
+///
+/// Ids are handed out in row order, so a row is the first of its id
+/// exactly when its id is the next one, and a chunk is read only until
+/// its new ids are all found.
+@pragma('vm:unsafe:no-bounds-checks')
+(Int32List, Int32List) _firstRowsById(
     DataFrame frame, List<Expr<Object?>> keys, _RowEncoder encoder) {
-  final rows = _RowSet.live(frame);
-  final ids = Int32List(rows.length);
-  var at = 0;
-  for (final chunk in rows.chunks) {
-    final deleted = frame._deleted[chunk.id];
-    final chunkIds = encoder.encodeWith(keys, chunk, deleted);
-    for (var row = 0; row < chunk.length; row++) {
-      if (deleted != null && deleted[row]) continue;
-      ids[at++] = chunkIds[row];
+  var chunkOf = Int32List(1024);
+  var rowOf = Int32List(1024);
+  final chunks = frame._chunks;
+  for (var c = 0; c < chunks.length; c++) {
+    final chunk = chunks[c];
+    var next = encoder.groupCount;
+    final ids = encoder.encodeWith(keys, chunk, frame._deleted[chunk.id]);
+    final last = encoder.groupCount;
+    if (last > chunkOf.length) {
+      var size = chunkOf.length * 2;
+      while (size < last) {
+        size *= 2;
+      }
+      chunkOf = Int32List(size)..setRange(0, next, chunkOf);
+      rowOf = Int32List(size)..setRange(0, next, rowOf);
+    }
+    for (var row = 0; next < last; row++) {
+      if (ids[row] != next) continue;
+      chunkOf[next] = c;
+      rowOf[next++] = row;
     }
   }
-  return (rows, ids);
+  return (chunkOf, rowOf);
 }
 
 extension on DataFrame {
@@ -782,35 +799,30 @@ extension on DataFrame {
     }
   }
 
-  /// The rows whose ids pass [keep], first row per id, in first-seen order.
-  DataFrame _firstRows(
-      _RowSet rows, Int32List ids, int idCount, bool Function(int id) keep) {
-    final seen = Bitset(idCount);
-    final order = <int>[];
-    for (var row = 0; row < ids.length; row++) {
-      final id = ids[row];
-      if (seen[id]) continue;
-      seen.set(id);
-      if (keep(id)) order.add(row);
-    }
-    return _gatherFrame(rows, Int32List.fromList(order), sameRows: false);
-  }
-
-  /// Marks the ids of this table's rows that also appear in [other].
-  (_RowSet, Int32List, Bitset) _sharedRows(DataFrame other) {
+  /// The distinct rows of this table, first of each, kept when [other]
+  /// has them too if [shared], or when it lacks them if not.
+  DataFrame _comparedRows(DataFrame other, {required bool shared}) {
     _checkSameColumns(other);
     _flushPending();
     other._flushPending();
     final keys = [..._schema];
     final encoder = _rowEncoder(keys);
-    final (rows, ids) = _rowIds(this, keys, encoder);
+    final (chunkOf, rowOf) = _firstRowsById(this, keys, encoder);
     final known = encoder.groupCount;
-    final (_, otherIds) = _rowIds(other, keys, encoder);
-    final shared = Bitset(known);
-    for (final id in otherIds) {
-      if (id < known) shared.set(id);
+    final found = Bitset(known);
+    for (final chunk in other._chunks) {
+      final ids = encoder.encodeWith(keys, chunk, other._deleted[chunk.id]);
+      for (final id in ids) {
+        if (id >= 0 && id < known) found.set(id);
+      }
     }
-    return (rows, ids, shared);
+    var kept = 0;
+    for (var id = 0; id < known; id++) {
+      if (found[id] != shared) continue;
+      chunkOf[kept] = chunkOf[id];
+      rowOf[kept++] = rowOf[id];
+    }
+    return _gatherPicked(chunkOf, rowOf, kept);
   }
 }
 
@@ -833,8 +845,8 @@ extension SetLogic on DataFrame {
     }
     _flushPending();
     final encoder = _rowEncoder(keys);
-    final (rows, ids) = _rowIds(this, keys, encoder);
-    return _firstRows(rows, ids, encoder.groupCount, (_) => true);
+    final (chunkOf, rowOf) = _firstRowsById(this, keys, encoder);
+    return _gatherPicked(chunkOf, rowOf, encoder.groupCount);
   }
 
   /// The distinct rows of this table and [other] together.
@@ -847,14 +859,10 @@ extension SetLogic on DataFrame {
   }
 
   /// The distinct rows of this table that are also in [other].
-  DataFrame intersection(DataFrame other) {
-    final (rows, ids, shared) = _sharedRows(other);
-    return _firstRows(rows, ids, shared.length, (id) => shared[id]);
-  }
+  DataFrame intersection(DataFrame other) =>
+      _comparedRows(other, shared: true);
 
   /// The distinct rows of this table that are not in [other].
-  DataFrame difference(DataFrame other) {
-    final (rows, ids, shared) = _sharedRows(other);
-    return _firstRows(rows, ids, shared.length, (id) => !shared[id]);
-  }
+  DataFrame difference(DataFrame other) =>
+      _comparedRows(other, shared: false);
 }

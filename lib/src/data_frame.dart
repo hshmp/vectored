@@ -733,6 +733,32 @@ class DataFrame {
     ).._workers = _workers;
   }
 
+  /// A new frame of the first [count] picks: its row `i` is row
+  /// `rowOf[i]` of this frame's chunk `chunkOf[i]`.
+  DataFrame _gatherPicked(Int32List chunkOf, Int32List rowOf, int count) {
+    // source arrays are looked up once per column, not once per chunk
+    final gatherers = {
+      for (final column in _schema)
+        column.name: _Gatherer.of(column, [
+          for (final chunk in _chunks) chunk.columns[column.name]!,
+        ]),
+    };
+    final chunks = <_FrameSegment>[];
+    for (var start = 0; start < count; start += _chunkSize) {
+      final end = start + _chunkSize < count ? start + _chunkSize : count;
+      final sources = Int32List.sublistView(chunkOf, start, end);
+      final rows = Int32List.sublistView(rowOf, start, end);
+      chunks.add(_FrameSegment(
+        _SeriesChunk({
+          for (final column in _schema)
+            column.name: gatherers[column.name]!.build(sources, rows),
+        }),
+        _newSegmentId(),
+      ));
+    }
+    return _fromSelectedChunks(chunks);
+  }
+
   /// Where the chunk with segment [id] sits among this frame's chunks.
   int _chunkPosition(int id) => (_positionsById ??= {
         for (var i = 0; i < _chunks.length; i++) _chunks[i].id: i,
