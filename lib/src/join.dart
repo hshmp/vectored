@@ -25,7 +25,10 @@ final class _ChunkIds {
 
   final List<Int32List> ids;
 
-  _ChunkIds(this.ids);
+  /// Where [ids] lie back to back in native memory, or 0.
+  final int native;
+
+  _ChunkIds(this.ids, [this.native = 0]);
 
   factory _ChunkIds.of(
       DataFrame frame, List<Expr<Object?>> keys, _GroupEncoder encoder) {
@@ -221,7 +224,8 @@ extension on DataFrame {
     final known = encoder.groupCount;
     // our keys only need looking up: a key the other table lacks can't match
     encoder.freeze();
-    final left = _ChunkIds.of(this, on, encoder);
+    final left =
+        _parallelLookup(on, encoder) ?? _ChunkIds.of(this, on, encoder);
 
     // the other table's matches per key id, as (chunk, row), in row order
     final starts = Int32List(known + 1);
@@ -263,8 +267,10 @@ extension on DataFrame {
     final pooled =
         _parallelPlan(left, right, starts, matchChunk, matchRow, known, keep);
     // only when the workers didn't plan, so their plan's memory is kept
-    final allocate =
-        pool == null || pooled != null ? null : _Scratch.of(pool).int32;
+    final allocate = pool == null || pooled != null
+        ? null
+        : (left.native != 0 ? _Scratch.continued(pool) : _Scratch.of(pool))
+            .int32;
     final plan = pooled ??
         (unique
             ? _planUnique(left, right, starts, matchChunk, matchRow, known,
@@ -864,10 +870,8 @@ extension SetLogic on DataFrame {
   }
 
   /// The distinct rows of this table that are also in [other].
-  DataFrame intersection(DataFrame other) =>
-      _comparedRows(other, shared: true);
+  DataFrame intersection(DataFrame other) => _comparedRows(other, shared: true);
 
   /// The distinct rows of this table that are not in [other].
-  DataFrame difference(DataFrame other) =>
-      _comparedRows(other, shared: false);
+  DataFrame difference(DataFrame other) => _comparedRows(other, shared: false);
 }

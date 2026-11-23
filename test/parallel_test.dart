@@ -384,6 +384,58 @@ void main() {
     same(repeated);
   });
 
+  test('pooled text-key joins match one core exactly', () {
+    // keys of many lengths, so hashes read whole words and tails, some
+    // missing, and some the other table lacks
+    final word = Column.strings('word').nullable;
+    final tag = Column.strings('tag');
+    final random = Random(42);
+    String key(int k) => 'k${'x' * (k % 11)}$k';
+    List<ColumnData<Object?>> words() => [
+          word.of([
+            for (var i = 0; i < rows; i++)
+              random.nextInt(13) == 0 ? null : key(random.nextInt(2000)),
+          ]),
+          n.of([for (var i = 0; i < rows; i++) i]),
+        ];
+    final data = words();
+    final pooled = DataFrame.of(data, workers: pool);
+    final single = DataFrame.of(data);
+    final unique = DataFrame.of([
+      word.of([for (var k = 0; k < 1500; k++) key(k)]),
+      tag.of([for (var k = 0; k < 1500; k++) 'T$k']),
+    ]);
+    final repeated = DataFrame.of([
+      word.of([
+        for (var k = 0; k < 900; k++) k % 7 == 0 ? null : key(k % 450 * 3),
+      ]),
+      tag.of([for (var k = 0; k < 900; k++) 'R$k']),
+    ]);
+
+    void same(DataFrame other, String reason) {
+      for (final keep in Keep.values) {
+        final a = pooled.join(other, on: [word], keep: keep);
+        final b = single.join(other, on: [word], keep: keep);
+        expect(a.length, equals(b.length), reason: '$reason, $keep');
+        for (final column in b.schema) {
+          expect(
+              a.values(column).toString(), equals(b.values(column).toString()),
+              reason: '${column.name} with $keep, $reason');
+        }
+      }
+    }
+
+    same(unique, 'unique');
+    same(repeated, 'repeated');
+    for (var i = 0; i < 1000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    same(unique, 'unique after deletes');
+    same(repeated, 'repeated after deletes');
+  });
+
   test('a closed pool leaves tables on one core', () async {
     final spare = await WorkerPool.start(2);
     final pooled = DataFrame.of(data(4), workers: spare);

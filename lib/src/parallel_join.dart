@@ -478,7 +478,10 @@ extension on DataFrame {
     final pool = _activePool;
     if (pool == null || _storedRows < _parallelRows) return null;
     final everyKey = keep == Keep.everyKey;
-    final scratch = _Scratch.of(pool);
+    // ids looked up on the pool are already in its scratch memory, and
+    // planning carries on after them
+    final looked = left.native != 0;
+    final scratch = looked ? _Scratch.continued(pool) : _Scratch.of(pool);
     final chunks = left.ids.length;
 
     // this table's key ids and the other's matches, in native memory
@@ -486,9 +489,11 @@ extension on DataFrame {
     for (var c = 0; c < chunks; c++) {
       idStarts[c + 1] = idStarts[c] + left.ids[c].length;
     }
-    final ids = scratch.int32(idStarts[chunks]);
-    for (var c = 0; c < chunks; c++) {
-      ids.setAll(idStarts[c], left.ids[c]);
+    final ids = looked ? null : scratch.int32(idStarts[chunks]);
+    if (ids != null) {
+      for (var c = 0; c < chunks; c++) {
+        ids.setAll(idStarts[c], left.ids[c]);
+      }
     }
     final matches = starts[known];
     final nativeStarts = scratch.int32(known + 1)..setAll(0, starts);
@@ -501,7 +506,7 @@ extension on DataFrame {
     final outStarts = scratch.int64(chunks + 1);
     int address(TypedData list) => native.addressOf(list)!;
     final counting = _PlanJob(
-        address(ids),
+        ids == null ? left.native : address(ids),
         address(idStarts),
         chunks,
         address(nativeStarts),
@@ -566,5 +571,125 @@ extension on DataFrame {
       }
     }
     return plan;
+  }
+}
+
+// looking a join's text keys up on the pool: once the other table's keys
+// are encoded, the table only answers lookups, so workers can share a
+// copy of it in native memory and each look up their own chunks
+
+/// What a lookup job needs, as numbers; sendable.
+final class _LookupJob {
+  // the key column's field table
+  final _Sources sources;
+
+  // per chunk: its first stored row (one more at the end), then its first
+  // deleted-flag word or -1
+  final int chunks;
+  final int chunkInfo;
+  final int deleted;
+
+  // the encoder's table and key bytes, as native.lookupText reads them
+  final int table;
+  final int mask;
+  final int arena;
+  final int arenaLength;
+
+  // every stored row's key id, chunk after chunk
+  final int out;
+
+  const _LookupJob(this.sources, this.chunks, this.chunkInfo, this.deleted,
+      this.table, this.mask, this.arena, this.arenaLength, this.out);
+}
+
+/// Looks up the keys of chunks [from] to [to].
+void Function() _lookupJob(_LookupJob job, int from, int to) => () {
+      final table = job.sources.view();
+      final info = native.viewInt64(job.chunkInfo, 2 * job.chunks + 1);
+      for (var i = from; i < to; i++) {
+        final key = i * _fields;
+        final deletedFrom = info[job.chunks + 1 + i];
+        native.lookupText(
+            table[key + 1],
+            table[key + 3],
+            table[key],
+            table[key + 4],
+            deletedFrom < 0 ? 0 : job.deleted + deletedFrom * 4,
+            job.table,
+            job.mask,
+            job.arena,
+            job.arenaLength,
+            job.out + info[i] * 4);
+      }
+    };
+
+extension on DataFrame {
+  /// This table's key ids through [encoder], which is frozen, looked up on
+  /// the pool; `null` to look them up on one core instead. Covers one
+  /// plain text column as the key. The ids lie in the pool's scratch
+  /// memory, chunk after chunk, so planning carries on after them.
+  _ChunkIds? _parallelLookup(List<Expr<Object?>> keys, _GroupEncoder encoder) {
+    final pool = _activePool;
+    if (pool == null || _storedRows < _parallelRows || keys.length != 1) {
+      return null;
+    }
+    final key = keys.single;
+    if (key is! Column<Object?> || key._kind != ColumnKind.strings) {
+      return null;
+    }
+    final text = encoder._encoders.single;
+    if (text is! _TextKeyEncoder || !text.frozen) return null;
+    final column =
+        _schema._columns.firstWhere((column) => column.name == key.name);
+    final found = _nativeSources([column]);
+    if (found == null) return null;
+    final (sources, fields) = found;
+    final scratch = _Scratch.of(pool);
+    final chunks = _chunks.length;
+
+    // where each chunk's rows start, and its deleted flags
+    final info = scratch.int64(2 * chunks + 1)..[0] = 0;
+    var deletedWords = 0;
+    for (var i = 0; i < chunks; i++) {
+      final chunk = _chunks[i];
+      info[i + 1] = info[i] + chunk.length;
+      final gone = _deleted[chunk.id];
+      info[chunks + 1 + i] = gone == null ? -1 : deletedWords;
+      if (gone != null) deletedWords += gone.words.length;
+    }
+    final deleted = deletedWords == 0 ? null : scratch.uint32(deletedWords);
+    if (deleted != null) {
+      for (var i = 0; i < chunks; i++) {
+        final gone = _deleted[_chunks[i].id];
+        if (gone != null) deleted.setAll(info[chunks + 1 + i], gone.words);
+      }
+    }
+    final table = scratch.int32(text.slotCount * 4);
+    text.writeTable(table);
+    final arenaLength = text.arenaLength;
+    final arena = scratch.uint8(arenaLength)
+      ..setRange(0, arenaLength, text.arena);
+    final ids = scratch.int32(info[chunks]);
+    int address(TypedData list) => native.addressOf(list)!;
+    final job = _LookupJob(
+        sources,
+        chunks,
+        address(info),
+        deleted == null ? 0 : address(deleted),
+        address(table),
+        text.slotCount - 1,
+        address(arena),
+        arenaLength,
+        address(ids));
+    pool.runAndWait([
+      for (final (from, to) in _batches(pool)) _lookupJob(job, from, to),
+    ], keepAlive: [
+      scratch,
+      fields
+    ]);
+    return _ChunkIds([
+      for (var i = 0; i < chunks; i++)
+        Int32List.sublistView(ids, info[i], info[i + 1]),
+    ], address(ids));
   }
 }

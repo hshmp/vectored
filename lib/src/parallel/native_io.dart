@@ -566,6 +566,91 @@ void planFill(
   }
 }
 
+// looking text keys up in a finished hash table, for workers
+
+/// Writes the key id of each of [length] text rows, bytes at [bytes] with
+/// [length] + 1 offsets at [offsets], to [out]: -1 for a deleted row
+/// (flags at [deleted], or 0), -2 for a missing key (flags at [nulls], or
+/// 0), -3 for a key the table lacks. The table at [table] has [mask] + 1
+/// slots of four numbers: a key's hash, where its bytes start in [arena],
+/// their length, and its id, or -1 for an empty slot. Hashes match the
+/// key encoder's: the same mix, read four bytes at a time, keeping 31
+/// bits.
+@pragma('vm:unsafe:no-bounds-checks')
+void lookupText(int bytes, int offsets, int length, int nulls, int deleted,
+    int table, int mask, int arena, int arenaLength, int out) {
+  final offset = Pointer<Int32>.fromAddress(offsets);
+  final byteLength = offset[length];
+  final text = Pointer<Uint8>.fromAddress(bytes).asTypedList(byteLength);
+  final data = text.buffer.asByteData(text.offsetInBytes, byteLength);
+  final keys = Pointer<Uint8>.fromAddress(arena).asTypedList(arenaLength);
+  final keyData = keys.buffer.asByteData(keys.offsetInBytes, arenaLength);
+  final slots = Pointer<Int32>.fromAddress(table);
+  final gone = Pointer<Uint32>.fromAddress(deleted);
+  final missing = Pointer<Uint32>.fromAddress(nulls);
+  final ids = Pointer<Int32>.fromAddress(out);
+  for (var row = 0; row < length; row++) {
+    if (deleted != 0 && _flagAt(gone, row)) {
+      ids[row] = -1;
+      continue;
+    }
+    if (nulls != 0 && _flagAt(missing, row)) {
+      ids[row] = -2;
+      continue;
+    }
+    final start = offset[row];
+    final end = offset[row + 1];
+    // the key encoder's hash, kept to 31 bits
+    var h = (end - start) * 0x9e3779b97f4a7c15;
+    var at = start;
+    while (at + 4 <= end) {
+      h = (h ^ data.getUint32(at, Endian.little)) * 0xff51afd7ed558ccd;
+      h ^= h >>> 29;
+      at += 4;
+    }
+    var tail = 0;
+    var shift = 0;
+    while (at < end) {
+      tail |= text[at++] << shift;
+      shift += 8;
+    }
+    h = (h ^ tail) * 0xc4ceb9fe1a85ec53;
+    h ^= h >>> 32;
+    final hash = h & 0x7fffffff;
+    final keyLength = end - start;
+    var slot = hash & mask;
+    var id = -3;
+    while (true) {
+      final at = slot * 4;
+      final found = slots[at + 3];
+      if (found < 0) break;
+      if (slots[at] == hash && slots[at + 2] == keyLength) {
+        var a = start;
+        var k = slots[at + 1];
+        var same = true;
+        while (a + 4 <= end) {
+          if (data.getUint32(a, Endian.little) !=
+              keyData.getUint32(k, Endian.little)) {
+            same = false;
+            break;
+          }
+          a += 4;
+          k += 4;
+        }
+        while (same && a < end) {
+          if (text[a++] != keys[k++]) same = false;
+        }
+        if (same) {
+          id = found;
+          break;
+        }
+      }
+      slot = (slot + 1) & mask;
+    }
+    ids[row] = id;
+  }
+}
+
 // the OS's own lock and condition variable
 
 const int _lockBytes = 128;

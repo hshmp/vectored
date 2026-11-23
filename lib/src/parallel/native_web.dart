@@ -104,6 +104,10 @@ void planFill(
         int rightRow) =>
     _unsupported();
 
+void lookupText(int bytes, int offsets, int length, int nulls, int deleted,
+        int table, int mask, int arena, int arenaLength, int out) =>
+    _unsupported();
+
 final class Latch {
   final int address = 0;
 

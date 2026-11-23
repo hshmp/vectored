@@ -864,6 +864,31 @@ final class _TextKeyEncoder extends _KeyEncoder {
     return id;
   }
 
+  /// How many slots the hash table has, a power of two.
+  int get slotCount => _slots.length;
+
+  /// The key bytes, the first [arenaLength] of them in use.
+  Uint8List get arena => _arena;
+  int get arenaLength => _arenaLength;
+
+  /// Writes the hash table into [into], [slotCount] slots of four numbers
+  /// as `native.lookupText` reads them: a key's hash, where its bytes
+  /// start in [arena], their length, and its id, or -1 for an empty slot.
+  void writeTable(Int32List into) {
+    for (var slot = 0; slot < _slots.length; slot++) {
+      final key = _slots[slot];
+      final at = slot * 4;
+      if (key < 0) {
+        into[at + 3] = -1;
+        continue;
+      }
+      into[at] = _slotHashes[slot];
+      into[at + 1] = _keyStart[key];
+      into[at + 2] = _keyLength[key];
+      into[at + 3] = _keyId[key];
+    }
+  }
+
   void _grow() {
     final oldSlots = _slots;
     final oldHashes = _slotHashes;
