@@ -722,14 +722,14 @@ extension DurationExpressions on Expr<Duration?> {
 
   /// The total length, exact to the microsecond.
   Agg<Duration> sum({String? as}) => Agg._(
-        [_AggPart(_micros, Monoids.sum, _Kernel.sum)],
+        [_AggPart(_micros, Monoids.wholeSum, _Kernel.sum)],
         (results) => Duration(microseconds: results[0] as int),
         Column<Duration>._(as ?? '${name}_sum', ColumnKind.durations, false),
       );
 
   /// The average length, or `null` when there are none.
   Agg<Duration?> mean({String? as}) => Agg._(
-        [_AggPart(_micros, Derived.mean, _Kernel.mean)],
+        [_AggPart.over(_micros, Derived.mean, _Kernel.mean)],
         (results) {
           final mean = results[0] as double?;
           return mean == null ? null : Duration(microseconds: mean.round());

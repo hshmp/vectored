@@ -204,6 +204,177 @@ void gatherText(int bytes, int offsets, int byteLength, Int32List rows,
   }
 }
 
+// grouping into slots, one per key value, for workers: plain loops over
+// native addresses, so a worker allocates nothing per chunk
+
+@pragma('vm:prefer-inline')
+bool _flagAt(Pointer<Uint32> words, int row) =>
+    (words[row >> 5] >> (row & 31)) & 1 != 0;
+
+/// Each of [length] rows' slot from its key at [keys], 8-byte [longKeys]
+/// or 4-byte, minus [low], plus [base]: [span] for a missing key (flags at
+/// [keyNulls], or 0), -1 for a deleted row (flags at [deleted], or 0).
+/// A slot first seen here gets its first row, [start] plus the row, in
+/// [firsts] and is listed in [fresh]; returns how many were.
+int slotPlaces(
+    int keys,
+    bool longKeys,
+    int length,
+    int keyNulls,
+    int deleted,
+    int low,
+    int span,
+    int base,
+    int firsts,
+    int start,
+    Int32List places,
+    Int32List fresh) {
+  final ints = Pointer<Int32>.fromAddress(keys);
+  final longs = Pointer<Int64>.fromAddress(keys);
+  final missing = Pointer<Uint32>.fromAddress(keyNulls);
+  final gone = Pointer<Uint32>.fromAddress(deleted);
+  final first = Pointer<Int32>.fromAddress(firsts);
+  var count = 0;
+  for (var r = 0; r < length; r++) {
+    if (deleted != 0 && _flagAt(gone, r)) {
+      places[r] = -1;
+      continue;
+    }
+    final slot = keyNulls != 0 && _flagAt(missing, r)
+        ? span
+        : (longKeys ? longs[r] : ints[r]) - low;
+    final place = base + slot;
+    places[r] = place;
+    if (first[place] < 0) {
+      first[place] = start + r;
+      fresh[count++] = place;
+    }
+  }
+  return count;
+}
+
+/// Zeroes the [fresh] places, [count] of them, of each array that is not 0:
+/// 8-byte [wholes] and [errors] and [counts], 1-byte [seen].
+void clearPlaces(
+    Int32List fresh, int count, int wholes, int errors, int counts, int seen) {
+  final a = Pointer<Int64>.fromAddress(wholes);
+  final b = Pointer<Int64>.fromAddress(errors);
+  final c = Pointer<Int64>.fromAddress(counts);
+  final d = Pointer<Uint8>.fromAddress(seen);
+  for (var i = 0; i < count; i++) {
+    final place = fresh[i];
+    if (wholes != 0) a[place] = 0;
+    if (errors != 0) b[place] = 0;
+    if (counts != 0) c[place] = 0;
+    if (seen != 0) d[place] = 0;
+  }
+}
+
+/// Counts each row at its place in [counts]; with [nulls] not 0, only rows
+/// holding a value.
+void slotCount(Int32List places, int length, int nulls, int counts) {
+  final missing = Pointer<Uint32>.fromAddress(nulls);
+  final c = Pointer<Int64>.fromAddress(counts);
+  for (var r = 0; r < length; r++) {
+    final place = places[r];
+    if (place < 0 || (nulls != 0 && _flagAt(missing, r))) continue;
+    c[place]++;
+  }
+}
+
+/// Adds each row's whole-number value at [values], 8-byte [longValues] or
+/// 4-byte, to its place in [totals], counting it in [counts].
+void slotSumWhole(Int32List places, int length, int values, bool longValues,
+    int nulls, int totals, int counts) {
+  final ints = Pointer<Int32>.fromAddress(values);
+  final longs = Pointer<Int64>.fromAddress(values);
+  final missing = Pointer<Uint32>.fromAddress(nulls);
+  final t = Pointer<Int64>.fromAddress(totals);
+  final c = Pointer<Int64>.fromAddress(counts);
+  for (var r = 0; r < length; r++) {
+    final place = places[r];
+    if (place < 0 || (nulls != 0 && _flagAt(missing, r))) continue;
+    t[place] += longValues ? longs[r] : ints[r];
+    c[place]++;
+  }
+}
+
+/// Adds each row's decimal value at [values], 4-byte [floatValues] or
+/// 8-byte, to its place in [totals], keeping the rounding error each
+/// addition drops in [errors] (Knuth's TwoSum), counting it in [counts].
+void slotSumDecimal(Int32List places, int length, int values, bool floatValues,
+    int nulls, int totals, int errors, int counts) {
+  final floats = Pointer<Float>.fromAddress(values);
+  final doubles = Pointer<Double>.fromAddress(values);
+  final missing = Pointer<Uint32>.fromAddress(nulls);
+  final t = Pointer<Double>.fromAddress(totals);
+  final e = Pointer<Double>.fromAddress(errors);
+  final c = Pointer<Int64>.fromAddress(counts);
+  for (var r = 0; r < length; r++) {
+    final place = places[r];
+    if (place < 0 || (nulls != 0 && _flagAt(missing, r))) continue;
+    final value = floatValues ? floats[r] : doubles[r];
+    final sum = t[place];
+    final total = sum + value;
+    final virtual = total - sum;
+    e[place] += (sum - (total - virtual)) + (value - virtual);
+    t[place] = total;
+    c[place]++;
+  }
+}
+
+/// Keeps each place's smallest, or with [smaller] false largest, whole
+/// number in [best], marking it in [seen].
+void slotExtremeWhole(Int32List places, int length, int values, bool longValues,
+    int nulls, int best, int seen, bool smaller) {
+  final ints = Pointer<Int32>.fromAddress(values);
+  final longs = Pointer<Int64>.fromAddress(values);
+  final missing = Pointer<Uint32>.fromAddress(nulls);
+  final b = Pointer<Int64>.fromAddress(best);
+  final s = Pointer<Uint8>.fromAddress(seen);
+  for (var r = 0; r < length; r++) {
+    final place = places[r];
+    if (place < 0 || (nulls != 0 && _flagAt(missing, r))) continue;
+    final value = longValues ? longs[r] : ints[r];
+    if (s[place] == 0) {
+      s[place] = 1;
+      b[place] = value;
+    } else if (smaller ? value < b[place] : value > b[place]) {
+      b[place] = value;
+    }
+  }
+}
+
+/// Keeps each place's smallest, or with [smaller] false largest, decimal
+/// in [best], marking it in [seen].
+void slotExtremeDecimal(Int32List places, int length, int values,
+    bool floatValues, int nulls, int best, int seen, bool smaller) {
+  final floats = Pointer<Float>.fromAddress(values);
+  final doubles = Pointer<Double>.fromAddress(values);
+  final missing = Pointer<Uint32>.fromAddress(nulls);
+  final b = Pointer<Double>.fromAddress(best);
+  final s = Pointer<Uint8>.fromAddress(seen);
+  for (var r = 0; r < length; r++) {
+    final place = places[r];
+    if (place < 0 || (nulls != 0 && _flagAt(missing, r))) continue;
+    final value = floatValues ? floats[r] : doubles[r];
+    if (s[place] == 0) {
+      s[place] = 1;
+      b[place] = value;
+    } else if (smaller ? value < b[place] : value > b[place]) {
+      b[place] = value;
+    }
+  }
+}
+
+/// Sets [count] 4-byte values from [address] to [value].
+void fillInt32(int address, int count, int value) {
+  final values = Pointer<Int32>.fromAddress(address);
+  for (var i = 0; i < count; i++) {
+    values[i] = value;
+  }
+}
+
 // the OS's own lock and condition variable
 
 const int _lockBytes = 128;

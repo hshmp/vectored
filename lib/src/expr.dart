@@ -693,7 +693,7 @@ extension WholeExpressions on Expr<int?> {
 
   /// The sum of the values, exact in 64-bit whole numbers.
   Agg<int> sum({String? as}) => Agg._single(
-      _AggPart(this, Monoids.sum, _Kernel.sum),
+      _AggPart(this, Monoids.wholeSum, _Kernel.sum),
       Column<int>._(as ?? '${name}_sum', ColumnKind.longs, false));
 }
 
@@ -730,7 +730,7 @@ extension DecimalExpressions on Expr<double?> {
 
   /// The sum of the values.
   Agg<double> sum({String? as}) => Agg._single(
-      _AggPart(this, Monoids.sum, _Kernel.sum),
+      _AggPart(this, Monoids.decimalSum, _Kernel.sum),
       Column<double>._(as ?? '${name}_sum', ColumnKind.doubles, false));
 }
 
@@ -738,17 +738,17 @@ extension DecimalExpressions on Expr<double?> {
 extension NumberAggregations on Expr<num?> {
   /// The average value, or `null` when there are none.
   Agg<double?> mean({String? as}) => Agg._single(
-      _AggPart(this, Derived.mean, _Kernel.mean),
+      _AggPart.over(this, Derived.mean, _Kernel.mean),
       Column.doubles(as ?? '${name}_mean').nullable);
 
   /// The sample variance, or `null` with fewer than two values.
   Agg<double?> variance({String? as}) => Agg._single(
-      _AggPart(this, Derived.variance, null),
+      _AggPart.over(this, Derived.variance, null),
       Column.doubles(as ?? '${name}_variance').nullable);
 
   /// The sample standard deviation, or `null` with fewer than two values.
   Agg<double?> standardDeviation({String? as}) => Agg._single(
-      _AggPart(this, Derived.standardDeviation, null),
+      _AggPart.over(this, Derived.standardDeviation, null),
       Column.doubles(as ?? '${name}_sd').nullable);
 }
 
@@ -812,7 +812,7 @@ extension AggregationOver<V, R> on Aggregation<V, R> {
   /// ]);
   /// ```
   Agg<R> over(Expr<V?> source, {Column<R>? into}) =>
-      Agg._([_AggPart(source, this, null)], null, into);
+      Agg._([_AggPart.over(source, this, null)], null, into);
 }
 
 /// Formulas over whole-number aggregations, such as `x.max() - x.min()`.

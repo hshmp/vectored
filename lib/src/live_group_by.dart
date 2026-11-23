@@ -310,7 +310,8 @@ final class _LiveSum implements _LiveAgg {
   // answer with the per-group value counts instead of the sums
   final bool counting;
   Int64List _wholeSums = Int64List(0);
-  Float64List _decimalSums = Float64List(0);
+  // each group's sum and dropped error, side by side
+  Float64List _decimalTotals = Float64List(0);
   Int64List _counts = Int64List(0);
 
   _LiveSum(this.source,
@@ -333,12 +334,13 @@ final class _LiveSum implements _LiveAgg {
           throw StateError('Not a whole-number series');
       }
     } else {
-      final sums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+      final totals =
+          _decimalTotals = _growDoubles(_decimalTotals, 2 * groupCount);
       switch (series) {
         case FloatSeries(:final tensor):
-          _sumFloats(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+          _sumFloats(tensor.buffer, tensor.offset, ids, nulls, totals, counts);
         case DoubleSeries(:final tensor):
-          _sumDoubles(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+          _sumDoubles(tensor.buffer, tensor.offset, ids, nulls, totals, counts);
         default:
           throw StateError('Not a decimal series');
       }
@@ -353,7 +355,7 @@ final class _LiveSum implements _LiveAgg {
     if (whole) {
       _wholeSums[group] -= value as int;
     } else {
-      _decimalSums[group] -= value as double;
+      _addDecimal(group, -(value as double));
     }
   }
 
@@ -362,27 +364,37 @@ final class _LiveSum implements _LiveAgg {
       _FrameSegment chunk, int row, int group, Int32List ids, int groupCount) {
     final counts = _counts = _growInts(_counts, groupCount);
     _wholeSums = _growInts(_wholeSums, groupCount);
-    _decimalSums = _growDoubles(_decimalSums, groupCount);
+    _decimalTotals = _growDoubles(_decimalTotals, 2 * groupCount);
     final value = source._valueAt(chunk, row);
     if (value == null) return;
     counts[group]++;
     if (whole) {
       _wholeSums[group] += value as int;
     } else {
-      _decimalSums[group] += value as double;
+      _addDecimal(group, value as double);
     }
+  }
+
+  /// Adds [value] to [group]'s decimal sum, keeping the dropped error.
+  void _addDecimal(int group, double value) {
+    final at = group << 1;
+    final sum = _decimalTotals[at];
+    final total = sum + value;
+    _decimalTotals[at + 1] += _lostAdding(sum, value, total);
+    _decimalTotals[at] = total;
   }
 
   @override
   List<Object?> results(int groupCount, LiveGroupBy owner) {
     final counts = _counts = _growInts(_counts, groupCount);
     final wholeSums = _wholeSums = _growInts(_wholeSums, groupCount);
-    final decimalSums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+    _decimalTotals = _growDoubles(_decimalTotals, 2 * groupCount);
     if (counting) return Int64List.sublistView(counts, 0, groupCount);
+    final decimalSums = _withErrors(_decimalTotals, whole ? 0 : groupCount);
     if (!mean) {
       return whole
           ? Int64List.sublistView(wholeSums, 0, groupCount)
-          : Float64List.sublistView(decimalSums, 0, groupCount);
+          : decimalSums;
     }
     return [
       for (var group = 0; group < groupCount; group++)

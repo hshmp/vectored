@@ -138,6 +138,168 @@ void main() {
     expect(a.values(n), equals(b.values(n)));
   });
 
+  void sameGroups(DataFrame a, DataFrame b, String reason) {
+    expect(a.length, equals(b.length), reason: reason);
+    for (final column in b.schema) {
+      // toString, so NaN keys compare equal
+      expect(a.values(column).toString(), equals(b.values(column).toString()),
+          reason: '${column.name} grouped by $reason');
+    }
+  }
+
+  test('pooled groups match one core exactly, sums included', () {
+    final single = DataFrame.of(data(7));
+    final pooled = DataFrame.of(data(7), workers: pool);
+    final aggs = [
+      Agg.count(),
+      n.sum(),
+      x.sum(),
+      n.mean(),
+      x.mean(),
+      n.min(),
+      x.max(),
+      x.count(),
+      x.sum().zip(Agg.count(), (total, rows) => total / rows,
+          into: Column.doubles('per_row')),
+    ];
+    final keyings = <List<Expr<Object?>>>[
+      [n],
+      [x],
+      [day],
+      [at],
+      // not covered by the pool yet: these stay on one core
+      [word],
+      [n, flag],
+      [day.month],
+    ];
+
+    void same() {
+      for (final keys in keyings) {
+        sameGroups(pooled.groupBy(keys).agg(aggs),
+            single.groupBy(keys).agg(aggs), '$keys');
+      }
+    }
+
+    same();
+    final random = Random(8);
+    for (var i = 0; i < 500; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    for (var i = 0; i < 500; i++) {
+      final row = random.nextInt(single.length);
+      final value = random.nextInt(7) == 0 ? null : random.nextInt(800) / 8;
+      single.set(x, row, value);
+      pooled.set(x, row, value);
+    }
+    same();
+  });
+
+  test('pooled decimal keys group zeros and NaNs as one core does', () {
+    final key = Column.doubles('key').nullable;
+    final amount = Column.longs('amount');
+    List<ColumnData<Object?>> columns() {
+      final random = Random(9);
+      const specials = [0.0, -0.0, double.nan, null, 1.5, -1.5];
+      return [
+        key.of([
+          for (var i = 0; i < rows; i++)
+            random.nextInt(3) == 0
+                ? specials[random.nextInt(specials.length)]
+                : random.nextInt(5000) / 2,
+        ]),
+        amount.of([
+          for (var i = 0; i < rows; i++) random.nextInt(1 << 30) * 1024 + i
+        ]),
+      ];
+    }
+
+    final aggs = [Agg.count(), amount.sum(), amount.min(), amount.max()];
+    sameGroups(DataFrame.of(columns(), workers: pool).groupBy([key]).agg(aggs),
+        DataFrame.of(columns()).groupBy([key]).agg(aggs), 'decimal keys');
+  });
+
+  test('a fresh table grouped by a column it also sums stays correct', () {
+    // the first pooled work on a table moves its columns to native memory;
+    // a column used twice, as key and source, once lost its first copy
+    for (var seed = 20; seed < 26; seed++) {
+      final aggs = [Agg.count(), n.sum(), n.min(), x.sum()];
+      sameGroups(
+          DataFrame.of(data(seed), workers: pool).groupBy([n]).agg(aggs),
+          DataFrame.of(data(seed)).groupBy([n]).agg(aggs),
+          'n, fresh table $seed');
+    }
+  });
+
+  test('pooled whole-number keys with gaps and missing values', () {
+    final code = Column.ints('code').nullable;
+    final price = Column.doubles('price').nullable;
+    List<ColumnData<Object?>> columns(int seed) {
+      final random = Random(seed);
+      return [
+        code.of([
+          for (var i = 0; i < rows; i++)
+            random.nextInt(9) == 0 ? null : random.nextInt(300) * 7 - 900,
+        ]),
+        price.of([
+          for (var i = 0; i < rows; i++)
+            random.nextInt(5) == 0 ? null : random.nextInt(1000) / 8,
+        ]),
+      ];
+    }
+
+    final aggs = [
+      Agg.count(),
+      price.sum(),
+      price.mean(),
+      price.min(),
+      price.max(),
+      price.count(),
+    ];
+    final pooled = DataFrame.of(columns(30), workers: pool);
+    final single = DataFrame.of(columns(30));
+    sameGroups(pooled.groupBy([code]).agg(aggs),
+        single.groupBy([code]).agg(aggs), 'code');
+    final random = Random(31);
+    for (var i = 0; i < 2000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    sameGroups(pooled.groupBy([code]).agg(aggs),
+        single.groupBy([code]).agg(aggs), 'code after deletes');
+  });
+
+  test('pooled decimal sums are accurate however rows are split', () {
+    // each 1.0 hides between 1e16 and -1e16, which plain adding loses;
+    // groups span every worker's rows, so their totals must merge
+    final key = Column.ints('key');
+    final amount = Column.doubles('amount');
+    const groups = 7;
+    final keys = <int>[];
+    final amounts = <double>[];
+    for (var i = 0; keys.length < rows; i++) {
+      final group = i % groups;
+      keys.addAll([group, group, group]);
+      amounts.addAll([1e16, 1.0, -1e16]);
+    }
+    final total = amount.sum();
+    final average = amount.mean();
+    final grouped =
+        DataFrame.of([key.of(keys), amount.of(amounts)], workers: pool)
+            .groupBy([key]).agg([Agg.count(), total, average]);
+    final ones = [
+      for (var g = 0; g < groups; g++)
+        [for (var i = g; i < keys.length ~/ 3; i += groups) 1].length,
+    ];
+    expect(grouped.values(key), equals([for (var g = 0; g < groups; g++) g]));
+    expect(grouped.values(total.column),
+        equals([for (final count in ones) count.toDouble()]));
+    expect(grouped.values(average.column),
+        equals([for (final count in ones) count / (3 * count)]));
+  });
+
   test('a closed pool leaves tables on one core', () async {
     final spare = await WorkerPool.start(2);
     final pooled = DataFrame.of(data(4), workers: spare);

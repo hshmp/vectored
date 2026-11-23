@@ -33,6 +33,10 @@ final class GroupBy {
     );
 
     final frame = _frame.._flushPending();
+    if (frame._parallelGroups(_keys, aggs) case final columns?) {
+      output._load(columns);
+      return output;
+    }
     final encoder = _GroupEncoder(_keys);
     // each distinct part is accumulated once, however many aggs share it
     final parts = _AggPart._distinct(aggs);
@@ -229,6 +233,12 @@ final class _AggPart {
   final _Kernel? kernel;
 
   const _AggPart(this.source, this.aggregation, this.kernel);
+
+  /// [aggregation] over [source], with plain sums made whole or decimal
+  /// from [source]'s type.
+  factory _AggPart.over(Expr<Object?> source,
+          Aggregation<Object?, Object?> aggregation, _Kernel? kernel) =>
+      _AggPart(source, _typedFor(aggregation, source._kind), kernel);
 
   /// The distinct parts of [aggs], in first-seen order.
   static List<_AggPart> _distinct(List<Agg<Object?>> aggs) =>
@@ -1050,12 +1060,19 @@ void _extremeLongs(Int64List data, int offset, Int32List ids, Bitset? nulls,
   }
 }
 
+/// Adds each row's value to its group in [totals], which holds each
+/// group's sum and dropped error side by side; see [DecimalTotal].
 void _sumFloats(Float32List data, int offset, Int32List ids, Bitset? nulls,
-    Float64List sums, Int64List counts) {
+    Float64List totals, Int64List counts) {
   for (var row = 0; row < ids.length; row++) {
     final id = ids[row];
     if (id < 0 || (nulls != null && nulls[row])) continue;
-    sums[id] += data[offset + row];
+    final at = id << 1;
+    final sum = totals[at];
+    final value = data[offset + row].toDouble();
+    final total = sum + value;
+    totals[at + 1] += _lostAdding(sum, value, total);
+    totals[at] = total;
     counts[id]++;
   }
 }
@@ -1075,12 +1092,19 @@ void _extremeFloats(Float32List data, int offset, Int32List ids, Bitset? nulls,
   }
 }
 
+/// Adds each row's value to its group in [totals], which holds each
+/// group's sum and dropped error side by side; see [DecimalTotal].
 void _sumDoubles(Float64List data, int offset, Int32List ids, Bitset? nulls,
-    Float64List sums, Int64List counts) {
+    Float64List totals, Int64List counts) {
   for (var row = 0; row < ids.length; row++) {
     final id = ids[row];
     if (id < 0 || (nulls != null && nulls[row])) continue;
-    sums[id] += data[offset + row];
+    final at = id << 1;
+    final sum = totals[at];
+    final value = data[offset + row].toDouble();
+    final total = sum + value;
+    totals[at + 1] += _lostAdding(sum, value, total);
+    totals[at] = total;
     counts[id]++;
   }
 }
@@ -1127,6 +1151,16 @@ Float64List _growDoubles(Float64List list, int length) {
   return Float64List(size)..setRange(0, list.length, list);
 }
 
+/// The first [length] sums in [totals], each with its dropped error, the
+/// next value, added back.
+Float64List _withErrors(Float64List totals, int length) {
+  final out = Float64List(length);
+  for (var i = 0; i < length && 2 * i < totals.length; i++) {
+    out[i] = _withError(totals[2 * i], totals[2 * i + 1]);
+  }
+  return out;
+}
+
 Bitset _growBits(Bitset bits, int length) {
   if (bits.length >= length) return bits;
   var size = bits.length == 0 ? 64 : bits.length;
@@ -1158,7 +1192,8 @@ final class _SumAccumulator extends _Accumulator {
   final bool whole;
   final bool mean;
   Int64List _wholeSums = Int64List(0);
-  Float64List _decimalSums = Float64List(0);
+  // each group's sum and dropped error, side by side
+  Float64List _decimalTotals = Float64List(0);
   Int64List _counts = Int64List(0);
 
   _SumAccumulator({required this.whole, required this.mean});
@@ -1179,12 +1214,13 @@ final class _SumAccumulator extends _Accumulator {
           throw StateError('Not a whole-number series');
       }
     } else {
-      final sums = _decimalSums = _growDoubles(_decimalSums, groupCount);
+      final totals =
+          _decimalTotals = _growDoubles(_decimalTotals, 2 * groupCount);
       switch (series) {
         case FloatSeries(:final tensor):
-          _sumFloats(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+          _sumFloats(tensor.buffer, tensor.offset, ids, nulls, totals, counts);
         case DoubleSeries(:final tensor):
-          _sumDoubles(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
+          _sumDoubles(tensor.buffer, tensor.offset, ids, nulls, totals, counts);
         default:
           throw StateError('Not a decimal series');
       }
@@ -1194,15 +1230,13 @@ final class _SumAccumulator extends _Accumulator {
   @override
   List<Object?> finish(int groupCount, List<_FrameSegment> chunks) {
     final counts = _growInts(_counts, groupCount);
+    final wholeSums = _growInts(_wholeSums, groupCount);
+    final decimalSums = _withErrors(_decimalTotals, whole ? 0 : groupCount);
     if (!mean) {
       return whole
-          ? Int64List.sublistView(
-              _growInts(_wholeSums, groupCount), 0, groupCount)
-          : Float64List.sublistView(
-              _growDoubles(_decimalSums, groupCount), 0, groupCount);
+          ? Int64List.sublistView(wholeSums, 0, groupCount)
+          : decimalSums;
     }
-    final wholeSums = _growInts(_wholeSums, groupCount);
-    final decimalSums = _growDoubles(_decimalSums, groupCount);
     return [
       for (var id = 0; id < groupCount; id++)
         counts[id] == 0

@@ -143,8 +143,10 @@ mixin Selective<V, S, R> on Monoid<V, S, R> {}
 /// Also known as an abelian group. Deleting a value is a single
 /// `combine(state, inverse(lift(value)))`, so it never rescans.
 ///
-/// Decimal sums are only approximately invertible: removing a value can
-/// leave rounding error in the last bits. Whole numbers are exact.
+/// Whole-number sums are exactly invertible. [Monoids.decimalSum] keeps
+/// the rounding error of every addition and removal, so removing a value
+/// leaves the total accurate to the last bits; a decimal sum built with
+/// plain `+` can drift by its rounding error.
 abstract class CommGroup<V, S, R> extends CommMonoid<V, S, R> {
   const CommGroup();
 
@@ -166,11 +168,37 @@ abstract final class Monoids {
   /// How many values there are.
   static const CommGroup<Object, int, int> count = _CountMonoid();
 
-  /// The total of the values; whole numbers stay whole.
+  /// The total of the values.
+  ///
+  /// Attached to a column, with `over`, an [Agg] or the default totals, it
+  /// becomes [wholeSum] for whole numbers or [decimalSum] for decimals,
+  /// chosen from the column's type. On its own it adds plainly.
   static const CommGroup<num, num, num> sum = _SumMonoid();
 
   /// The total of the squared values; a part of [Derived.variance].
+  ///
+  /// Attached to a column it becomes [wholeSumOfSquares] or
+  /// [decimalSumOfSquares], as [sum] does.
   static const CommGroup<num, num, num> sumOfSquares = _SumOfSquaresMonoid();
+
+  /// The total of whole numbers, exact in 64 bits.
+  static const CommGroup<int, int, int> wholeSum = _WholeSumMonoid();
+
+  /// The total of decimals, accurate to the last bits.
+  ///
+  /// Its state keeps the rounding error each addition dropped and adds it
+  /// back when read, so the total stays accurate however many values are
+  /// added, removed or combined, in whatever order.
+  static const CommGroup<double, DecimalTotal, double> decimalSum =
+      _DecimalSumMonoid();
+
+  /// The total of squared whole numbers, exact in 64 bits.
+  static const CommGroup<int, int, int> wholeSumOfSquares =
+      _WholeSumOfSquaresMonoid();
+
+  /// The total of squared decimals, as accurate as [decimalSum].
+  static const CommGroup<double, DecimalTotal, double> decimalSumOfSquares =
+      _DecimalSumOfSquaresMonoid();
 
   /// The smallest value, or `null` when there are none.
   static CommMonoid<T, T?, T?> min<T extends Comparable<Object>>() =>
@@ -411,11 +439,8 @@ final class _CountMonoid extends CommGroup<Object, int, int> with _Builtin {
   int result(int state) => state;
 }
 
-final class _SumMonoid extends CommGroup<num, num, num> with _Builtin {
+final class _SumMonoid extends CommGroup<num, num, num> {
   const _SumMonoid();
-
-  @override
-  _Kernel get kernel => _Kernel.sum;
 
   @override
   num get identity => 0;
@@ -450,6 +475,73 @@ final class _SumOfSquaresMonoid extends CommGroup<num, num, num> {
 
   @override
   num result(num state) => state;
+}
+
+base class _WholeTotalMonoid extends CommGroup<int, int, int> {
+  const _WholeTotalMonoid();
+
+  @override
+  int get identity => 0;
+
+  @override
+  int lift(int value) => value;
+
+  @override
+  int combine(int a, int b) => a + b;
+
+  @override
+  int inverse(int state) => -state;
+
+  @override
+  int result(int state) => state;
+}
+
+final class _WholeSumMonoid extends _WholeTotalMonoid with _Builtin {
+  const _WholeSumMonoid();
+
+  @override
+  _Kernel get kernel => _Kernel.sum;
+}
+
+final class _WholeSumOfSquaresMonoid extends _WholeTotalMonoid {
+  const _WholeSumOfSquaresMonoid();
+
+  @override
+  int lift(int value) => value * value;
+}
+
+base class _DecimalTotalMonoid extends CommGroup<double, DecimalTotal, double> {
+  const _DecimalTotalMonoid();
+
+  @override
+  DecimalTotal get identity => (sum: 0.0, error: 0.0);
+
+  @override
+  DecimalTotal lift(double value) => (sum: value, error: 0.0);
+
+  @override
+  DecimalTotal combine(DecimalTotal a, DecimalTotal b) => _addDecimals(a, b);
+
+  @override
+  DecimalTotal inverse(DecimalTotal state) =>
+      (sum: -state.sum, error: -state.error);
+
+  @override
+  double result(DecimalTotal state) => _withError(state.sum, state.error);
+}
+
+final class _DecimalSumMonoid extends _DecimalTotalMonoid with _Builtin {
+  const _DecimalSumMonoid();
+
+  @override
+  _Kernel get kernel => _Kernel.sum;
+}
+
+final class _DecimalSumOfSquaresMonoid extends _DecimalTotalMonoid {
+  const _DecimalSumOfSquaresMonoid();
+
+  @override
+  DecimalTotal lift(double value) => (sum: value * value, error: 0.0);
 }
 
 final class _ExtremeMonoid<T extends Comparable<Object>>

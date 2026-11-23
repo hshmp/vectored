@@ -37,6 +37,39 @@ void gatherText(int bytes, int offsets, int byteLength, Int32List rows,
         int count, int targetBytes, int targetOffsets) =>
     _unsupported();
 
+int slotPlaces(
+        int keys,
+        bool longKeys,
+        int length,
+        int keyNulls,
+        int deleted,
+        int low,
+        int span,
+        int base,
+        int firsts,
+        int start,
+        Int32List places,
+        Int32List fresh) =>
+    _unsupported();
+void clearPlaces(Int32List fresh, int count, int wholes, int errors, int counts,
+        int seen) =>
+    _unsupported();
+void slotCount(Int32List places, int length, int nulls, int counts) =>
+    _unsupported();
+void slotSumWhole(Int32List places, int length, int values, bool longValues,
+        int nulls, int totals, int counts) =>
+    _unsupported();
+void slotSumDecimal(Int32List places, int length, int values, bool floatValues,
+        int nulls, int totals, int errors, int counts) =>
+    _unsupported();
+void slotExtremeWhole(Int32List places, int length, int values, bool longValues,
+        int nulls, int best, int seen, bool smaller) =>
+    _unsupported();
+void slotExtremeDecimal(Int32List places, int length, int values,
+        bool floatValues, int nulls, int best, int seen, bool smaller) =>
+    _unsupported();
+void fillInt32(int address, int count, int value) => _unsupported();
+
 final class Latch {
   final int address = 0;
 

@@ -261,13 +261,19 @@ int _sumWhole(List<int> data, int offset, Bitset? deleted, int from, int to) {
   return sum;
 }
 
-double _sumDecimal(
+/// A decimal sum's state: the total and the rounding error it dropped.
+DecimalTotal _sumDecimal(
     List<double> data, int offset, Bitset? deleted, int from, int to) {
   var sum = 0.0;
+  var error = 0.0;
   for (var row = from; row <= to; row++) {
-    if (deleted == null || !deleted[row]) sum += data[offset + row];
+    if (deleted != null && deleted[row]) continue;
+    final value = data[offset + row];
+    final total = sum + value;
+    error += _lostAdding(sum, value, total);
+    sum = total;
   }
-  return sum;
+  return (sum: sum, error: error);
 }
 
 int? _pickWhole(

@@ -244,10 +244,13 @@ extension on DataFrame {
       final data = chunk.columns;
       Map<String, Series<Object?>>? moved;
       for (final column in columns) {
-        final converted = _toNative(data[column.name]!, column.kind);
+        // a column listed twice reads the copy it already moved, so the
+        // chunk keeps every copy the table describes
+        final current = (moved ?? data)[column.name]!;
+        final converted = _toNative(current, column.kind);
         if (converted == null) return null;
         final (series, view) = converted;
-        if (!identical(series, data[column.name])) {
+        if (!identical(series, current)) {
           (moved ??= {...data})[column.name] = series;
         }
         table[at++] = view.length;
@@ -264,10 +267,12 @@ extension on DataFrame {
     return (sources, table);
   }
 
-  /// Runs of whole chunks, a few per worker so uneven chunks even out.
-  List<(int, int)> _batches(WorkerPool pool) {
+  /// Runs of whole chunks, [perWorker] per worker so uneven chunks even
+  /// out.
+  List<(int, int)> _batches(WorkerPool pool, {int perWorker = 4}) {
     final count = _chunks.length;
-    final parts = count < pool.size * 4 ? count : pool.size * 4;
+    final wanted = pool.size * perWorker;
+    final parts = count < wanted ? count : wanted;
     return [
       for (var p = 0; p < parts; p++)
         (p * count ~/ parts, (p + 1) * count ~/ parts),

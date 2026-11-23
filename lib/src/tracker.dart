@@ -12,10 +12,22 @@ final class _ColumnTracking {
 
   _ColumnTracking._(this._byMonoid);
 
-  /// Count, sum, min and max: the totals every numeric column keeps.
-  static final List<Monoid<Object?, Object?, Object?>> numericDefaults = [
+  /// Count, sum, min and max: the totals every numeric column keeps,
+  /// with the sum whole or decimal like the column.
+  static List<Monoid<Object?, Object?, Object?>> numericDefaults(
+          ColumnKind kind) =>
+      _sumsWhole(kind) ? _wholeDefaults : _decimalDefaults;
+
+  static final List<Monoid<Object?, Object?, Object?>> _wholeDefaults = [
     Monoids.count,
-    Monoids.sum,
+    Monoids.wholeSum,
+    Monoids.min<num>(),
+    Monoids.max<num>(),
+  ];
+
+  static final List<Monoid<Object?, Object?, Object?>> _decimalDefaults = [
+    Monoids.count,
+    Monoids.decimalSum,
     Monoids.min<num>(),
     Monoids.max<num>(),
   ];
@@ -23,8 +35,9 @@ final class _ColumnTracking {
   /// Whether any monoid is tracked.
   bool get isEmpty => _byMonoid.isEmpty;
 
-  /// Whether every default numeric total is tracked.
-  bool get hasDefaults => numericDefaults.every(_byMonoid.containsKey);
+  /// Whether every default total of a column of [kind] is tracked.
+  bool hasDefaults(ColumnKind kind) =>
+      numericDefaults(kind).every(_byMonoid.containsKey);
 
   _Tracker? operator [](Monoid<Object?, Object?, Object?> monoid) =>
       _byMonoid[monoid];
@@ -187,13 +200,38 @@ Object? _foldSeries(Monoid<Object?, Object?, Object?> monoid,
     switch ((monoid as _Builtin).kernel) {
       case _Kernel.count:
         return series.length - series.nullCount;
-      case _Kernel.sum
-          when series is IntSeries ||
-              series is LongSeries ||
-              series is FloatSeries ||
-              series is DoubleSeries:
-        // nulls hold a zero placeholder, so the typed sum is exact
+      // nulls hold a zero placeholder, so typed sums skip nothing
+      case _Kernel.sum when series is IntSeries || series is LongSeries:
         return DataFrame._typedSum(series);
+      case _Kernel.sum:
+        switch (series) {
+          case FloatSeries(:final tensor):
+            final (sum, error) = SimdOps.sumFloatWithError(
+                tensor.buffer, tensor.offset, series.length);
+            return (sum: sum, error: error);
+          case DoubleSeries(:final tensor):
+            final (sum, error) = SimdOps.sumDoubleWithError(
+                tensor.buffer, tensor.offset, series.length);
+            return (sum: sum, error: error);
+          default:
+        }
+      default:
+    }
+  }
+  // chunks with deleted rows: typed loops that skip them
+  if (monoid is _Builtin &&
+      (monoid as _Builtin).kernel == _Kernel.sum &&
+      deleted != null) {
+    final last = series.length - 1;
+    switch (series) {
+      case IntSeries(:final tensor):
+        return _sumWhole(tensor.buffer, tensor.offset, deleted, 0, last);
+      case LongSeries(:final tensor):
+        return _sumWhole(tensor.buffer, tensor.offset, deleted, 0, last);
+      case FloatSeries(:final tensor):
+        return _sumDecimal(tensor.buffer, tensor.offset, deleted, 0, last);
+      case DoubleSeries(:final tensor):
+        return _sumDecimal(tensor.buffer, tensor.offset, deleted, 0, last);
       default:
     }
   }
@@ -211,6 +249,7 @@ Object? _foldSeries(Monoid<Object?, Object?, Object?> monoid,
 /// infinity or NaN, where undoing a value no longer works.
 bool _unsafeState(Object? state) =>
     state is double && !state.isFinite ||
+    state is DecimalTotal && !state.sum.isFinite ||
     state is (num, int) && state.$1 is double && !(state.$1 as double).isFinite;
 
 /// A [CommGroup]: deletes apply the inverse in constant time.

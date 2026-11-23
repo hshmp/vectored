@@ -5,9 +5,6 @@ import 'dart:typed_data';
 /// Full-buffer kernels delegate to the offset kernels, which process exactly
 /// `len` elements starting at each offset.
 final class SimdOps {
-  // float32x4 lanes per float32 partial; caps rounding drift on large sums
-  static const int _sumBlock = 256;
-
   // full-buffer float32 path
 
   static void addFloat(Float32List a, Float32List b, Float32List out) =>
@@ -193,37 +190,65 @@ final class SimdOps {
     }
   }
 
+  /// The sum of [len] values from [offset], accurate to the last bits:
+  /// see [sumFloatWithError].
   static double sumFloatOffset(Float32List a, int offset, int len) {
-    if (len <= 0) return 0.0;
+    final (sum, error) = sumFloatWithError(a, offset, len);
+    return error.isFinite ? sum + error : sum;
+  }
 
-    int prologue = (4 - _phase(a, offset)) & 3;
+  /// The sum of [len] values from [offset], in doubles, and the rounding
+  /// error its additions dropped, for the caller to add back.
+  ///
+  /// Compensated summation with Knuth's branch-free TwoSum, four float32
+  /// values at a time, widened to two pairs of doubles.
+  static (double, double) sumFloatWithError(
+      Float32List a, int offset, int len) {
+    if (len <= 0) return (0.0, 0.0);
+    var prologue = (4 - _phase(a, offset)) & 3;
     if (prologue > len) prologue = len;
-
-    double total = 0.0;
-    for (int i = 0; i < prologue; i++) {
-      total += a[offset + i];
+    var sum = 0.0, error = 0.0;
+    for (var i = 0; i < prologue; i++) {
+      final value = a[offset + i].toDouble();
+      final total = sum + value;
+      final virtual = total - sum;
+      error += (sum - (total - virtual)) + (value - virtual);
+      sum = total;
     }
-
-    final simdChunks = (len - prologue) >> 2;
-    if (simdChunks > 0) {
-      final aSimd = _float32x4(a, offset + prologue, simdChunks);
-
-      // blocked float32 partials; double total
-      for (int block = 0; block < simdChunks; block += _sumBlock) {
-        final blockEnd =
-            block + _sumBlock < simdChunks ? block + _sumBlock : simdChunks;
-        Float32x4 acc = Float32x4.zero();
-        for (int i = block; i < blockEnd; i++) {
-          acc += aSimd[i];
-        }
-        total += (acc.x + acc.y) + (acc.z + acc.w);
+    final chunks = (len - prologue) >> 2;
+    if (chunks > 0) {
+      final lanes = _float32x4(a, offset + prologue, chunks);
+      var low = Float64x2.zero(), lowError = Float64x2.zero();
+      var high = Float64x2.zero(), highError = Float64x2.zero();
+      for (var i = 0; i < chunks; i++) {
+        final four = lanes[i];
+        final x = Float64x2.fromFloat32x4(four);
+        final lowTotal = low + x;
+        final lowVirtual = lowTotal - low;
+        lowError += (low - (lowTotal - lowVirtual)) + (x - lowVirtual);
+        low = lowTotal;
+        final y = Float64x2.fromFloat32x4(four.shuffle(Float32x4.zwxy));
+        final highTotal = high + y;
+        final highVirtual = highTotal - high;
+        highError += (high - (highTotal - highVirtual)) + (y - highVirtual);
+        high = highTotal;
       }
+      for (final value in [low.x, low.y, high.x, high.y]) {
+        final total = sum + value;
+        final virtual = total - sum;
+        error += (sum - (total - virtual)) + (value - virtual);
+        sum = total;
+      }
+      error += (lowError.x + lowError.y) + (highError.x + highError.y);
     }
-
-    for (int i = prologue + (simdChunks << 2); i < len; i++) {
-      total += a[offset + i];
+    for (var i = prologue + (chunks << 2); i < len; i++) {
+      final value = a[offset + i].toDouble();
+      final total = sum + value;
+      final virtual = total - sum;
+      error += (sum - (total - virtual)) + (value - virtual);
+      sum = total;
     }
-    return total;
+    return (sum, error);
   }
 
   static (double min, double max) minMaxFloatOffset(
@@ -567,31 +592,75 @@ final class SimdOps {
     }
   }
 
+  /// The sum of [len] values from [offset], accurate to the last bits:
+  /// see [sumDoubleWithError].
   static double sumDoubleOffset(Float64List a, int offset, int len) {
-    if (len <= 0) return 0.0;
+    final (sum, error) = sumDoubleWithError(a, offset, len);
+    return error.isFinite ? sum + error : sum;
+  }
 
-    int prologue = _phase64(a, offset);
+  /// The sum of [len] values from [offset] and the rounding error its
+  /// additions dropped, for the caller to add back.
+  ///
+  /// Compensated summation with Knuth's branch-free TwoSum, on two pairs
+  /// of lanes side by side so the processor overlaps their additions.
+  static (double, double) sumDoubleWithError(
+      Float64List a, int offset, int len) {
+    if (len <= 0) return (0.0, 0.0);
+    var prologue = _phase64(a, offset);
     if (prologue > len) prologue = len;
-
-    double total = 0.0;
-    for (int i = 0; i < prologue; i++) {
-      total += a[offset + i];
+    var sum = 0.0, error = 0.0;
+    for (var i = 0; i < prologue; i++) {
+      final value = a[offset + i];
+      final total = sum + value;
+      final virtual = total - sum;
+      error += (sum - (total - virtual)) + (value - virtual);
+      sum = total;
     }
-
-    final simdChunks = (len - prologue) >> 1;
-    if (simdChunks > 0) {
-      final aSimd = _float64x2(a, offset + prologue, simdChunks);
-      Float64x2 acc = Float64x2.zero();
-      for (int i = 0; i < simdChunks; i++) {
-        acc += aSimd[i];
+    final pairs = (len - prologue) >> 1;
+    final quads = pairs >> 1;
+    if (pairs > 0) {
+      final lanes = _float64x2(a, offset + prologue, pairs);
+      var first = Float64x2.zero(), firstError = Float64x2.zero();
+      var second = Float64x2.zero(), secondError = Float64x2.zero();
+      for (var i = 0; i < quads; i++) {
+        final x = lanes[2 * i];
+        final firstTotal = first + x;
+        final firstVirtual = firstTotal - first;
+        firstError +=
+            (first - (firstTotal - firstVirtual)) + (x - firstVirtual);
+        first = firstTotal;
+        final y = lanes[2 * i + 1];
+        final secondTotal = second + y;
+        final secondVirtual = secondTotal - second;
+        secondError +=
+            (second - (secondTotal - secondVirtual)) + (y - secondVirtual);
+        second = secondTotal;
       }
-      total += acc.x + acc.y;
+      if (pairs & 1 == 1) {
+        final x = lanes[pairs - 1];
+        final firstTotal = first + x;
+        final firstVirtual = firstTotal - first;
+        firstError +=
+            (first - (firstTotal - firstVirtual)) + (x - firstVirtual);
+        first = firstTotal;
+      }
+      for (final value in [first.x, first.y, second.x, second.y]) {
+        final total = sum + value;
+        final virtual = total - sum;
+        error += (sum - (total - virtual)) + (value - virtual);
+        sum = total;
+      }
+      error += (firstError.x + firstError.y) + (secondError.x + secondError.y);
     }
-
-    for (int i = prologue + (simdChunks << 1); i < len; i++) {
-      total += a[offset + i];
+    for (var i = prologue + (pairs << 1); i < len; i++) {
+      final value = a[offset + i];
+      final total = sum + value;
+      final virtual = total - sum;
+      error += (sum - (total - virtual)) + (value - virtual);
+      sum = total;
     }
-    return total;
+    return (sum, error);
   }
 
   static (double min, double max) minMaxDoubleOffset(

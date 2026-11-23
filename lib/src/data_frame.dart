@@ -12,8 +12,10 @@ import 'mirror_segment_tree.dart';
 import 'parallel/native.dart' as native;
 import 'parallel/pool.dart';
 import 'series.dart';
+import 'simd_ops.dart';
 import 'text_series.dart';
 
+part 'accurate_sum.dart';
 part 'condition.dart';
 part 'group_by.dart';
 part 'index.dart';
@@ -23,6 +25,7 @@ part 'edit.dart';
 part 'expr.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
+part 'parallel_group.dart';
 part 'parallel_work.dart';
 part 'range_totals.dart';
 part 'schema.dart';
@@ -508,7 +511,7 @@ class DataFrame {
     switch (target) {
       case Expr<Object?>():
         target._validate(_schema);
-        return _tracking[target]?.hasDefaults ?? false;
+        return _tracking[target]?.hasDefaults(target._kind) ?? false;
       case Agg<Object?>():
         return _monoidsOf(target)
             .every((entry) => _tracking[entry.$1]?.contains(entry.$2) ?? false);
@@ -581,7 +584,7 @@ class DataFrame {
               'Only numeric columns have default totals; track an Agg');
         }
         return [
-          for (final monoid in _ColumnTracking.numericDefaults)
+          for (final monoid in _ColumnTracking.numericDefaults(target._kind))
             (target, monoid),
         ];
       case Agg<Object?>():
@@ -606,7 +609,7 @@ class DataFrame {
 
   void _trackDefaults(Expr<Object?> source) {
     final tracking = _tracking[source] ??= _ColumnTracking();
-    for (final monoid in _ColumnTracking.numericDefaults) {
+    for (final monoid in _ColumnTracking.numericDefaults(source._kind)) {
       tracking.add(monoid, source._kind, this, source);
     }
   }
@@ -920,7 +923,8 @@ class DataFrame {
   ///
   /// Instant when tracked, otherwise a typed scan. [source] can be a column
   /// or an expression such as `price * qty`.
-  num sum(Expr<num?> source) => _value(source, Monoids.sum) as num;
+  num sum(Expr<num?> source) =>
+      _value(source, _ColumnTracking.numericDefaults(source._kind)[1]) as num;
 
   /// Returns the number of live rows where [source] holds a value.
   int count(Expr<Object?> source) => _value(source, Monoids.count) as int;
@@ -1448,15 +1452,26 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
 
   (num, int) _numeric(Column<num?> column) {
     _schema._indexOf(column);
-    num total = 0;
+    final whole = _sumsWhole(column.kind);
+    var wholeTotal = 0;
+    // decimals keep the rounding error each addition drops
+    var sum = 0.0;
+    var error = 0.0;
     var count = 0;
     for (final pointer in _rows) {
       final value = pointer.segment.columns[column.name]!.valueAt(pointer.row);
       if (value == null) continue;
-      total += value as num;
       count++;
+      if (whole) {
+        wholeTotal += value as int;
+        continue;
+      }
+      final decimal = (value as num).toDouble();
+      final total = sum + decimal;
+      error += _lostAdding(sum, decimal, total);
+      sum = total;
     }
-    return (total, count);
+    return (whole ? wholeTotal : _withError(sum, error), count);
   }
 
   /// Narrows this view to the rows also selected by [where].
