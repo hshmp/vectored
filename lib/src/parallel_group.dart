@@ -621,6 +621,10 @@ final class _Scratch {
   static _Scratch of(WorkerPool pool) =>
       (_byPool[pool] ??= _Scratch()).._next = 0;
 
+  /// The pool's buffers, carrying on after those already handed out, for
+  /// work that continues what an earlier step started.
+  static _Scratch continued(WorkerPool pool) => _byPool[pool] ??= _Scratch();
+
   /// The next buffer's address, with room for [bytes].
   int _take(int bytes) {
     final slot = _next++;

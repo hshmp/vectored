@@ -300,6 +300,51 @@ void main() {
         equals([for (final count in ones) count / (3 * count)]));
   });
 
+  test('pooled joins match one core exactly', () {
+    final label = Column.strings('label');
+    final weight = Column.doubles('weight').nullable;
+    final ok = Column.bools('ok');
+    final random = Random(41);
+    // keys -400..399 once, some missing, and 0..299 again for repeats
+    final unique = DataFrame.of([
+      n.of([for (var k = -400; k < 400; k++) k]),
+      label.of([for (var k = -400; k < 400; k++) 'L$k']),
+      weight.of([
+        for (var k = -400; k < 400; k++) random.nextInt(5) == 0 ? null : k / 8,
+      ]),
+      ok.of([for (var k = -400; k < 400; k++) k.isEven]),
+    ]);
+    final repeated = DataFrame.of([
+      n.of([for (var k = 0; k < 600; k++) k % 300]),
+      label.of([for (var k = 0; k < 600; k++) 'R$k']),
+    ]);
+    final pooled = DataFrame.of(data(40), workers: pool);
+    final single = DataFrame.of(data(40));
+
+    void same(DataFrame other) {
+      for (final keep in Keep.values) {
+        final a = pooled.join(other, on: [n], keep: keep);
+        final b = single.join(other, on: [n], keep: keep);
+        expect(a.length, equals(b.length), reason: '$keep');
+        for (final column in b.schema) {
+          expect(
+              a.values(column).toString(), equals(b.values(column).toString()),
+              reason: '${column.name} with $keep');
+        }
+      }
+    }
+
+    same(unique);
+    same(repeated);
+    for (var i = 0; i < 1000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    same(unique);
+    same(repeated);
+  });
+
   test('a closed pool leaves tables on one core', () async {
     final spare = await WorkerPool.start(2);
     final pooled = DataFrame.of(data(4), workers: spare);

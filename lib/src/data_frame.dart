@@ -26,6 +26,7 @@ part 'expr.dart';
 part 'live_group_by.dart';
 part 'monoid.dart';
 part 'parallel_group.dart';
+part 'parallel_join.dart';
 part 'parallel_work.dart';
 part 'range_totals.dart';
 part 'schema.dart';

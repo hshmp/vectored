@@ -50,31 +50,32 @@ final class _ChunkIds {
 }
 
 /// Where each joined row comes from: a chunk and row on each side, with a
-/// negative chunk for a side that has no row.
+/// negative chunk for a side that has no row; a row of a side with no row
+/// is never read.
+///
+/// The arrays may run past [length]. Give [allocate] to place them, such
+/// as in a pool's scratch memory, which spares the page faults of fresh
+/// memory.
 final class _JoinPlan {
   final Int32List leftSource;
   final Int32List leftRow;
   final Int32List rightSource;
   final Int32List rightRow;
+  final int length;
 
-  _JoinPlan(int length)
-      : leftSource = Int32List(length),
-        leftRow = Int32List(length),
-        rightSource = Int32List(length),
-        rightRow = Int32List(length);
+  _JoinPlan(int capacity, [Int32List Function(int)? allocate])
+      : leftSource = (allocate ?? Int32List.new)(capacity),
+        leftRow = (allocate ?? Int32List.new)(capacity),
+        rightSource = (allocate ?? Int32List.new)(capacity),
+        rightRow = (allocate ?? Int32List.new)(capacity),
+        length = capacity;
 
-  _JoinPlan._(this.leftSource, this.leftRow, this.rightSource, this.rightRow);
-
-  int get length => leftSource.length;
+  _JoinPlan._(this.leftSource, this.leftRow, this.rightSource, this.rightRow,
+      this.length);
 
   /// The first [length] rows of this plan, sharing its arrays.
-  _JoinPlan trimmed(int length) => length == this.length
-      ? this
-      : _JoinPlan._(
-          Int32List.sublistView(leftSource, 0, length),
-          Int32List.sublistView(leftRow, 0, length),
-          Int32List.sublistView(rightSource, 0, length),
-          Int32List.sublistView(rightRow, 0, length));
+  _JoinPlan trimmed(int length) =>
+      _JoinPlan._(leftSource, leftRow, rightSource, rightRow, length);
 }
 
 /// The live rows of one frame, numbered in order, with their key ids.
@@ -256,10 +257,20 @@ extension on DataFrame {
         break;
       }
     }
-    final plan = unique
-        ? _planUnique(left, right, starts, matchChunk, matchRow, known, keep,
-            length + (everyKey ? other.length : 0))
-        : _planMany(left, right, starts, matchChunk, matchRow, known, keep);
+    // a pooled table plans on its workers, or else into the pool's warm
+    // scratch memory
+    final pool = _activePool;
+    final pooled =
+        _parallelPlan(left, right, starts, matchChunk, matchRow, known, keep);
+    // only when the workers didn't plan, so their plan's memory is kept
+    final allocate =
+        pool == null || pooled != null ? null : _Scratch.of(pool).int32;
+    final plan = pooled ??
+        (unique
+            ? _planUnique(left, right, starts, matchChunk, matchRow, known,
+                keep, length + (everyKey ? other.length : 0), allocate)
+            : _planMany(left, right, starts, matchChunk, matchRow, known, keep,
+                allocate));
 
     return _joined(other, plan, leftColumns, rightColumns, merged);
   }
@@ -271,6 +282,10 @@ extension on DataFrame {
       List<Column<Object?>> leftColumns,
       List<(Column<Object?>, Column<Object?>)> rightColumns,
       Map<String, Column<Object?>> merged) {
+    if (_parallelJoined(other, plan, leftColumns, rightColumns, merged)
+        case final frame?) {
+      return frame;
+    }
     final rightKeyOf = {
       for (final MapEntry(:key, :value) in merged.entries) value.name: key
     };
@@ -310,8 +325,9 @@ extension on DataFrame {
     var keySource = leftSource;
     var keyRow = leftRow;
     if (gatherers.values.any((entry) => entry.$2)) {
-      keySource = Int32List.fromList(leftSource);
-      keyRow = Int32List.fromList(leftRow);
+      keySource =
+          Int32List.fromList(Int32List.sublistView(leftSource, 0, total));
+      keyRow = Int32List.fromList(Int32List.sublistView(leftRow, 0, total));
       final leftChunks = _chunks.length;
       for (var i = 0; i < total; i++) {
         if (leftSource[i] >= 0 || rightSource[i] < 0) continue;
@@ -360,7 +376,8 @@ _JoinPlan _planUnique(
     Int32List matchRow,
     int known,
     Keep keep,
-    int capacity) {
+    int capacity,
+    Int32List Function(int)? allocate) {
   final onlyMatches = keep == Keep.onlyMatches;
   final everyKey = keep == Keep.everyKey;
   // the match of each key id, or -1
@@ -369,7 +386,7 @@ _JoinPlan _planUnique(
     matchOf[id] = starts[id + 1] > starts[id] ? starts[id] : -1;
   }
   final seen = everyKey ? Bitset(known) : null;
-  final plan = _JoinPlan(capacity);
+  final plan = _JoinPlan(capacity, allocate);
   final leftSource = plan.leftSource;
   final leftRow = plan.leftRow;
   final rightSource = plan.rightSource;
@@ -412,8 +429,15 @@ _JoinPlan _planUnique(
 
 /// Plans a join where keys may repeat in the other table: count the
 /// result first, then fill it.
-_JoinPlan _planMany(_ChunkIds left, _ChunkIds right, Int32List starts,
-    Int32List matchChunk, Int32List matchRow, int known, Keep keep) {
+_JoinPlan _planMany(
+    _ChunkIds left,
+    _ChunkIds right,
+    Int32List starts,
+    Int32List matchChunk,
+    Int32List matchRow,
+    int known,
+    Keep keep,
+    Int32List Function(int)? allocate) {
   final everyKey = keep == Keep.everyKey;
   // count first, so the plan fills fixed typed arrays
   final onlyMatches = keep == Keep.onlyMatches;
@@ -441,7 +465,7 @@ _JoinPlan _planMany(_ChunkIds left, _ChunkIds right, Int32List starts,
   }
 
   // where every output row comes from, as (chunk, row) on each side
-  final plan = _JoinPlan(total);
+  final plan = _JoinPlan(total, allocate);
   var at = 0;
   for (var c = 0; c < left.ids.length; c++) {
     final ids = left.ids[c];

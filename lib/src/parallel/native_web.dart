@@ -70,6 +70,40 @@ void slotExtremeDecimal(Int32List places, int length, int values,
     _unsupported();
 void fillInt32(int address, int count, int value) => _unsupported();
 
+void plannedGather32(
+        int sources, int rows, int from, int to, int dataOf, int target) =>
+    _unsupported();
+void plannedGather64(
+        int sources, int rows, int from, int to, int dataOf, int target) =>
+    _unsupported();
+bool plannedBits(int sources, int rows, int from, int to, int flagsOf,
+        int target, bool missing) =>
+    _unsupported();
+int plannedTextBytes(int sources, int rows, int from, int to, int offsetsOf) =>
+    _unsupported();
+void plannedGatherText(int sources, int rows, int from, int to, int bytesOf,
+        int offsetsOf, int targetBytes, int targetOffsets) =>
+    _unsupported();
+
+int planCount(int ids, int length, int starts, int known, bool onlyMatches,
+        int seen) =>
+    _unsupported();
+void planFill(
+        int ids,
+        int length,
+        int chunk,
+        int starts,
+        int matchChunk,
+        int matchRow,
+        int known,
+        bool onlyMatches,
+        int at,
+        int leftSource,
+        int leftRow,
+        int rightSource,
+        int rightRow) =>
+    _unsupported();
+
 final class Latch {
   final int address = 0;
 

@@ -375,6 +375,197 @@ void fillInt32(int address, int count, int value) {
   }
 }
 
+// copying rows by a join's plan, for workers: output row i is row
+// rows[i] of source chunk sources[i], a negative source meaning no row;
+// each source chunk's arrays start at an address listed per chunk
+
+/// Output rows [from] to [to] of 4-byte values into [target], from the
+/// chunk arrays listed at [dataOf]; rows with no source get 0.
+void plannedGather32(
+    int sources, int rows, int from, int to, int dataOf, int target) {
+  final source = Pointer<Int32>.fromAddress(sources);
+  final row = Pointer<Int32>.fromAddress(rows);
+  final data = Pointer<Int64>.fromAddress(dataOf);
+  final out = Pointer<Int32>.fromAddress(target);
+  for (var i = from; i < to; i++) {
+    final chunk = source[i];
+    out[i - from] =
+        chunk < 0 ? 0 : Pointer<Int32>.fromAddress(data[chunk])[row[i]];
+  }
+}
+
+/// Output rows [from] to [to] of 8-byte values into [target], as
+/// [plannedGather32] does.
+void plannedGather64(
+    int sources, int rows, int from, int to, int dataOf, int target) {
+  final source = Pointer<Int32>.fromAddress(sources);
+  final row = Pointer<Int32>.fromAddress(rows);
+  final data = Pointer<Int64>.fromAddress(dataOf);
+  final out = Pointer<Int64>.fromAddress(target);
+  for (var i = from; i < to; i++) {
+    final chunk = source[i];
+    out[i - from] =
+        chunk < 0 ? 0 : Pointer<Int64>.fromAddress(data[chunk])[row[i]];
+  }
+}
+
+/// Output rows [from] to [to] as flag bits into the words at [target],
+/// row [from] at bit 0, from the chunk flag words listed at [flagsOf];
+/// returns whether any bit is set. With [missing], a row with no source
+/// also sets its bit, so the flags mark missing values.
+bool plannedBits(int sources, int rows, int from, int to, int flagsOf,
+    int target, bool missing) {
+  final source = Pointer<Int32>.fromAddress(sources);
+  final row = Pointer<Int32>.fromAddress(rows);
+  final flags = Pointer<Int64>.fromAddress(flagsOf);
+  final out = Pointer<Uint32>.fromAddress(target);
+  var word = 0;
+  var any = false;
+  for (var i = from; i < to; i++) {
+    final j = i - from;
+    final chunk = source[i];
+    bool set;
+    if (chunk < 0) {
+      set = missing;
+    } else {
+      final words = flags[chunk];
+      final r = row[i];
+      set = words != 0 &&
+          (Pointer<Uint32>.fromAddress(words)[r >> 5] >> (r & 31)) & 1 != 0;
+    }
+    if (set) {
+      word |= 1 << (j & 31);
+      any = true;
+    }
+    if (j & 31 == 31) {
+      out[j >> 5] = word;
+      word = 0;
+    }
+  }
+  final count = to - from;
+  if (count & 31 != 0) out[count >> 5] = word;
+  return any;
+}
+
+/// The UTF-8 bytes output rows [from] to [to] take, from the chunk row
+/// offsets listed at [offsetsOf].
+int plannedTextBytes(int sources, int rows, int from, int to, int offsetsOf) {
+  final source = Pointer<Int32>.fromAddress(sources);
+  final row = Pointer<Int32>.fromAddress(rows);
+  final offsets = Pointer<Int64>.fromAddress(offsetsOf);
+  var total = 0;
+  for (var i = from; i < to; i++) {
+    final chunk = source[i];
+    if (chunk < 0) continue;
+    final at = Pointer<Int32>.fromAddress(offsets[chunk]);
+    final r = row[i];
+    total += at[r + 1] - at[r];
+  }
+  return total;
+}
+
+/// Output rows [from] to [to] of text into [targetBytes], with row
+/// offsets from 0 into [targetOffsets], from the chunk bytes and row
+/// offsets listed at [bytesOf] and [offsetsOf]; a row with no source is
+/// empty.
+void plannedGatherText(int sources, int rows, int from, int to, int bytesOf,
+    int offsetsOf, int targetBytes, int targetOffsets) {
+  final source = Pointer<Int32>.fromAddress(sources);
+  final row = Pointer<Int32>.fromAddress(rows);
+  final bytes = Pointer<Int64>.fromAddress(bytesOf);
+  final offsets = Pointer<Int64>.fromAddress(offsetsOf);
+  final out = Pointer<Uint8>.fromAddress(targetBytes);
+  final ends = Pointer<Int32>.fromAddress(targetOffsets);
+  var at = 0;
+  ends[0] = 0;
+  for (var i = from; i < to; i++) {
+    final chunk = source[i];
+    if (chunk >= 0) {
+      final starts = Pointer<Int32>.fromAddress(offsets[chunk]);
+      final text = Pointer<Uint8>.fromAddress(bytes[chunk]);
+      final r = row[i];
+      final end = starts[r + 1];
+      for (var b = starts[r]; b < end; b++) {
+        out[at++] = text[b];
+      }
+    }
+    ends[i - from + 1] = at;
+  }
+}
+
+// planning a join, for workers: each row of a chunk has a key id, -1 for
+// a deleted row and -2 for a missing key; [starts] lists, per key id
+// below [known], where its matches begin in the other table's match list
+
+/// How many result rows [length] key ids at [ids] give: each row's
+/// matches, or one row for no match unless [onlyMatches]. Marks each
+/// matched id in the bytes at [seen] when it is not 0.
+int planCount(
+    int ids, int length, int starts, int known, bool onlyMatches, int seen) {
+  final id = Pointer<Int32>.fromAddress(ids);
+  final start = Pointer<Int32>.fromAddress(starts);
+  final marks = Pointer<Uint8>.fromAddress(seen);
+  var count = 0;
+  for (var r = 0; r < length; r++) {
+    final key = id[r];
+    if (key == -1) continue;
+    final matches = key >= 0 && key < known ? start[key + 1] - start[key] : 0;
+    if (matches > 0) {
+      count += matches;
+      if (seen != 0) marks[key] = 1;
+    } else if (!onlyMatches) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/// Writes the result rows of chunk [chunk]'s [length] key ids at [ids]
+/// from result row [at]: each match in order, as a chunk and row of the
+/// other table from [matchChunk] and [matchRow], or no row.
+void planFill(
+    int ids,
+    int length,
+    int chunk,
+    int starts,
+    int matchChunk,
+    int matchRow,
+    int known,
+    bool onlyMatches,
+    int at,
+    int leftSource,
+    int leftRow,
+    int rightSource,
+    int rightRow) {
+  final id = Pointer<Int32>.fromAddress(ids);
+  final start = Pointer<Int32>.fromAddress(starts);
+  final otherChunk = Pointer<Int32>.fromAddress(matchChunk);
+  final otherRow = Pointer<Int32>.fromAddress(matchRow);
+  final ls = Pointer<Int32>.fromAddress(leftSource);
+  final lr = Pointer<Int32>.fromAddress(leftRow);
+  final rs = Pointer<Int32>.fromAddress(rightSource);
+  final rr = Pointer<Int32>.fromAddress(rightRow);
+  for (var r = 0; r < length; r++) {
+    final key = id[r];
+    if (key == -1) continue;
+    final first = key >= 0 && key < known ? start[key] : 0;
+    final last = key >= 0 && key < known ? start[key + 1] : 0;
+    if (first == last) {
+      if (onlyMatches) continue;
+      ls[at] = chunk;
+      lr[at] = r;
+      rs[at++] = -1;
+      continue;
+    }
+    for (var match = first; match < last; match++) {
+      ls[at] = chunk;
+      lr[at] = r;
+      rs[at] = otherChunk[match];
+      rr[at++] = otherRow[match];
+    }
+  }
+}
+
 // the OS's own lock and condition variable
 
 const int _lockBytes = 128;

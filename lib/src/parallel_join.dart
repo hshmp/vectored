@@ -1,0 +1,570 @@
+part of 'data_frame.dart';
+
+// Building a join's result on a worker pool.
+//
+// The plan says where every result row comes from: a chunk and row of
+// either table, or no row. The caller copies the plan into native memory
+// once, with a small table per result column listing where each source
+// chunk's arrays live. Workers then fill whole result chunks straight
+// from those addresses into one native buffer per column, text in two
+// passes, its byte counts and then its bytes, and each result chunk is a
+// view of its part of the buffers.
+
+/// How a result column is copied: by value width, as flag bits, or text.
+enum _Planned { four, eight, bits, text }
+
+/// One result column, as numbers; sendable.
+final class _PlannedColumn {
+  final _Planned copy;
+
+  // the plan rows this column reads: a source chunk and row per result row
+  final int sources;
+  final int rows;
+
+  // per source chunk: its values (or bytes, or flag words), its missing
+  // flags or 0, and its text row offsets
+  final int dataOf;
+  final int nullsOf;
+  final int offsetsOf;
+
+  // where the results go: values (or bytes, or flag words), missing flags,
+  // text row offsets, and per result chunk its first byte
+  final int values;
+  final int nulls;
+  final int textOffsets;
+  final int byteStarts;
+
+  const _PlannedColumn(
+      this.copy,
+      this.sources,
+      this.rows,
+      this.dataOf,
+      this.nullsOf,
+      this.offsetsOf,
+      this.values,
+      this.nulls,
+      this.textOffsets,
+      this.byteStarts);
+}
+
+/// Everything a gather job needs; sendable.
+final class _PlannedGather {
+  final List<_PlannedColumn> columns;
+  final int total;
+  final int chunkSize;
+  final int chunks;
+
+  // per column and result chunk: whether any row is missing, then for
+  // text columns, how many bytes the chunk takes
+  final int anyMissing;
+  final int byteCounts;
+
+  const _PlannedGather(this.columns, this.total, this.chunkSize, this.chunks,
+      this.anyMissing, this.byteCounts);
+
+  int get words => (chunkSize + 31) >> 5;
+}
+
+/// Counts the bytes each text column takes in result chunks [from] to
+/// [to].
+void Function() _plannedBytesJob(_PlannedGather job, int from, int to) => () {
+      final counts =
+          native.viewInt64(job.byteCounts, job.columns.length * job.chunks);
+      for (var c = 0; c < job.columns.length; c++) {
+        final column = job.columns[c];
+        if (column.copy != _Planned.text) continue;
+        for (var k = from; k < to; k++) {
+          final start = k * job.chunkSize;
+          final end = start + job.chunkSize < job.total
+              ? start + job.chunkSize
+              : job.total;
+          counts[c * job.chunks + k] = native.plannedTextBytes(
+              column.sources, column.rows, start, end, column.offsetsOf);
+        }
+      }
+    };
+
+/// Fills result chunks [from] to [to] of every column.
+void Function() _plannedGatherJob(_PlannedGather job, int from, int to) => () {
+      final anyMissing =
+          native.viewUint8(job.anyMissing, job.columns.length * job.chunks);
+      final words = job.words;
+      for (var c = 0; c < job.columns.length; c++) {
+        final column = job.columns[c];
+        final byteStarts = column.copy == _Planned.text
+            ? native.viewInt64(column.byteStarts, job.chunks + 1)
+            : null;
+        for (var k = from; k < to; k++) {
+          final start = k * job.chunkSize;
+          final end = start + job.chunkSize < job.total
+              ? start + job.chunkSize
+              : job.total;
+          final flags = column.nulls + k * words * 4;
+          anyMissing[c * job.chunks + k] = native.plannedBits(column.sources,
+                  column.rows, start, end, column.nullsOf, flags, true)
+              ? 1
+              : 0;
+          switch (column.copy) {
+            case _Planned.four:
+              native.plannedGather32(column.sources, column.rows, start, end,
+                  column.dataOf, column.values + start * 4);
+            case _Planned.eight:
+              native.plannedGather64(column.sources, column.rows, start, end,
+                  column.dataOf, column.values + start * 8);
+            case _Planned.bits:
+              native.plannedBits(column.sources, column.rows, start, end,
+                  column.dataOf, column.values + k * words * 4, false);
+            case _Planned.text:
+              native.plannedGatherText(
+                  column.sources,
+                  column.rows,
+                  start,
+                  end,
+                  column.dataOf,
+                  column.offsetsOf,
+                  column.values + byteStarts![k],
+                  column.textOffsets + (start + k) * 4);
+          }
+        }
+      }
+    };
+
+extension on DataFrame {
+  /// The join's result, built on the pool from [plan]; `null` to build it
+  /// on one core instead. The arguments are as for `_joined`.
+  DataFrame? _parallelJoined(
+      DataFrame other,
+      _JoinPlan plan,
+      List<Column<Object?>> leftColumns,
+      List<(Column<Object?>, Column<Object?>)> rightColumns,
+      Map<String, Column<Object?>> merged) {
+    final pool = _activePool;
+    final total = plan.length;
+    if (pool == null || total < _parallelRows) return null;
+    final rightKeyOf = {
+      for (final MapEntry(:key, :value) in merged.entries) value.name: key
+    };
+
+    // each table's columns the result reads, in native memory
+    final leftNames = {for (final column in leftColumns) column.name};
+    final rightNames = {
+      for (final (source, _) in rightColumns) source.name,
+      ...rightKeyOf.values,
+    };
+    final leftSource = [
+      for (final column in _schema)
+        if (leftNames.contains(column.name)) column,
+    ];
+    final rightSource = [
+      for (final column in other._schema)
+        if (rightNames.contains(column.name)) column,
+    ];
+    final leftFound = _nativeSources(leftSource);
+    if (leftFound == null) return null;
+    final rightFound = other._nativeSources(rightSource);
+    if (rightFound == null) return null;
+    final (_, leftTable) = leftFound;
+    final (_, rightTable) = rightFound;
+    final leftChunks = _chunks.length;
+    final rightChunks = other._chunks.length;
+
+    // the plan, in native memory; a merged key takes this table's row, or
+    // else the other's, numbered after this table's chunks
+    // the plan was made in this scratch memory, so carry on after it
+    final scratch = _Scratch.continued(pool);
+    Int32List copied(Int32List list) =>
+        scratch.int32(total)..setRange(0, total, list);
+    Int32List inPlace(Int32List list) =>
+        native.addressOf(list) == null ? copied(list) : list;
+    final planLeft = inPlace(plan.leftSource);
+    final planLeftRow = inPlace(plan.leftRow);
+    final planRight = inPlace(plan.rightSource);
+    final planRightRow = inPlace(plan.rightRow);
+    Int32List? planKey;
+    Int32List? planKeyRow;
+    if (rightKeyOf.isNotEmpty) {
+      planKey = copied(plan.leftSource);
+      planKeyRow = copied(plan.leftRow);
+      for (var i = 0; i < total; i++) {
+        if (planLeft[i] >= 0 || planRight[i] < 0) continue;
+        planKey[i] = leftChunks + planRight[i];
+        planKeyRow[i] = planRightRow[i];
+      }
+    }
+
+    final schema = Schema._([
+      ...leftColumns,
+      for (final (_, column) in rightColumns) column,
+    ]);
+    final chunkSize = _chunkSize;
+    final chunks = (total + chunkSize - 1) ~/ chunkSize;
+    final words = (chunkSize + 31) >> 5;
+    int address(TypedData list) => native.addressOf(list)!;
+
+    // per result column: where its source chunks' arrays live
+    final columns = <_PlannedColumn>[];
+    final outputs = <(TypedData, Uint32List, Int32List?, Int64List?)>[];
+    for (final column in schema) {
+      final rightName = rightKeyOf[column.name];
+      final fromRight = !leftNames.contains(column.name);
+      // the source tables and the column's place in each
+      final parts = <(Int64List, int, int)>[
+        if (!fromRight)
+          (
+            leftTable,
+            leftSource.indexWhere((c) => c.name == column.name),
+            leftChunks
+          ),
+        if (fromRight || rightName != null)
+          (
+            rightTable,
+            rightSource.indexWhere((c) =>
+                c.name ==
+                (rightName ??
+                    rightColumns
+                        .firstWhere((entry) => entry.$2.name == column.name)
+                        .$1
+                        .name)),
+            rightChunks
+          ),
+      ];
+      final sourceCount = parts.fold(0, (sum, part) => sum + part.$3);
+      final dataOf = scratch.int64(sourceCount);
+      final nullsOf = scratch.int64(sourceCount);
+      final offsetsOf = scratch.int64(sourceCount);
+      var at = 0;
+      for (final (table, index, count) in parts) {
+        final width = table.length ~/ (count * _fields);
+        for (var c = 0; c < count; c++) {
+          final field = (c * width + index) * _fields;
+          dataOf[at] = table[field + 1];
+          offsetsOf[at] = table[field + 3];
+          nullsOf[at++] = table[field + 4];
+        }
+      }
+      final (sources, rows) = rightName != null
+          ? (planKey!, planKeyRow!)
+          : fromRight
+              ? (planRight, planRightRow)
+              : (planLeft, planLeftRow);
+      final storage = _storageKind(column.kind);
+      final copy = switch (storage) {
+        ColumnKind.ints || ColumnKind.floats => _Planned.four,
+        ColumnKind.longs || ColumnKind.doubles => _Planned.eight,
+        ColumnKind.bools => _Planned.bits,
+        _ => _Planned.text,
+      };
+      final TypedData values = switch (storage) {
+        ColumnKind.ints => native.ownedInt32(total, zeroed: false),
+        ColumnKind.floats => native.ownedFloat32(total, zeroed: false),
+        ColumnKind.longs => native.ownedInt64(total, zeroed: false),
+        ColumnKind.doubles => native.ownedFloat64(total, zeroed: false),
+        ColumnKind.bools => native.ownedUint32(chunks * words, zeroed: false),
+        // text bytes are sized once their counts are known
+        _ => Uint8List(0),
+      };
+      final nulls = native.ownedUint32(chunks * words, zeroed: false);
+      final textOffsets = copy == _Planned.text
+          ? native.ownedInt32(total + chunks, zeroed: false)
+          : null;
+      final byteStarts =
+          copy == _Planned.text ? scratch.int64(chunks + 1) : null;
+      outputs.add((values, nulls, textOffsets, byteStarts));
+      columns.add(_PlannedColumn(
+          copy,
+          address(sources),
+          address(rows),
+          address(dataOf),
+          address(nullsOf),
+          address(offsetsOf),
+          copy == _Planned.text ? 0 : address(values),
+          address(nulls),
+          textOffsets == null ? 0 : address(textOffsets),
+          byteStarts == null ? 0 : address(byteStarts)));
+    }
+    final anyMissing = scratch.uint8(columns.length * chunks);
+    final byteCounts = scratch.int64(columns.length * chunks);
+    final held = <Object?>[scratch, leftTable, rightTable, outputs];
+    final batches = [
+      for (var b = 0; b < pool.size * 4; b++)
+        (b * chunks ~/ (pool.size * 4), (b + 1) * chunks ~/ (pool.size * 4)),
+    ].where((range) => range.$2 > range.$1).toList();
+
+    // text first needs its byte counts, to know where each chunk's go
+    var job = _PlannedGather(columns, total, chunkSize, chunks,
+        address(anyMissing), address(byteCounts));
+    if (columns.any((column) => column.copy == _Planned.text)) {
+      pool.runAndWait([
+        for (final (from, to) in batches) _plannedBytesJob(job, from, to),
+      ], keepAlive: held);
+      for (var c = 0; c < columns.length; c++) {
+        final starts = outputs[c].$4;
+        if (starts == null) continue;
+        starts[0] = 0;
+        for (var k = 0; k < chunks; k++) {
+          starts[k + 1] = starts[k] + byteCounts[c * chunks + k];
+        }
+        final bytes = native.ownedUint8(starts[chunks], zeroed: false);
+        outputs[c] = (bytes, outputs[c].$2, outputs[c].$3, starts);
+        final old = columns[c];
+        columns[c] = _PlannedColumn(
+            old.copy,
+            old.sources,
+            old.rows,
+            old.dataOf,
+            old.nullsOf,
+            old.offsetsOf,
+            address(bytes),
+            old.nulls,
+            old.textOffsets,
+            old.byteStarts);
+      }
+      job = _PlannedGather(columns, total, chunkSize, chunks,
+          address(anyMissing), address(byteCounts));
+    }
+    pool.runAndWait([
+      for (final (from, to) in batches) _plannedGatherJob(job, from, to),
+    ], keepAlive: held);
+
+    // each result chunk views its part of the buffers
+    final result = <_FrameSegment>[];
+    final schemaColumns = schema._columns;
+    for (var k = 0; k < chunks; k++) {
+      final start = k * chunkSize;
+      final count =
+          (start + chunkSize < total ? start + chunkSize : total) - start;
+      final chunkWords = (count + 31) >> 5;
+      final series = <String, Series<Object?>>{};
+      for (var c = 0; c < schemaColumns.length; c++) {
+        final column = schemaColumns[c];
+        final name = column.name;
+        final (values, nulls, textOffsets, byteStarts) = outputs[c];
+        final missing = anyMissing[c * chunks + k] == 0
+            ? null
+            : Bitset.wrap(count, _slice(nulls, k * words, chunkWords));
+        final Series<Object?> stored = switch (_storageKind(column.kind)) {
+          ColumnKind.ints => IntSeries(
+              name, IntTensor.wrap(_slice(values as Int32List, start, count)),
+              nulls: missing),
+          ColumnKind.floats => FloatSeries(name,
+              FloatTensor.wrap(_slice(values as Float32List, start, count)),
+              nulls: missing),
+          ColumnKind.longs => LongSeries(
+              name, LongTensor.wrap(_slice(values as Int64List, start, count)),
+              nulls: missing),
+          ColumnKind.doubles => DoubleSeries(name,
+              DoubleTensor.wrap(_slice(values as Float64List, start, count)),
+              nulls: missing),
+          ColumnKind.bools => BoolSeries(
+              name,
+              Bitset.wrap(
+                  count, _slice(values as Uint32List, k * words, chunkWords)),
+              nulls: missing),
+          _ => StringSeries.fromText(
+              name,
+              TextSeries.fromBytes(
+                  name,
+                  _slice(values as Uint8List, byteStarts![k],
+                      byteStarts[k + 1] - byteStarts[k]),
+                  _slice(textOffsets!, start + k, count + 1)),
+              nulls: missing),
+        };
+        series[name] = _retag(column.kind, stored);
+      }
+      result
+          .add(_FrameSegment(_SeriesChunk(series), DataFrame._newSegmentId()));
+    }
+    final frame = DataFrame._(schema, _chunkSize, result, {}, {}, true)
+      .._workers = _workers;
+    for (final column in schema) {
+      if (column.kind.isNumeric) frame._trackDefaults(column);
+    }
+    return frame;
+  }
+}
+
+// planning a join on the pool: workers count each of this table's chunks'
+// result rows, the caller turns the counts into starting places, and the
+// workers fill their chunks' rows in at those places, in row order
+
+/// What a planning job needs, as numbers; sendable.
+final class _PlanJob {
+  // this table's key ids, chunk after chunk, and where each chunk's start
+  final int ids;
+  final int idStarts;
+  final int chunks;
+
+  // the other table's matches: per key id where they begin, then each
+  // match's chunk and row; ids at or above [known] have none
+  final int starts;
+  final int matchChunk;
+  final int matchRow;
+  final int known;
+  final bool onlyMatches;
+
+  // per key id, whether this table matched it, or 0 when nobody asks
+  final int seen;
+
+  // per chunk, its result rows, then where they start
+  final int counts;
+  final int outStarts;
+
+  // the plan's arrays, once it has them
+  final int leftSource;
+  final int leftRow;
+  final int rightSource;
+  final int rightRow;
+
+  const _PlanJob(
+      this.ids,
+      this.idStarts,
+      this.chunks,
+      this.starts,
+      this.matchChunk,
+      this.matchRow,
+      this.known,
+      this.onlyMatches,
+      this.seen,
+      this.counts,
+      this.outStarts,
+      [this.leftSource = 0,
+      this.leftRow = 0,
+      this.rightSource = 0,
+      this.rightRow = 0]);
+}
+
+/// Counts the result rows of chunks [from] to [to].
+void Function() _planCountJob(_PlanJob job, int from, int to) => () {
+      final idStarts = native.viewInt64(job.idStarts, job.chunks + 1);
+      final counts = native.viewInt64(job.counts, job.chunks);
+      for (var c = from; c < to; c++) {
+        counts[c] = native.planCount(
+            job.ids + idStarts[c] * 4,
+            idStarts[c + 1] - idStarts[c],
+            job.starts,
+            job.known,
+            job.onlyMatches,
+            job.seen);
+      }
+    };
+
+/// Fills in the result rows of chunks [from] to [to].
+void Function() _planFillJob(_PlanJob job, int from, int to) => () {
+      final idStarts = native.viewInt64(job.idStarts, job.chunks + 1);
+      final outStarts = native.viewInt64(job.outStarts, job.chunks + 1);
+      for (var c = from; c < to; c++) {
+        native.planFill(
+            job.ids + idStarts[c] * 4,
+            idStarts[c + 1] - idStarts[c],
+            c,
+            job.starts,
+            job.matchChunk,
+            job.matchRow,
+            job.known,
+            job.onlyMatches,
+            outStarts[c],
+            job.leftSource,
+            job.leftRow,
+            job.rightSource,
+            job.rightRow);
+      }
+    };
+
+extension on DataFrame {
+  /// The join's plan, made on the pool in its scratch memory; `null` to
+  /// plan on one core instead. The arguments are as for `_planMany`.
+  _JoinPlan? _parallelPlan(_ChunkIds left, _ChunkIds right, Int32List starts,
+      Int32List matchChunk, Int32List matchRow, int known, Keep keep) {
+    final pool = _activePool;
+    if (pool == null || _storedRows < _parallelRows) return null;
+    final everyKey = keep == Keep.everyKey;
+    final scratch = _Scratch.of(pool);
+    final chunks = left.ids.length;
+
+    // this table's key ids and the other's matches, in native memory
+    final idStarts = scratch.int64(chunks + 1)..[0] = 0;
+    for (var c = 0; c < chunks; c++) {
+      idStarts[c + 1] = idStarts[c] + left.ids[c].length;
+    }
+    final ids = scratch.int32(idStarts[chunks]);
+    for (var c = 0; c < chunks; c++) {
+      ids.setAll(idStarts[c], left.ids[c]);
+    }
+    final matches = starts[known];
+    final nativeStarts = scratch.int32(known + 1)..setAll(0, starts);
+    final nativeChunk = scratch.int32(matches)
+      ..setRange(0, matches, matchChunk);
+    final nativeRow = scratch.int32(matches)..setRange(0, matches, matchRow);
+    final seen = everyKey ? scratch.uint8(known) : null;
+    seen?.fillRange(0, known, 0);
+    final counts = scratch.int64(chunks);
+    final outStarts = scratch.int64(chunks + 1);
+    int address(TypedData list) => native.addressOf(list)!;
+    final counting = _PlanJob(
+        address(ids),
+        address(idStarts),
+        chunks,
+        address(nativeStarts),
+        address(nativeChunk),
+        address(nativeRow),
+        known,
+        keep == Keep.onlyMatches,
+        seen == null ? 0 : address(seen),
+        address(counts),
+        address(outStarts));
+    final batches = _batches(pool);
+    pool.runAndWait([
+      for (final (from, to) in batches) _planCountJob(counting, from, to),
+    ], keepAlive: scratch);
+
+    // where each chunk's rows start; every key adds the other table's
+    // rows this table never matched, at the end
+    outStarts[0] = 0;
+    for (var c = 0; c < chunks; c++) {
+      outStarts[c + 1] = outStarts[c] + counts[c];
+    }
+    final ours = outStarts[chunks];
+    var theirs = 0;
+    if (seen != null) {
+      for (final rowIds in right.ids) {
+        for (final id in rowIds) {
+          if (id == _ChunkIds.missing || id >= 0 && seen[id] == 0) theirs++;
+        }
+      }
+    }
+    final plan = _JoinPlan(ours + theirs, scratch.int32);
+    final filling = _PlanJob(
+        counting.ids,
+        counting.idStarts,
+        chunks,
+        counting.starts,
+        counting.matchChunk,
+        counting.matchRow,
+        known,
+        counting.onlyMatches,
+        counting.seen,
+        counting.counts,
+        counting.outStarts,
+        address(plan.leftSource),
+        address(plan.leftRow),
+        address(plan.rightSource),
+        address(plan.rightRow));
+    pool.runAndWait([
+      for (final (from, to) in batches) _planFillJob(filling, from, to),
+    ], keepAlive: scratch);
+    if (seen != null) {
+      var at = ours;
+      for (var c = 0; c < right.ids.length; c++) {
+        final rowIds = right.ids[c];
+        for (var row = 0; row < rowIds.length; row++) {
+          final id = rowIds[row];
+          if (id == _ChunkIds.deleted || id >= 0 && seen[id] != 0) continue;
+          plan.leftSource[at] = -1;
+          plan.rightSource[at] = c;
+          plan.rightRow[at++] = row;
+        }
+      }
+    }
+    return plan;
+  }
+}
