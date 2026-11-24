@@ -487,6 +487,49 @@ void main() {
     same('after deletes');
   });
 
+  test('pooled text foundIn selects the rows one core selects', () {
+    final name = Column.strings('name').nullable;
+    final random = Random(44);
+    // names of many lengths, some missing on both sides
+    String text(int k) => 'n${'y' * (k % 9)}$k';
+    final data = [
+      name.of([
+        for (var i = 0; i < rows; i++)
+          random.nextInt(10) == 0 ? null : text(random.nextInt(3000)),
+      ]),
+      n.of([for (var i = 0; i < rows; i++) i]),
+    ];
+    final pooled = DataFrame.of(data, workers: pool);
+    final single = DataFrame.of(data);
+    final some = DataFrame.of([
+      name.of([for (var k = 0; k < 4000; k += 3) k % 10 == 0 ? null : text(k)]),
+    ]);
+    final none = DataFrame.of([name.of(<String?>[])]);
+
+    void same(String reason) {
+      for (final (label, other) in [('some', some), ('none', none)]) {
+        final found = name.foundIn(other);
+        for (final (form, condition) in [
+          ('found', found),
+          ('not found', ~found),
+          ('and', found & n.gt(rows ~/ 2)),
+        ]) {
+          expect(pooled.filter(condition).values(n),
+              equals(single.filter(condition).values(n)),
+              reason: '$reason, $label, $form');
+        }
+      }
+    }
+
+    same('as made');
+    for (var i = 0; i < 1000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    same('after deletes');
+  });
+
   test('a closed pool leaves tables on one core', () async {
     final spare = await WorkerPool.start(2);
     final pooled = DataFrame.of(data(4), workers: spare);

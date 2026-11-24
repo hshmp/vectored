@@ -108,6 +108,10 @@ void lookupText(int bytes, int offsets, int length, int nulls, int deleted,
         int table, int mask, int arena, int arenaLength, int out) =>
     _unsupported();
 
+void foundText(int bytes, int offsets, int length, int nulls, int table,
+        int mask, int arena, int arenaLength, Uint32List words) =>
+    _unsupported();
+
 final class Latch {
   final int address = 0;
 

@@ -559,6 +559,8 @@ final class _FoundCondition extends Condition {
       if (id >= 0) _present.set(id);
     }
     _dense = null;
+    _textTable = null;
+    _textKeys = null;
     final kind = key._kind;
     final whole = _encoder._encoders.single;
     if ((kind == ColumnKind.ints || kind == ColumnKind.longs) &&
@@ -597,8 +599,30 @@ final class _FoundCondition extends Condition {
     _low = low;
   }
 
+  // text keys: the encoder's table and key bytes in native memory, made
+  // when workers first need them
+  Int32List? _textTable;
+  Uint8List? _textKeys;
+
   @override
   Condition? get _forWorkers {
+    final text = _encoder._encoders.single;
+    final column = key;
+    if (text is _TextKeyEncoder && column is Column<Object?>) {
+      if (!native.nativeAvailable) return null;
+      var table = _textTable;
+      if (table == null) {
+        table =
+            _textTable = native.ownedInt32(text.slotCount * 4, zeroed: false);
+        text.writeTable(table);
+      }
+      final arenaLength = text.arenaLength;
+      final keys = _textKeys ??= native
+          .ownedUint8(arenaLength < 1 ? 1 : arenaLength, zeroed: false)
+        ..setRange(0, arenaLength, text.arena);
+      return _TextFoundCondition(column, native.addressOf(table)!,
+          text.slotCount - 1, native.addressOf(keys)!, text.arenaLength);
+    }
     final dense = _dense;
     final address = dense == null ? null : native.addressOf(dense);
     if (dense == null || address == null) return null;
@@ -649,6 +673,45 @@ final class _DenseFoundCondition extends Condition {
   @override
   Bitset _evaluate(_FrameSegment chunk) =>
       _denseFound(key._series(chunk), native.viewUint8(address, span), low);
+}
+
+/// [_FoundCondition] on a text column as a worker evaluates it: the other
+/// table's keys are those of the hash table at [table], [mask] + 1 slots
+/// as `native.lookupText` reads them, with key bytes at [arena].
+final class _TextFoundCondition extends Condition {
+  final Column<Object?> key;
+  final int table;
+  final int mask;
+  final int arena;
+  final int arenaLength;
+
+  const _TextFoundCondition(
+      this.key, this.table, this.mask, this.arena, this.arenaLength);
+
+  @override
+  void _validate(Schema schema) {}
+
+  @override
+  Iterable<Column<Object?>> get _columns => [key];
+
+  @override
+  Bitset _evaluate(_FrameSegment chunk) {
+    final series = key._series(chunk) as StringSeries;
+    final text = series.text;
+    final out = Bitset(series.length);
+    native.foundText(
+        native.addressOf(text.bytes)!,
+        native.addressOf(text.offsets)!,
+        series.length,
+        0,
+        table,
+        mask,
+        arena,
+        arenaLength,
+        out.words);
+    if (series.nulls case final nulls?) out.andNot(nulls);
+    return out;
+  }
 }
 
 /// The rows of whole-number [series] whose value is set in [present],

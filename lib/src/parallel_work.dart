@@ -55,10 +55,13 @@ final class _ColumnView {
       ColumnKind.bools => BoolSeries(
           name, Bitset.wrap(length, native.viewUint32(data, words)),
           nulls: missing),
+      // text marks where its bytes and offsets are, for kernels
       ColumnKind.strings => StringSeries.fromText(
           name,
-          TextSeries.fromBytes(name, native.viewUint8(data, byteLength),
-              native.viewInt32(offsets, length + 1)),
+          TextSeries.fromBytes(
+              name,
+              _Scratch._marked(native.viewUint8(data, byteLength), data),
+              _Scratch._marked(native.viewInt32(offsets, length + 1), offsets)),
           nulls: missing),
       _ => throw StateError('No native form for ${kind.label}'),
     };
