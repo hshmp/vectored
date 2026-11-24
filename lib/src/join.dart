@@ -536,6 +536,12 @@ final class _FoundCondition extends Condition {
   late Bitset _present;
   int _known = 0;
 
+  // whole-number keys spanning a small range: one byte per value from
+  // [_low], set where the other table has it, in native memory where
+  // there is any, so workers can read it too
+  Uint8List? _dense;
+  int _low = 0;
+
   _FoundCondition(this.key, this.other, this.otherKey);
 
   @override
@@ -552,6 +558,51 @@ final class _FoundCondition extends Condition {
     for (final id in rows.ids) {
       if (id >= 0) _present.set(id);
     }
+    _dense = null;
+    final kind = key._kind;
+    final whole = _encoder._encoders.single;
+    if ((kind == ColumnKind.ints || kind == ColumnKind.longs) &&
+        whole is _WholeKeyEncoder) {
+      _denseFrom(whole.values());
+    }
+  }
+
+  /// Fills [_dense] from the values of the present ids, when they span at
+  /// most a few bytes per value or the direct-lookup limit.
+  void _denseFrom(List<Object?> values) {
+    var low = 0;
+    var high = -1;
+    var count = 0;
+    for (var id = 0; id < _known; id++) {
+      final value = values[id];
+      if (value is! int || !_present[id]) continue;
+      if (count++ == 0) {
+        low = high = value;
+      } else if (value < low) {
+        low = value;
+      } else if (value > high) {
+        high = value;
+      }
+    }
+    final span = high - low + 1;
+    if (span > _WholeKeyEncoder._directLimit && span > 8 * count) return;
+    final size = span < 1 ? 1 : span;
+    final dense =
+        native.nativeAvailable ? native.ownedUint8(size) : Uint8List(size);
+    for (var id = 0; id < _known; id++) {
+      final value = values[id];
+      if (value is int && _present[id]) dense[value - low] = 1;
+    }
+    _dense = dense;
+    _low = low;
+  }
+
+  @override
+  Condition? get _forWorkers {
+    final dense = _dense;
+    final address = dense == null ? null : native.addressOf(dense);
+    if (dense == null || address == null) return null;
+    return _DenseFoundCondition(key, _low, dense.length, address);
   }
 
   @override
@@ -563,6 +614,9 @@ final class _FoundCondition extends Condition {
 
   @override
   Bitset _evaluate(_FrameSegment chunk) {
+    if (_dense case final dense?) {
+      return _denseFound(key._series(chunk), dense, _low);
+    }
     final ids = _encoder.encode(chunk, null);
     final out = Bitset(chunk.length);
     for (var row = 0; row < ids.length; row++) {
@@ -572,6 +626,58 @@ final class _FoundCondition extends Condition {
     // the shared null id may be present; missing values never match
     if (key._series(chunk).nulls case final nulls?) out.andNot(nulls);
     return out;
+  }
+}
+
+/// [_FoundCondition] as a worker evaluates it: whole-number keys looked up
+/// in [span] bytes at [address], one per value from [low], set where the
+/// other table has the value.
+final class _DenseFoundCondition extends Condition {
+  final Expr<Object?> key;
+  final int low;
+  final int span;
+  final int address;
+
+  const _DenseFoundCondition(this.key, this.low, this.span, this.address);
+
+  @override
+  void _validate(Schema schema) {}
+
+  @override
+  Iterable<Column<Object?>> get _columns => key._columns;
+
+  @override
+  Bitset _evaluate(_FrameSegment chunk) =>
+      _denseFound(key._series(chunk), native.viewUint8(address, span), low);
+}
+
+/// The rows of whole-number [series] whose value is set in [present],
+/// one byte per value from [low]; rows without a value never match.
+Bitset _denseFound(Series<Object?> series, Uint8List present, int low) {
+  final out = Bitset(series.length);
+  switch (series) {
+    case IntSeries(:final tensor):
+      _denseWords(
+          tensor.buffer, tensor.offset, series.length, present, low, out.words);
+    case LongSeries(:final tensor):
+      _denseWords(
+          tensor.buffer, tensor.offset, series.length, present, low, out.words);
+    default:
+      throw StateError('Not a whole-number series');
+  }
+  if (series.nulls case final nulls?) out.andNot(nulls);
+  return out;
+}
+
+@pragma('vm:unsafe:no-bounds-checks')
+void _denseWords(List<int> values, int offset, int length, Uint8List present,
+    int low, Uint32List words) {
+  final span = present.length;
+  for (var row = 0; row < length; row++) {
+    final slot = values[offset + row] - low;
+    if (slot >= 0 && slot < span && present[slot] != 0) {
+      words[row >> 5] |= 1 << (row & 31);
+    }
   }
 }
 

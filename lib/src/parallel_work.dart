@@ -283,21 +283,23 @@ extension on DataFrame {
   /// pool when this table has one and it pays.
   List<Bitset> _selections(Condition condition) {
     final pool = _activePool;
-    if (pool != null && condition._portable) {
+    final sendable = pool == null ? null : condition._forWorkers;
+    if (pool != null && sendable != null) {
       final names = {for (final c in condition._columns) c.name};
       final columns = [
         for (final column in _schema)
           if (names.contains(column.name)) column,
       ];
       if (_nativeSources(columns) case (final sources, final table)) {
-        return _parallelSelections(pool, condition, sources, table);
+        // the condition holds any native memory its stand-in reads
+        return _parallelSelections(pool, sendable, sources, table, condition);
       }
     }
     return [for (final chunk in _chunks) condition._evaluate(chunk)];
   }
 
-  List<Bitset> _parallelSelections(
-      WorkerPool pool, Condition condition, _Sources sources, Int64List table) {
+  List<Bitset> _parallelSelections(WorkerPool pool, Condition condition,
+      _Sources sources, Int64List table, Condition owner) {
     final starts = Int32List(_chunks.length + 1);
     for (var i = 0; i < _chunks.length; i++) {
       starts[i + 1] = starts[i] + ((_chunks[i].length + 31) >> 5);
@@ -309,7 +311,8 @@ extension on DataFrame {
         _maskJob(condition, sources, from, to, address, out.length, starts),
     ], keepAlive: [
       table,
-      out
+      out,
+      owner
     ]);
     // each chunk's flags view the shared words instead of copying them
     return [

@@ -436,6 +436,57 @@ void main() {
     same(repeated, 'repeated after deletes');
   });
 
+  test('pooled foundIn selects the rows one core selects', () {
+    final code = Column.ints('code').nullable;
+    final random = Random(43);
+    // keys -500..499 with some missing; lookups cover part of that range,
+    // values past both ends, and missing values that never match
+    final data = [
+      code.of([
+        for (var i = 0; i < rows; i++)
+          random.nextInt(11) == 0 ? null : random.nextInt(1000) - 500,
+      ]),
+      n.of([for (var i = 0; i < rows; i++) i]),
+    ];
+    final pooled = DataFrame.of(data, workers: pool);
+    final single = DataFrame.of(data);
+    final some = DataFrame.of([
+      code.of([for (var k = -300; k < 900; k += 3) k == 0 ? null : k]),
+    ]);
+    final sparse = DataFrame.of([
+      code.of([-2000000000, 7, 2000000000]),
+    ]);
+    final none = DataFrame.of([code.of(<int?>[])]);
+
+    void same(String reason) {
+      for (final (name, other) in [
+        ('some', some),
+        ('sparse', sparse),
+        ('none', none),
+      ]) {
+        final found = code.foundIn(other);
+        for (final (form, condition) in [
+          ('found', found),
+          ('not found', ~found),
+          ('and', found & n.gt(rows ~/ 2)),
+          ('or', ~found | n.lt(100)),
+        ]) {
+          expect(pooled.filter(condition).values(n),
+              equals(single.filter(condition).values(n)),
+              reason: '$reason, $name, $form');
+        }
+      }
+    }
+
+    same('as made');
+    for (var i = 0; i < 1000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    same('after deletes');
+  });
+
   test('a closed pool leaves tables on one core', () async {
     final spare = await WorkerPool.start(2);
     final pooled = DataFrame.of(data(4), workers: spare);
