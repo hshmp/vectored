@@ -265,6 +265,9 @@ final class _SortColumn {
   int _compareText(int a, int b) => _ascendingText.compare(a, b);
 }
 
+/// Runs this short are settled with comparisons, not radix passes.
+const int _smallRun = 16;
+
 /// Sorts entries by text with a byte-wise MSD radix sort.
 ///
 /// Entry `i` is row `rowOf[i]` of `texts[textOf[i]]`. Plain arrays only, so
@@ -323,13 +326,19 @@ final class _TextRefiner {
   void _refine(Int32List order, int start, int end, int depth) {
     if (depth > 64) {
       // deep ties are rare; finish them with comparisons
-      final run = _mergeSort(Int32List.sublistView(order, start, end), compare);
-      order.setRange(start, end, run);
+      _byComparison(order, start, end);
       return;
     }
     final count = end - start;
+    if (count <= _smallRun) {
+      _insertionSort(order, start, end);
+      return;
+    }
     final runKeys = Int64List(count);
     final local = Int32List(count);
+    // each entry's bytes from this slice on: more than 8 needs the next
+    // slice
+    final rest = Int32List(count);
     var anyLonger = false;
     for (var i = 0; i < count; i++) {
       final entry = order[start + i];
@@ -337,7 +346,8 @@ final class _TextRefiner {
       final row = rowOf[entry];
       final from = text.offsets[row] + depth;
       final to = text.offsets[row + 1];
-      if (to > from) anyLonger = true;
+      final left = rest[i] = to - from;
+      if (left > 0) anyLonger = true;
       final next = _KeyCodec.ofBytes(text.bytes, from, to);
       runKeys[i] = descending ? ~next : next;
       local[i] = i;
@@ -351,15 +361,40 @@ final class _TextRefiner {
     }
     var runStart = 0;
     while (runStart < count) {
+      final first = rest[settled[runStart]];
       var runEnd = runStart + 1;
+      var runMore = first > 8;
       while (runEnd < count &&
           runKeys[settled[runEnd]] == runKeys[settled[runStart]]) {
+        final left = rest[settled[runEnd]];
+        if (left > 8) runMore = true;
         runEnd++;
       }
-      if (runEnd - runStart > 1) {
+      // runs whose entries all ended within this slice are equal
+      if (runMore && runEnd - runStart > 1) {
         _refine(order, start + runStart, start + runEnd, depth + 8);
       }
       runStart = runEnd;
+    }
+  }
+
+  /// Sorts `order[start, end)` stably by full comparison.
+  void _byComparison(Int32List order, int start, int end) {
+    final run = _mergeSort(Int32List.sublistView(order, start, end), compare);
+    order.setRange(start, end, run);
+  }
+
+  /// Sorts `order[start, end)` by full bytes, stably, for runs too short
+  /// to repay a radix pass.
+  void _insertionSort(Int32List order, int start, int end) {
+    for (var i = start + 1; i < end; i++) {
+      final entry = order[i];
+      var j = i - 1;
+      while (j >= start && compare(order[j], entry) > 0) {
+        order[j + 1] = order[j];
+        j--;
+      }
+      order[j + 1] = entry;
     }
   }
 }
@@ -461,19 +496,27 @@ Int32List _radixSort(Int32List order, Int64List keys) {
   if (length < 2) return order;
 
   var sourceKeys = Int64List(length);
-  var low = keys[order[0]];
+  final first = keys[order[0]];
+  var low = first;
   var high = low;
+  // the bits where any key differs from the first
+  var differ = 0;
   for (var i = 0; i < length; i++) {
     final key = keys[order[i]];
     sourceKeys[i] = key;
+    differ |= key ^ first;
     if (key < low) low = key;
     if (key > high) high = key;
   }
-  if (low == high) return order;
+  if (differ == 0) return order;
 
   // high - low wraps negative only when the spread needs all 64 bits
   final spread = high - low;
-  final passes = spread > 0 ? (spread.bitLength + 7) >> 3 : 8;
+  final top = spread > 0 ? (spread.bitLength + 7) >> 3 : 8;
+  // bytes below the lowest differing bit are equal in every key, and stay
+  // zero once the minimum is taken away: text slices padded with zeros
+  // skip those passes
+  final bottom = ((differ & -differ).bitLength - 1) >> 3;
   for (var i = 0; i < length; i++) {
     sourceKeys[i] -= low;
   }
@@ -482,7 +525,7 @@ Int32List _radixSort(Int32List order, Int64List keys) {
   var target = Int32List(length);
   var targetKeys = Int64List(length);
   final counts = Int32List(256);
-  for (var pass = 0; pass < passes; pass++) {
+  for (var pass = bottom; pass < top; pass++) {
     final shift = pass * 8;
     counts.fillRange(0, 256, 0);
     for (var i = 0; i < length; i++) {
