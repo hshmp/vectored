@@ -366,6 +366,77 @@ void main() {
       expect(frame.difference(rows).length, equals(0));
     });
 
+    test('large tables keep the first of every whole row, in order', () {
+      // enough rows to split into several partitions, small chunks, and
+      // values that are equal without being identical
+      final random = Random(41);
+      final i = Column.ints('i').nullable;
+      final d = Column.doubles('d').nullable;
+      final t = Column.strings('t').nullable;
+      const doubles = [0.0, -0.0, double.nan, 1.5, 2.5];
+      (int?, double?, String?) randomRow() => (
+            random.nextInt(9) == 0 ? null : random.nextInt(30),
+            random.nextInt(9) == 0
+                ? null
+                : doubles[random.nextInt(doubles.length)],
+            random.nextInt(9) == 0
+                ? null
+                : 'shared-prefix-${random.nextInt(4)}',
+          );
+      // equality as the table sees it: -0.0 is 0.0 and every NaN is one
+      (int?, Object?, String?) keyOf((int?, double?, String?) row) => (
+            row.$1,
+            row.$2 == null
+                ? null
+                : row.$2!.isNaN
+                    ? 'nan'
+                    : row.$2 == 0
+                        ? 0.0
+                        : row.$2,
+            row.$3,
+          );
+      final rows = [for (var r = 0; r < 40000; r++) randomRow()];
+      final frame = DataFrame.of([
+        i.of([for (final row in rows) row.$1]),
+        d.of([for (final row in rows) row.$2]),
+        t.of([for (final row in rows) row.$3]),
+      ], chunkSize: 1000);
+      // highest first, so each live index still names the row it did
+      final doomed = <int>{};
+      while (doomed.length < 3000) {
+        doomed.add(random.nextInt(rows.length));
+      }
+      for (final at in doomed.toList()..sort((a, b) => b.compareTo(a))) {
+        frame.deleteRow(at);
+      }
+      final seen = <(int?, Object?, String?)>{};
+      final expected = [
+        for (var r = 0; r < rows.length; r++)
+          if (!doomed.contains(r) && seen.add(keyOf(rows[r]))) keyOf(rows[r])
+      ];
+      final distinct = frame.distinct();
+      final ds = distinct.values(d);
+      final actual = [
+        for (var r = 0; r < distinct.length; r++)
+          keyOf((distinct.values(i)[r], ds[r], distinct.values(t)[r]))
+      ];
+      expect(actual, equals(expected));
+
+      // past 64 columns, missing values still tell columns apart
+      final wide = [
+        for (var k = 0; k < 70; k++) Column.ints('c$k').nullable,
+      ];
+      final widened = DataFrame.of([
+        for (var k = 0; k < 70; k++)
+          wide[k].of([
+            k == 66 ? null : 0,
+            k == 67 ? null : 0,
+            k == 66 ? null : 0,
+          ]),
+      ]);
+      expect(widened.distinct().length, equals(2));
+    });
+
     test('results are ordinary frames and mismatched tables are rejected', () {
       final left = tableOf([(1, 'a'), (1, 'a'), (2, 'b')]);
       final distinct = left.distinct();

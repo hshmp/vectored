@@ -765,17 +765,33 @@ _RowEncoder _rowEncoder(List<Expr<Object?>> keys) =>
 /// one typed pass per column, the hash picks a slot, and only rows whose
 /// hashes are equal are compared column by column. Two missing values are
 /// equal.
+///
+/// Slots hold the top half of the hash beside the id, so most probes never
+/// leave the slot table. Every id keeps its row's number keys side by side,
+/// so comparing reads a few ints; only text compares bytes in place.
 final class _RowTable implements _RowEncoder {
-  // the key series of every chunk encoded so far
+  // the key series of every chunk encoded so far, read for text
   final List<List<Series<Object?>>> _chunks = [];
 
-  // per id: where its first row lives, and its hash
+  // set on the first chunk: which key positions are text, and how many
+  // carry number keys
+  List<int>? _textAt;
+  int _width = 0;
+  int _nullWords = 1;
+
+  // per id: where its first row lives, its hash, its number keys and which
+  // of its keys are missing, one bit each
   Int32List _firstChunk = Int32List(1024);
   Int32List _firstRow = Int32List(1024);
   Int64List _hashOf = Int64List(1024);
+  Int64List _idKeys = Int64List(0);
+  Int64List _idNulls = Int64List(1024);
 
-  Int32List _slots = Int32List(1 << 12)..fillRange(0, 1 << 12, -1);
+  // per slot: the hash's top half and id + 1; 0 when empty
+  Int64List _slots = Int64List(1 << 12);
   int _count = 0;
+
+  static const int _top = -0x100000000; // the upper 32 bits
 
   @override
   int get groupCount => _count;
@@ -787,27 +803,48 @@ final class _RowTable implements _RowEncoder {
     final series = [for (final key in keys) key._series(chunk)];
     final c = _chunks.length;
     _chunks.add(series);
-    final hashes = _rowHashes(series, chunk.length);
-    final ids = Int32List(chunk.length);
-    for (var row = 0; row < ids.length; row++) {
+    final textAt = _textAt ??= [
+      for (var k = 0; k < series.length; k++)
+        if (series[k] is StringSeries) k,
+    ];
+    if (c == 0) {
+      _width = series.length - textAt.length;
+      _idKeys = Int64List(1024 * _width);
+      _nullWords = (series.length + 63) >> 6;
+      _idNulls = Int64List(1024 * _nullWords);
+    }
+    final width = _width;
+    final words = _nullWords;
+    final length = chunk.length;
+    final (hashes, numbers, nulls) = _rowParts(series, length);
+    final ids = Int32List(length);
+    for (var row = 0; row < length; row++) {
       if (deleted != null && deleted[row]) {
         ids[row] = -1;
         continue;
       }
       final hash = hashes[row];
+      final tag = hash & _top;
       final mask = _slots.length - 1;
       var slot = hash & mask;
       while (true) {
-        final id = _slots[slot];
-        if (id < 0) {
-          ids[row] = _slots[slot] = _add(c, row, hash);
+        final entry = _slots[slot];
+        if (entry == 0) {
+          final id = _add(c, row, hash, numbers, nulls);
+          _slots[slot] = tag | (id + 1);
+          ids[row] = id;
           if (_count * 2 > _slots.length) _grow();
           break;
         }
-        // tier two: equal hashes; tier three: equal values
-        if (_hashOf[id] == hash && _sameRow(c, row, id)) {
-          ids[row] = id;
-          break;
+        if (entry & _top == tag) {
+          final id = (entry & 0xFFFFFFFF) - 1;
+          if (_hashOf[id] == hash &&
+              _sameNulls(id, words, nulls, row) &&
+              _sameNumbers(id, width, numbers, row) &&
+              (textAt.isEmpty || _sameText(c, row, id, textAt))) {
+            ids[row] = id;
+            break;
+          }
         }
         slot = (slot + 1) & mask;
       }
@@ -815,74 +852,118 @@ final class _RowTable implements _RowEncoder {
     return ids;
   }
 
-  int _add(int chunk, int row, int hash) {
+  @pragma('vm:prefer-inline')
+  bool _sameNulls(int id, int words, Int64List? nulls, int row) {
+    final base = id * words;
+    for (var w = 0; w < words; w++) {
+      if (_idNulls[base + w] != (nulls == null ? 0 : nulls[row * words + w])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @pragma('vm:prefer-inline')
+  bool _sameNumbers(int id, int width, List<Int64List> numbers, int row) {
+    final base = id * width;
+    for (var k = 0; k < width; k++) {
+      if (_idKeys[base + k] != numbers[k][row]) return false;
+    }
+    return true;
+  }
+
+  int _add(
+      int chunk, int row, int hash, List<Int64List> numbers, Int64List? nulls) {
+    final width = _width;
+    final words = _nullWords;
     if (_count == _hashOf.length) {
       final size = _count * 2;
       _firstChunk = Int32List(size)..setRange(0, _count, _firstChunk);
       _firstRow = Int32List(size)..setRange(0, _count, _firstRow);
       _hashOf = Int64List(size)..setRange(0, _count, _hashOf);
+      _idNulls = Int64List(size * words)..setRange(0, _count * words, _idNulls);
+      _idKeys = Int64List(size * width)..setRange(0, _count * width, _idKeys);
     }
     _firstChunk[_count] = chunk;
     _firstRow[_count] = row;
     _hashOf[_count] = hash;
+    if (nulls != null) {
+      _idNulls.setRange(
+          _count * words, (_count + 1) * words, nulls, row * words);
+    }
+    final base = _count * width;
+    for (var k = 0; k < width; k++) {
+      _idKeys[base + k] = numbers[k][row];
+    }
     return _count++;
   }
 
   void _grow() {
     final size = _slots.length * 2;
     final mask = size - 1;
-    final slots = Int32List(size)..fillRange(0, size, -1);
+    final slots = Int64List(size);
     for (var id = 0; id < _count; id++) {
-      var slot = _hashOf[id] & mask;
-      while (slots[slot] >= 0) {
+      final hash = _hashOf[id];
+      var slot = hash & mask;
+      while (slots[slot] != 0) {
         slot = (slot + 1) & mask;
       }
-      slots[slot] = id;
+      slots[slot] = (hash & _top) | (id + 1);
     }
     _slots = slots;
   }
 
-  /// Whether [row] of chunk [c] equals the first row of [id], column by
-  /// column, with the same equality as the key encoders: `-0.0` equals
-  /// `0.0`, every NaN is equal, and two missing values are equal.
-  bool _sameRow(int c, int row, int id) {
+  /// Whether the text keys at [textAt] of [row] of chunk [c] equal those of
+  /// the first row of [id]. Missing values already matched.
+  bool _sameText(int c, int row, int id, List<int> textAt) {
     final a = _chunks[c];
     final b = _chunks[_firstChunk[id]];
     final other = _firstRow[id];
-    for (var k = 0; k < a.length; k++) {
-      final x = a[k];
-      final y = b[k];
-      final xNull = x.isNull(row);
-      final yNull = y.isNull(other);
-      if (xNull || yNull) {
-        if (xNull != yNull) return false;
-        continue;
+    for (final k in textAt) {
+      final x = (a[k] as StringSeries).text;
+      final y = (b[k] as StringSeries).text;
+      if (_compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
+              y.offsets[other], y.offsets[other + 1]) !=
+          0) {
+        return false;
       }
-      final bool same;
-      if (x is IntSeries && y is IntSeries) {
-        same = x[row] == y[other];
-      } else if (x is LongSeries && y is LongSeries) {
-        same = x[row] == y[other];
-      } else if (x is FloatSeries && y is FloatSeries) {
-        same = _KeyCodec.ofDouble(x[row]) == _KeyCodec.ofDouble(y[other]);
-      } else if (x is DoubleSeries && y is DoubleSeries) {
-        same = _KeyCodec.ofDouble(x[row]) == _KeyCodec.ofDouble(y[other]);
-      } else if (x is StringSeries && y is StringSeries) {
-        same = _compareBytes(
-                x.text.bytes,
-                x.text.offsets[row],
-                x.text.offsets[row + 1],
-                y.text.bytes,
-                y.text.offsets[other],
-                y.text.offsets[other + 1]) ==
-            0;
-      } else {
-        same = x.valueAt(row) == y.valueAt(other);
-      }
-      if (!same) return false;
     }
     return true;
   }
+}
+
+/// [_rowHashes], plus the number keys of every non-text series, with
+/// missing values as 0, and per row one bit per series, set where it is
+/// missing, in 64-bit words; `null` when nothing is missing.
+///
+/// Equal keys and equal bits mean equal values: order keys give `-0.0`
+/// and `0.0`, and every NaN, one key.
+(Int64List, List<Int64List>, Int64List?) _rowParts(
+    List<Series<Object?>> series, int length) {
+  final numbers = <Int64List>[];
+  Int64List? nullBits;
+  final words = (series.length + 63) >> 6;
+  for (var k = 0; k < series.length; k++) {
+    final values = series[k];
+    final nulls = values.nulls;
+    if (nulls != null) {
+      final bits = nullBits ??= Int64List(length * words);
+      final word = k >> 6;
+      final bit = 1 << (k & 63);
+      for (final row in nulls.toIndices()) {
+        bits[row * words + word] |= bit;
+      }
+    }
+    if (values is StringSeries) continue;
+    final keys = _chunkKeys(values);
+    if (nulls != null) {
+      for (final row in nulls.toIndices()) {
+        keys[row] = 0;
+      }
+    }
+    numbers.add(keys);
+  }
+  return (_rowHashes(series, length, numbers), numbers, nullBits);
 }
 
 const int _nullHash = 0x5bd1e9955bd1e995;
@@ -890,8 +971,10 @@ const int _nullHash = 0x5bd1e9955bd1e995;
 /// One 64-bit hash per row over every series, mixed column by column with
 /// a typed pass each; missing values mix in a marker of their own.
 @pragma('vm:unsafe:no-bounds-checks')
-Int64List _rowHashes(List<Series<Object?>> series, int length) {
+Int64List _rowHashes(List<Series<Object?>> series, int length,
+    [List<Int64List>? numbers]) {
   final hashes = Int64List(length);
+  var number = 0;
   for (final values in series) {
     if (values is StringSeries) {
       // text hashes every byte, not just the sort-key prefix
@@ -906,7 +989,7 @@ Int64List _rowHashes(List<Series<Object?>> series, int length) {
     } else {
       // numbers and flags as order keys: equal values, -0.0 and 0.0, and
       // every NaN share one key
-      final keys = _chunkKeys(values);
+      final keys = numbers?[number++] ?? _chunkKeys(values);
       for (var row = 0; row < length; row++) {
         hashes[row] = _mixHash(hashes[row], keys[row]);
       }
@@ -966,6 +1049,194 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
   return (chunkOf, rowOf);
 }
 
+/// The first live row of every distinct combination of [keys] of [frame],
+/// in row order: per row kept, its chunk and its row there, plus how many.
+///
+/// Rows are split by hash into partitions small enough that each one's
+/// table stays in cache, each partition marks its first rows reading in
+/// row order, and the marks are read back in row order. Equality is as in
+/// [_RowTable].
+@pragma('vm:unsafe:no-bounds-checks')
+(Int32List, Int32List, int) _distinctRows(
+    DataFrame frame, List<Expr<Object?>> keys) {
+  final chunks = frame._chunks;
+  final starts = Int32List(chunks.length + 1);
+  for (var c = 0; c < chunks.length; c++) {
+    starts[c + 1] = starts[c] + chunks[c].length;
+  }
+  final total = starts[chunks.length];
+  final words = (keys.length + 63) >> 6;
+
+  // every chunk's row hashes, number keys and missing bits
+  final series = [
+    for (final chunk in chunks) [for (final key in keys) key._series(chunk)]
+  ];
+  final textAt = [
+    if (chunks.isNotEmpty)
+      for (var k = 0; k < keys.length; k++)
+        if (series.first[k] is StringSeries) k,
+  ];
+  final width = keys.length - textAt.length;
+  final rowParts = [
+    for (var c = 0; c < chunks.length; c++)
+      _rowParts(series[c], chunks[c].length)
+  ];
+  final anyNulls = rowParts.any((part) => part.$3 != null);
+
+  // live rows by partition, in row order within each, with their hash,
+  // keys and bits copied alongside, so each partition reads straight
+  // through
+  final bits = (total >> 14).bitLength;
+  final parts = 1 << bits;
+  final shift = 64 - bits;
+  final bounds = Int32List(parts + 1);
+  for (var c = 0; c < chunks.length; c++) {
+    final deleted = frame._deleted[chunks[c].id];
+    final hashes = rowParts[c].$1;
+    for (var row = 0; row < hashes.length; row++) {
+      if (deleted != null && deleted[row]) continue;
+      bounds[(bits == 0 ? 0 : hashes[row] >>> shift) + 1]++;
+    }
+  }
+  var largest = 0;
+  for (var p = 0; p < parts; p++) {
+    if (bounds[p + 1] > largest) largest = bounds[p + 1];
+    bounds[p + 1] += bounds[p];
+  }
+  final live = bounds[parts];
+  final order = Int32List(live);
+  final orderHash = Int64List(live);
+  final orderKeys = Int64List(live * width);
+  final orderNulls = anyNulls ? Int64List(live * words) : null;
+  final fill = Int32List.fromList(bounds);
+  for (var c = 0; c < chunks.length; c++) {
+    final deleted = frame._deleted[chunks[c].id];
+    final (hashes, numbers, nulls) = rowParts[c];
+    final start = starts[c];
+    for (var row = 0; row < hashes.length; row++) {
+      if (deleted != null && deleted[row]) continue;
+      final hash = hashes[row];
+      final at = fill[bits == 0 ? 0 : hash >>> shift]++;
+      order[at] = start + row;
+      orderHash[at] = hash;
+      for (var k = 0; k < width; k++) {
+        orderKeys[at * width + k] = numbers[k][row];
+      }
+      if (nulls != null) {
+        orderNulls!.setRange(at * words, (at + 1) * words, nulls, row * words);
+      }
+    }
+  }
+
+  // one table per partition, sized to it, so it never grows
+  var capacity = 16;
+  while (capacity < largest * 2) {
+    capacity <<= 1;
+  }
+  const top = -0x100000000; // the upper 32 bits
+  final slots = Int64List(capacity);
+  final idAt = Int32List(largest); // the first row's place in [order]
+  final firsts = Uint8List(total);
+  var kept = 0;
+
+  // where global row [g] lives, for text
+  (int, int) locate(int g) {
+    var low = 0;
+    var high = chunks.length - 1;
+    while (low < high) {
+      final middle = (low + high + 1) >> 1;
+      if (starts[middle] <= g) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return (low, g - starts[low]);
+  }
+
+  bool sameText(int g, int other) {
+    final (c, row) = locate(g);
+    final (d, first) = locate(other);
+    for (final k in textAt) {
+      final x = (series[c][k] as StringSeries).text;
+      final y = (series[d][k] as StringSeries).text;
+      if (_compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
+              y.offsets[first], y.offsets[first + 1]) !=
+          0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  for (var p = 0; p < parts; p++) {
+    final from = bounds[p];
+    final to = bounds[p + 1];
+    if (from == to) continue;
+    var size = 16;
+    while (size < (to - from) * 2) {
+      size <<= 1;
+    }
+    final mask = size - 1;
+    slots.fillRange(0, size, 0);
+    var count = 0;
+    for (var i = from; i < to; i++) {
+      final hash = orderHash[i];
+      final tag = hash & top;
+      var slot = hash & mask;
+      while (true) {
+        final entry = slots[slot];
+        if (entry == 0) {
+          idAt[count] = i;
+          slots[slot] = tag | ++count;
+          firsts[order[i]] = 1;
+          kept++;
+          break;
+        }
+        if (entry & top == tag) {
+          // the first row sits earlier in this partition, close by
+          final first = idAt[(entry & 0xFFFFFFFF) - 1];
+          var same = orderHash[first] == hash;
+          if (same && orderNulls != null) {
+            for (var w = 0; w < words; w++) {
+              if (orderNulls[first * words + w] != orderNulls[i * words + w]) {
+                same = false;
+                break;
+              }
+            }
+          }
+          if (same) {
+            for (var k = 0; k < width; k++) {
+              if (orderKeys[first * width + k] != orderKeys[i * width + k]) {
+                same = false;
+                break;
+              }
+            }
+          }
+          if (same && textAt.isNotEmpty) {
+            same = sameText(order[i], order[first]);
+          }
+          if (same) break;
+        }
+        slot = (slot + 1) & mask;
+      }
+    }
+  }
+
+  final chunkOf = Int32List(kept);
+  final rowOf = Int32List(kept);
+  var at = 0;
+  for (var c = 0; c < chunks.length; c++) {
+    final start = starts[c];
+    for (var g = start; g < starts[c + 1]; g++) {
+      if (firsts[g] == 0) continue;
+      chunkOf[at] = c;
+      rowOf[at++] = g - start;
+    }
+  }
+  return (chunkOf, rowOf, kept);
+}
+
 extension on DataFrame {
   void _checkSameColumns(DataFrame other) {
     if (!_schema._sameColumns(other._schema)) {
@@ -1023,6 +1294,10 @@ extension SetLogic on DataFrame {
       if (_parallelFirstRows(keys.single) case (final chunkOf, final rowOf)) {
         return _gatherPicked(chunkOf, rowOf, chunkOf.length);
       }
+    }
+    if (keys.length > 1) {
+      final (chunkOf, rowOf, count) = _distinctRows(this, keys);
+      return _gatherPicked(chunkOf, rowOf, count);
     }
     final encoder = _rowEncoder(keys);
     final (chunkOf, rowOf) = _firstRowsById(this, keys, encoder);
