@@ -530,6 +530,41 @@ void main() {
     same('after deletes');
   });
 
+  test('pooled sorts match one core exactly and keep their totals', () {
+    final pooled = DataFrame.of(data(45), workers: pool, tracked: [x]);
+    final single = DataFrame.of(data(45), tracked: [x]);
+    void same(String reason) {
+      for (final keys in [
+        [word.asc],
+        [x.desc.nullsFirst, n.asc],
+        [day.asc, at.desc],
+        [flag.asc, word.desc],
+      ]) {
+        final a = pooled.sort(keys);
+        final b = single.sort(keys);
+        for (final column in [n, x, word, flag, day, at]) {
+          expect(a.values(column), equals(b.values(column)),
+              reason: '$reason, $keys, ${column.name}');
+        }
+        expect(a.sum(x), equals(b.sum(x)), reason: '$reason, $keys, sum');
+        expect(a.max(n), equals(b.max(n)), reason: '$reason, $keys, max');
+        // the sorted copy is an ordinary table: edits keep totals current
+        a.set(x, 0, 1000.0);
+        b.set(x, 0, 1000.0);
+        expect(a.sum(x), equals(b.sum(x)), reason: '$reason, $keys, edit');
+      }
+    }
+
+    same('as made');
+    final random = Random(46);
+    for (var i = 0; i < 1000; i++) {
+      final row = random.nextInt(single.length);
+      single.deleteRow(row);
+      pooled.deleteRow(row);
+    }
+    same('after deletes');
+  });
+
   test('a closed pool leaves tables on one core', () async {
     final spare = await WorkerPool.start(2);
     final pooled = DataFrame.of(data(4), workers: spare);

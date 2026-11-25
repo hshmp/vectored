@@ -628,8 +628,9 @@ class DataFrame {
   DataFrame sort(List<SortKey> keys) {
     final rows = _sortRows(keys);
     final columns = [for (final key in keys) _SortColumn.of(key, rows)];
-    return _gatherFrame(rows, _sortedOrder(columns, rows.length),
-        sameRows: true);
+    final order = _sortedOrder(columns, rows.length);
+    return _parallelSorted(rows, order) ??
+        _gatherFrame(rows, order, sameRows: true);
   }
 
   /// Returns the first [count] rows in the order of [keys].

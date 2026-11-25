@@ -137,7 +137,8 @@ extension on DataFrame {
       _JoinPlan plan,
       List<Column<Object?>> leftColumns,
       List<(Column<Object?>, Column<Object?>)> rightColumns,
-      Map<String, Column<Object?>> merged) {
+      Map<String, Column<Object?>> merged,
+      {Map<Expr<Object?>, _ColumnTracking>? tracking}) {
     final pool = _activePool;
     final total = plan.length;
     if (pool == null || total < _parallelRows) return null;
@@ -161,10 +162,12 @@ extension on DataFrame {
     ];
     final leftFound = _nativeSources(leftSource);
     if (leftFound == null) return null;
-    final rightFound = other._nativeSources(rightSource);
-    if (rightFound == null) return null;
+    // a gather from this table alone, such as a sort, reads no other
+    final rightFound =
+        rightSource.isEmpty ? null : other._nativeSources(rightSource);
+    if (rightSource.isNotEmpty && rightFound == null) return null;
     final (_, leftTable) = leftFound;
-    final (_, rightTable) = rightFound;
+    final rightTable = rightFound?.$2;
     final leftChunks = _chunks.length;
     final rightChunks = other._chunks.length;
 
@@ -217,7 +220,7 @@ extension on DataFrame {
           ),
         if (fromRight || rightName != null)
           (
-            rightTable,
+            rightTable!,
             rightSource.indexWhere((c) =>
                 c.name ==
                 (rightName ??
@@ -374,12 +377,48 @@ extension on DataFrame {
       result
           .add(_FrameSegment(_SeriesChunk(series), DataFrame._newSegmentId()));
     }
-    final frame = DataFrame._(schema, _chunkSize, result, {}, {}, true)
+    // the same rows in a new order keep their totals; others count afresh
+    final frame = DataFrame._(
+        schema,
+        _chunkSize,
+        result,
+        {},
+        {
+          if (tracking != null)
+            for (final MapEntry(:key, :value) in tracking.entries)
+              key: value.copy(),
+        },
+        true)
       .._workers = _workers;
-    for (final column in schema) {
-      if (column.kind.isNumeric) frame._trackDefaults(column);
+    if (tracking == null) {
+      for (final column in schema) {
+        if (column.kind.isNumeric) frame._trackDefaults(column);
+      }
     }
     return frame;
+  }
+
+  /// [rows] in [order], gathered on the pool; `null` to gather on one core
+  /// instead. The result holds exactly this table's rows, so it keeps
+  /// their running totals.
+  DataFrame? _parallelSorted(_RowSet rows, Int32List order) {
+    final pool = _activePool;
+    if (pool == null || order.length < _parallelRows) return null;
+    if (!_aggregateCaching) return null;
+    final plan = _JoinPlan(order.length, _Scratch.of(pool).int32);
+    final leftSource = plan.leftSource;
+    final leftRow = plan.leftRow;
+    final rightSource = plan.rightSource;
+    final chunkOf = rows.chunkOf;
+    final rowOf = rows.rowOf;
+    for (var i = 0; i < order.length; i++) {
+      final row = order[i];
+      leftSource[i] = chunkOf[row];
+      leftRow[i] = rowOf[row];
+      rightSource[i] = -1;
+    }
+    return _parallelJoined(this, plan, [..._schema], const [], const {},
+        tracking: _tracking);
   }
 }
 
