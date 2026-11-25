@@ -16,7 +16,9 @@ part of 'data_frame.dart';
 ///
 /// The index works like a log-structured merge tree: a large sorted main run
 /// plus a small sorted run for newly added rows, folded together once the
-/// small run grows. Deleted rows are skipped when read and purged in bulk.
+/// small run grows. The newest entries wait unsorted in a short tail, so a
+/// query sorts only those and merges them in. Deleted rows are skipped when
+/// read and purged in bulk.
 /// Rows without a value are not indexed.
 final class SortedIndex<T> {
   final DataFrame _frame;
@@ -26,7 +28,11 @@ final class SortedIndex<T> {
 
   _Run _main = _Run();
   _Run _fresh = _Run();
-  bool _freshSorted = true;
+  // the newest entries, sorted before a query but for the latest; merged
+  // into [_fresh] once longer than [_tailLimit]
+  _Run _tail = _Run();
+  // how many leading tail entries are in order
+  int _tailSorted = 0;
   int _layout = -1;
   int _deletedBaseline = 0;
 
@@ -39,21 +45,21 @@ final class SortedIndex<T> {
   /// Every indexed row in order, smallest first unless [descending].
   DataFrameView ordered({bool descending = false}) {
     _refresh();
-    return _view(_walk(0, _main.length, 0, _fresh.length, descending, null));
+    return _view(_walk(_starts, _ends, descending, null));
   }
 
   /// The [count] rows with the smallest values, smallest first.
   DataFrameView lowest(int count) {
     RangeError.checkNotNegative(count, 'count');
     _refresh();
-    return _view(_walk(0, _main.length, 0, _fresh.length, false, count));
+    return _view(_walk(_starts, _ends, false, count));
   }
 
   /// The [count] rows with the largest values, largest first.
   DataFrameView highest(int count) {
     RangeError.checkNotNegative(count, 'count');
     _refresh();
-    return _view(_walk(0, _main.length, 0, _fresh.length, true, count));
+    return _view(_walk(_starts, _ends, true, count));
   }
 
   /// Every row whose value lies from [low] to [high] inclusive, in order.
@@ -68,14 +74,19 @@ final class SortedIndex<T> {
     final lowKey = _probe(low);
     final highKey = _probe(high);
     return _view(_walk(
-      _bound(_main, lowKey, false),
-      _bound(_main, highKey, true),
-      _bound(_fresh, lowKey, false),
-      _bound(_fresh, highKey, true),
+      [for (final run in _runs) _bound(run, lowKey, false)],
+      [for (final run in _runs) _bound(run, highKey, true)],
       false,
       null,
     ));
   }
+
+  /// The sorted runs, oldest first: main, fresh and tail.
+  List<_Run> get _runs => [_main, _fresh, _tail];
+
+  List<int> get _starts => const [0, 0, 0];
+
+  List<int> get _ends => [for (final run in _runs) run.length];
 
   // maintenance
 
@@ -86,26 +97,83 @@ final class SortedIndex<T> {
       _rebuild();
       return;
     }
-    if (!_freshSorted) {
-      _fresh = _fresh.sorted(this);
-      _freshSorted = true;
-    }
+    _sortTail();
     final threshold = _main.length >> 3;
-    if (_fresh.length > (threshold < 256 ? 256 : threshold)) {
+    if (_fresh.length + _tail.length > (threshold < 256 ? 256 : threshold)) {
+      _settleTail();
       _main = _Run.merge(_main, _fresh, this);
       _fresh = _Run();
     }
-    final dead = (_main.dead?.length ?? 0) + (_fresh.dead?.length ?? 0);
-    if (dead > 64 && dead * 4 > _main.length + _fresh.length) {
+    final entries = _main.length + _fresh.length + _tail.length;
+    final dead = (_main.dead?.length ?? 0) +
+        (_fresh.dead?.length ?? 0) +
+        (_tail.dead?.length ?? 0);
+    if (dead > 64 && dead * 4 > entries) {
       _main = _main.live();
       _fresh = _fresh.live();
+      _tail = _tail.live();
+      _tailSorted = _tail.length;
     }
     final deletes = _frame._deletedCount - _deletedBaseline;
-    if (deletes > 64 && deletes * 4 > _main.length + _fresh.length) {
+    if (deletes > 64 && deletes * 4 > entries) {
       _main = _main.withoutDeleted(_frame);
       _fresh = _fresh.withoutDeleted(_frame);
+      _tail = _tail.withoutDeleted(_frame);
+      _tailSorted = _tail.length;
       _deletedBaseline = _frame._deletedCount;
     }
+  }
+
+  /// Longest the tail grows before an edit merges it into the fresh run.
+  /// Growing with the fresh run keeps each merge's share of an edit small,
+  /// while a short tail keeps sorting it and retiring entries there cheap.
+  int get _tailLimit {
+    final share = _fresh.length >> 5;
+    return share < 256 ? 256 : share;
+  }
+
+  /// Puts the tail in order: a few new entries are inserted, more sorted.
+  void _sortTail() {
+    final tail = _tail;
+    if (_tailSorted == tail.length) return;
+    if (tail.length - _tailSorted > 8 || tail.dead != null) {
+      _tail = tail.sorted(this);
+      _tailSorted = _tail.length;
+      return;
+    }
+    for (var at = _tailSorted; at < tail.length; at++) {
+      // after every entry ordered before or equal to it
+      var low = 0;
+      var high = at;
+      while (low < high) {
+        final middle = (low + high) >> 1;
+        if (_compare(tail, middle, tail, at) <= 0) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      if (low == at) continue;
+      final key = tail.keys[at];
+      final segment = tail.segments[at];
+      final row = tail.rows[at];
+      tail.keys.setRange(low + 1, at + 1, tail.keys, low);
+      tail.segments.setRange(low + 1, at + 1, tail.segments, low);
+      tail.rows.setRange(low + 1, at + 1, tail.rows, low);
+      tail.keys[low] = key;
+      tail.segments[low] = segment;
+      tail.rows[low] = row;
+    }
+    _tailSorted = tail.length;
+  }
+
+  /// Merges the tail into the fresh run.
+  void _settleTail() {
+    if (_tail.length == 0) return;
+    _sortTail();
+    _fresh = _fresh.length == 0 ? _tail : _Run.merge(_fresh, _tail, this);
+    _tail = _Run();
+    _tailSorted = 0;
   }
 
   /// Indexes every live row from scratch.
@@ -118,7 +186,8 @@ final class SortedIndex<T> {
     _edited = false;
     _main = run.sorted(this);
     _fresh = _Run();
-    _freshSorted = true;
+    _tail = _Run();
+    _tailSorted = 0;
     _layout = _frame._layout;
     _deletedBaseline = _frame._deletedCount;
   }
@@ -126,8 +195,7 @@ final class SortedIndex<T> {
   /// Notes a chunk the frame just added.
   void _onChunkAdded(_FrameSegment chunk) {
     if (_layout != _frame._layout) return;
-    _fresh.addChunk(chunk, source, null);
-    _freshSorted = false;
+    _tail.addChunk(chunk, source, null);
   }
 
   // editing
@@ -139,9 +207,11 @@ final class SortedIndex<T> {
     _edited = true;
     final value = source._valueAt(chunk, row);
     if (value == null) return;
+    if (_tail.length > _tailLimit) _settleTail();
     final probe = _probe(value);
     if (_retire(_main, probe, chunk.id, row, sorted: true)) return;
-    if (_retire(_fresh, probe, chunk.id, row, sorted: _freshSorted)) return;
+    if (_retire(_fresh, probe, chunk.id, row, sorted: true)) return;
+    if (_retire(_tail, probe, chunk.id, row, sorted: false)) return;
     // not found where it should be: start over on the next query
     _layout = -1;
   }
@@ -152,6 +222,35 @@ final class SortedIndex<T> {
       {required bool sorted}) {
     final start = sorted ? _bound(run, probe, false) : 0;
     final end = sorted ? _bound(run, probe, true) : run.length;
+    if (sorted && end - start > 8) {
+      // equal values sit in row order: find the row by its position
+      final chunk = _frame._chunkPosition(segment);
+      var low = start;
+      var high = end;
+      while (low < high) {
+        final middle = (low + high) >> 1;
+        final at = _frame._chunkPosition(run.segments[middle]);
+        if (at < chunk || (at == chunk && run.rows[middle] < row)) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      var stop = low;
+      while (stop < end &&
+          run.segments[stop] == segment &&
+          run.rows[stop] == row) {
+        stop++;
+      }
+      if (_retireFrom(run, probe, segment, row, low, stop)) return true;
+    }
+    return _retireFrom(run, probe, segment, row, start, end);
+  }
+
+  /// Retires the first live entry for [row] of [segment] in
+  /// `[start, end)` of [run].
+  bool _retireFrom(_Run run, (int, Uint8List?) probe, int segment, int row,
+      int start, int end) {
     for (var i = start; i < end; i++) {
       if (run.segments[i] != segment || run.rows[i] != row) continue;
       if (run.dead?.contains(i) ?? false) continue;
@@ -167,12 +266,11 @@ final class SortedIndex<T> {
     if (_layout != _frame._layout) return;
     final value = source._valueAt(chunk, row);
     if (value == null) return;
-    final fresh = _fresh.._reserve(_fresh.length + 1);
-    fresh.keys[fresh.length] = _probe(value).$1;
-    fresh.segments[fresh.length] = chunk.id;
-    fresh.rows[fresh.length] = row;
-    fresh.length++;
-    _freshSorted = false;
+    final tail = _tail.._reserve(_tail.length + 1);
+    tail.keys[tail.length] = _probe(value).$1;
+    tail.segments[tail.length] = chunk.id;
+    tail.rows[tail.length] = row;
+    tail.length++;
   }
 
   // ordering
@@ -246,18 +344,18 @@ final class SortedIndex<T> {
     return low;
   }
 
-  /// Merges main entries `[mainStart, mainEnd)` with fresh entries
-  /// `[freshStart, freshEnd)` in order, skipping deleted rows.
+  /// Merges entries `[starts[r], ends[r])` of each run `r` of [_runs] in
+  /// order, skipping deleted rows.
   ///
   /// Rows with equal values always come out in the order they were added,
   /// in both directions, matching [DataFrame.sort].
-  List<_RowPointer> _walk(int mainStart, int mainEnd, int freshStart,
-      int freshEnd, bool descending, int? limit) {
+  List<_RowPointer> _walk(
+      List<int> starts, List<int> ends, bool descending, int? limit) {
+    final runs = _runs;
     final out = <_RowPointer>[];
     bool full() => limit != null && out.length >= limit;
 
     void emit(_Run run, int at) {
-      if (full()) return;
       if (run.dead?.contains(at) ?? false) return;
       final segmentId = run.segments[at];
       final row = run.rows[at];
@@ -266,50 +364,52 @@ final class SortedIndex<T> {
       out.add(_RowPointer(_frame._segment(segmentId), row));
     }
 
-    if (!descending) {
-      var m = mainStart;
-      var f = freshStart;
-      while (!full() && (m < mainEnd || f < freshEnd)) {
-        // main entries are older, so they go first on a tie
-        if (f >= freshEnd ||
-            (m < mainEnd && _compare(_main, m, _fresh, f) <= 0)) {
-          emit(_main, m++);
-        } else {
-          emit(_fresh, f++);
+    // emits `[from[r], to[r])` of every run in ascending order; older runs
+    // go first on a tie
+    void ascending(List<int> from, List<int> to) {
+      while (!full()) {
+        var best = -1;
+        for (var r = 0; r < runs.length; r++) {
+          if (from[r] >= to[r]) continue;
+          if (best < 0 ||
+              _compare(runs[r], from[r], runs[best], from[best]) < 0) {
+            best = r;
+          }
         }
+        if (best < 0) return;
+        emit(runs[best], from[best]++);
       }
+    }
+
+    if (!descending) {
+      ascending([...starts], ends);
       return out;
     }
 
     // largest first, one block of equal values at a time; each block is
     // replayed forwards so ties keep their insertion order
-    var m = mainEnd - 1;
-    var f = freshEnd - 1;
-    while (!full() && (m >= mainStart || f >= freshStart)) {
-      final fromMain = f < freshStart ||
-          (m >= mainStart && _compare(_main, m, _fresh, f) >= 0);
-      final (run, at) = fromMain ? (_main, m) : (_fresh, f);
-      var mainBlock = m;
-      while (mainBlock >= mainStart &&
-          _compareValue(_main, mainBlock, run, at) == 0) {
-        mainBlock--;
-      }
-      var freshBlock = f;
-      while (freshBlock >= freshStart &&
-          _compareValue(_fresh, freshBlock, run, at) == 0) {
-        freshBlock--;
-      }
-      var i = mainBlock + 1;
-      var j = freshBlock + 1;
-      while (i <= m || j <= f) {
-        if (j > f || (i <= m && _compare(_main, i, _fresh, j) <= 0)) {
-          emit(_main, i++);
-        } else {
-          emit(_fresh, j++);
+    final at = [for (final end in ends) end - 1];
+    while (!full()) {
+      var best = -1;
+      for (var r = 0; r < runs.length; r++) {
+        if (at[r] < starts[r]) continue;
+        if (best < 0 || _compare(runs[r], at[r], runs[best], at[best]) > 0) {
+          best = r;
         }
       }
-      m = mainBlock;
-      f = freshBlock;
+      if (best < 0) break;
+      final run = runs[best];
+      final top = at[best];
+      final blocks = [...at];
+      for (var r = 0; r < runs.length; r++) {
+        while (blocks[r] >= starts[r] &&
+            _compareValue(runs[r], blocks[r], run, top) == 0) {
+          blocks[r]--;
+        }
+      }
+      ascending([for (final block in blocks) block + 1],
+          [for (final end in at) end + 1]);
+      at.setAll(0, blocks);
     }
     return out;
   }
@@ -460,28 +560,34 @@ final class _Run {
         Int32List(a.length + b.length),
         Int32List(a.length + b.length),
         a.length + b.length);
+    final outKeys = out.keys;
+    final outSegments = out.segments;
+    final outRows = out.rows;
+    final aKeys = a.keys;
+    final bKeys = b.keys;
     var i = 0;
     var j = 0;
     var at = 0;
-    void take(_Run run, int from) {
-      out.keys[at] = run.keys[from];
-      out.segments[at] = run.segments[from];
-      out.rows[at] = run.rows[from];
-      at++;
-    }
-
     while (i < a.length && j < b.length) {
-      if (index._compare(a, i, b, j) <= 0) {
-        take(a, i++);
+      final keyA = aKeys[i];
+      final keyB = bKeys[j];
+      // keys settle most entries; equal keys need the full comparison
+      if (keyA < keyB || (keyA == keyB && index._compare(a, i, b, j) <= 0)) {
+        outKeys[at] = keyA;
+        outSegments[at] = a.segments[i];
+        outRows[at++] = a.rows[i++];
       } else {
-        take(b, j++);
+        outKeys[at] = keyB;
+        outSegments[at] = b.segments[j];
+        outRows[at++] = b.rows[j++];
       }
     }
-    while (i < a.length) {
-      take(a, i++);
-    }
-    while (j < b.length) {
-      take(b, j++);
+    for (final (run, from) in [(a, i), (b, j)]) {
+      final rest = run.length - from;
+      outKeys.setRange(at, at + rest, run.keys, from);
+      outSegments.setRange(at, at + rest, run.segments, from);
+      outRows.setRange(at, at + rest, run.rows, from);
+      at += rest;
     }
     return out;
   }

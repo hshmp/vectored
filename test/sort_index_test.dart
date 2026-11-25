@@ -183,8 +183,7 @@ void main() {
           equals(frame.sort([word.asc]).column(word).toList()));
     });
 
-    test('large runs of text ending at slice edges sort by full content',
-        () {
+    test('large runs of text ending at slice edges sort by full content', () {
       // thousands of rows over few keys, so ties form runs too long for
       // comparisons; keys end just before, at and after 8 and 16 bytes
       final random = Random(9);
@@ -312,6 +311,81 @@ void main() {
             equals(expectedOrder(rows, column, descending: true)),
             reason: '${column.name} descending');
         expect(index.ordered().rowAt(0)['extra'], equals(7));
+      }
+    });
+
+    test('stays correct through bursts of edits between queries', () {
+      // few distinct values, so ties run long; bursts big and small, so
+      // new entries settle by insertion, by sorting and by merging
+      final random = Random(31);
+      Map<String, Object?> row(int i) => {
+            'id': i,
+            'n': random.nextInt(9) == 0 ? null : random.nextInt(12),
+            's': random.nextInt(9) == 0
+                ? null
+                : '${_prefixes[random.nextInt(_prefixes.length)]}'
+                    '${random.nextInt(6)}',
+          };
+      final rows = [for (var i = 0; i < 2000; i++) row(i)];
+      final frame = DataFrame.of([
+        id.of([for (final r in rows) r['id'] as int]),
+        n.of([for (final r in rows) r['n'] as int?]),
+        s.of([for (final r in rows) r['s'] as String?]),
+      ], chunkSize: 64);
+      final byN = frame.index(n);
+      final byS = frame.index(s);
+      var next = rows.length;
+
+      void check(String reason) {
+        for (final (column, index) in [(n, byN), (s, byS)]) {
+          final ascending = expectedOrder(rows, column);
+          final descending = expectedOrder(rows, column, descending: true);
+          expect(idsOf(index.ordered()), equals(ascending),
+              reason: '${column.name} $reason');
+          expect(idsOf(index.ordered(descending: true)), equals(descending),
+              reason: '${column.name} descending $reason');
+          expect(idsOf(index.lowest(7)), equals(ascending.take(7)),
+              reason: '${column.name} lowest $reason');
+          expect(idsOf(index.highest(7)), equals(descending.take(7)),
+              reason: '${column.name} highest $reason');
+        }
+        final inRange = [
+          for (final r in rows)
+            if (r['n'] case final int value when value >= 3 && value <= 7) r
+        ];
+        expect(idsOf(byN.between(3, 7)), equals(expectedOrder(inRange, n)),
+            reason: 'between $reason');
+      }
+
+      check('as made');
+      for (var round = 0; round < 40; round++) {
+        final burst = [1, 3, 40, 300, 700][random.nextInt(5)];
+        for (var step = 0; step < burst; step++) {
+          final action = random.nextInt(20);
+          if (action < 15) {
+            final at = random.nextInt(rows.length);
+            final fresh = row(0);
+            if (random.nextBool()) {
+              frame.set(n, at, fresh['n'] as int?);
+              rows[at]['n'] = fresh['n'];
+            } else {
+              frame.set(s, at, fresh['s'] as String?);
+              rows[at]['s'] = fresh['s'];
+            }
+          } else if (action < 18) {
+            final added = row(next++);
+            frame.add((r) => r
+              ..set(id, added['id'] as int)
+              ..set(n, added['n'] as int?)
+              ..set(s, added['s'] as String?));
+            rows.add(added);
+          } else {
+            final at = random.nextInt(rows.length);
+            frame.deleteRow(at);
+            rows.removeAt(at);
+          }
+        }
+        check('after round $round of $burst');
       }
     });
 
