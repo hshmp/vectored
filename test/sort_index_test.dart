@@ -183,6 +183,41 @@ void main() {
           equals(frame.sort([word.asc]).column(word).toList()));
     });
 
+    test('large runs of text ending at slice edges sort by full content',
+        () {
+      // thousands of rows over few keys, so ties form runs too long for
+      // comparisons; keys end just before, at and after 8 and 16 bytes
+      final random = Random(9);
+      final stems = [
+        'abcdefg', 'abcdefgh', 'abcdefghi', //
+        'abcdefghijklmno', 'abcdefghijklmnop', 'abcdefghijklmnopq',
+        'abcdefgh\u0000', 'abcdefgh\u0000\u0000x',
+      ];
+      final words = [
+        for (var i = 0; i < 6000; i++)
+          random.nextInt(25) == 0
+              ? null
+              : '${stems[random.nextInt(stems.length)]}'
+                  '${random.nextBool() ? '' : random.nextInt(3)}',
+      ];
+      final word = Column.strings('word').nullable;
+      final frame = DataFrame.of([
+        id.of([for (var i = 0; i < words.length; i++) i]),
+        word.of(words),
+      ], chunkSize: 512);
+      final rows = [
+        for (var i = 0; i < words.length; i++) {'id': i, 'word': words[i]}
+      ];
+      for (final key in [word.asc, word.desc, word.asc.nullsFirst]) {
+        expect(
+            frame.sort([key]).column(id).toList(),
+            equals([
+              for (final row in _referenceSort(rows, [key])) row['id']
+            ]),
+            reason: '$key');
+      }
+    });
+
     test('top matches the head of the full sort', () {
       final frame = _frame(rows);
       for (final keys in [

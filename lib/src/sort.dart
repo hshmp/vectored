@@ -337,9 +337,10 @@ final class _TextRefiner {
     final runKeys = Int64List(count);
     final local = Int32List(count);
     // each entry's bytes from this slice on: more than 8 needs the next
-    // slice
+    // slice; at most 8 settles it here but for its length
     final rest = Int32List(count);
     var anyLonger = false;
+    var sameRest = true;
     for (var i = 0; i < count; i++) {
       final entry = order[start + i];
       final text = texts[textOf[entry]];
@@ -348,11 +349,16 @@ final class _TextRefiner {
       final to = text.offsets[row + 1];
       final left = rest[i] = to - from;
       if (left > 0) anyLonger = true;
+      if (left != rest[0]) sameRest = false;
       final next = _KeyCodec.ofBytes(text.bytes, from, to);
       runKeys[i] = descending ? ~next : next;
       local[i] = i;
     }
-    if (!anyLonger) return; // every entry ended here; they are equal
+    if (!anyLonger) {
+      // every entry ended before this slice, equal as far as each goes
+      if (!sameRest) _byComparison(order, start, end);
+      return;
+    }
     final settled = _radixSort(local, runKeys);
     final entries =
         Int32List.fromList(Int32List.sublistView(order, start, end));
@@ -364,15 +370,22 @@ final class _TextRefiner {
       final first = rest[settled[runStart]];
       var runEnd = runStart + 1;
       var runMore = first > 8;
+      var runSame = true;
       while (runEnd < count &&
           runKeys[settled[runEnd]] == runKeys[settled[runStart]]) {
         final left = rest[settled[runEnd]];
         if (left > 8) runMore = true;
+        if (left != first) runSame = false;
         runEnd++;
       }
-      // runs whose entries all ended within this slice are equal
-      if (runMore && runEnd - runStart > 1) {
-        _refine(order, start + runStart, start + runEnd, depth + 8);
+      if (runEnd - runStart > 1) {
+        if (runMore) {
+          _refine(order, start + runStart, start + runEnd, depth + 8);
+        } else if (!runSame) {
+          // equal bytes as far as each goes: slices pad with zero bytes,
+          // so only longer entries ending in zero bytes differ
+          _byComparison(order, start + runStart, start + runEnd);
+        }
       }
       runStart = runEnd;
     }
