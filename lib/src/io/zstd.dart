@@ -48,10 +48,19 @@ final class _Output {
     data = Uint8List(size)..setRange(0, length, data);
   }
 
+  @pragma('vm:unsafe:no-bounds-checks')
   void addAll(Uint8List source, int start, int end) {
-    _room(end - start);
-    data.setRange(length, length + end - start, source, start);
-    length += end - start;
+    final count = end - start;
+    _room(count);
+    if (count <= 16) {
+      final data = this.data;
+      for (var i = start; i < end; i++) {
+        data[length++] = source[i];
+      }
+      return;
+    }
+    data.setRange(length, length + count, source, start);
+    length += count;
   }
 
   void fill(int byte, int count) {
@@ -61,6 +70,7 @@ final class _Output {
   }
 
   /// Copies [count] bytes from [offset] back; the copy may overlap itself.
+  @pragma('vm:unsafe:no-bounds-checks')
   void copyBack(int offset, int count, int frameStart) {
     if (offset > length - frameStart || offset == 0) {
       _corrupt('refers back past its start');
@@ -68,7 +78,7 @@ final class _Output {
     _room(count);
     final data = this.data;
     var from = length - offset;
-    if (offset >= count) {
+    if (offset >= count && count > 16) {
       data.setRange(length, length + count, data, from);
       length += count;
       return;
@@ -110,15 +120,19 @@ final class _ForwardBits {
 /// bitstreams are. Reading before the start gives zeros.
 final class _BackwardBits {
   final Uint8List data;
+  final ByteData _view;
   final int start;
   int offset; // the bit position just past the next bits to read
 
-  _BackwardBits(this.data, this.start, int end) : offset = 0 {
+  _BackwardBits(this.data, this.start, int end)
+      : _view = ByteData.sublistView(data),
+        offset = 0 {
     if (end <= start || data[end - 1] == 0) _corrupt();
     final padding = 8 - _highestBit(data[end - 1]);
     offset = (end - start) * 8 - padding;
   }
 
+  @pragma('vm:prefer-inline')
   int read(int count) {
     if (count == 0) return 0;
     offset -= count;
@@ -134,7 +148,14 @@ final class _BackwardBits {
     return value;
   }
 
+  @pragma('vm:unsafe:no-bounds-checks')
+  @pragma('vm:prefer-inline')
   int _bitsAt(int position, int count) {
+    final first = start + (position >> 3);
+    if (count <= 56 && first + 8 <= data.length) {
+      final word = _view.getUint64(first, Endian.little);
+      return (word >>> (position & 7)) & ((1 << count) - 1);
+    }
     var value = 0;
     var got = 0;
     var bit = position;
@@ -238,6 +259,7 @@ final class _FseTable {
 
   int initial(_BackwardBits bits) => bits.read(log);
 
+  @pragma('vm:prefer-inline')
   int update(int state, _BackwardBits stream) =>
       bases[state] + stream.read(bits[state]);
 }

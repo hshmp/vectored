@@ -47,6 +47,32 @@ sealed class _ColumnSink {
   int get _capacity;
   void _addPlaceholder();
 
+  /// Before [count] rows are added in bulk: marks those whose [present]
+  /// byte is 0 as missing. Throws when the column allows none.
+  void _markPage(Uint8List? present, int count) {
+    if (present == null) return;
+    var any = false;
+    for (var i = 0; i < count; i++) {
+      if (present[i] == 0) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) return;
+    if (!column.isNullable) {
+      throw FormatException(
+          'Column ${column.name} does not allow missing values');
+    }
+    var missing = _missing ??= Uint8List(_next(0, length + count));
+    if (missing.length < length + count) {
+      missing =
+          _missing = _grown(missing, _next(missing.length, length + count));
+    }
+    for (var i = 0; i < count; i++) {
+      if (present[i] == 0) missing[length + i] = 1;
+    }
+  }
+
   /// Rows `[start, end)` as a series, copied.
   Series<Object?> build(int start, int end) {
     final missing = _missing;
@@ -105,6 +131,32 @@ final class _IntSink extends _ColumnSink {
     _data[length++] = 0;
   }
 
+  /// Adds [count] rows: [values] in order where [present] is not 0, or
+  /// all of them when it is `null`.
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addWholes(Int64List values, Uint8List? present, int count) {
+    _markPage(present, count);
+    if (length + count > _data.length) {
+      _data = Int32List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final data = _data;
+    var next = 0;
+    for (var i = 0; i < count; i++) {
+      if (present != null && present[i] == 0) {
+        data[length + i] = 0;
+        continue;
+      }
+      final value = values[next++];
+      if (value < -0x80000000 || value > 0x7fffffff) {
+        length += i;
+        add(value); // throws with the message
+      }
+      data[length + i] = value;
+    }
+    length += count;
+  }
+
   @override
   Series<Object?> _build(int start, int end, Bitset? nulls) =>
       IntSeries(column.name, IntTensor.wrap(_data.sublist(start, end)),
@@ -125,13 +177,31 @@ final class _LongSink extends _ColumnSink {
     _data[length++] = value;
   }
 
-  void _grow() {
-    _data = Int64List(_ColumnSink._next(_data.length, length + 1))
+  void _grow([int more = 1]) {
+    _data = Int64List(_ColumnSink._next(_data.length, length + more))
       ..setRange(0, length, _data);
   }
 
   @override
   void _addPlaceholder() => add(0);
+
+  /// Adds [count] rows: [values] in order where [present] is not 0, or
+  /// all of them when it is `null`.
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addWholes(Int64List values, Uint8List? present, int count) {
+    _markPage(present, count);
+    if (length + count > _data.length) _grow(count);
+    final data = _data;
+    if (present == null) {
+      data.setRange(length, length + count, values);
+    } else {
+      var next = 0;
+      for (var i = 0; i < count; i++) {
+        data[length + i] = present[i] == 0 ? 0 : values[next++];
+      }
+    }
+    length += count;
+  }
 
   @override
   Series<Object?> _build(int start, int end, Bitset? nulls) =>
@@ -159,6 +229,23 @@ final class _FloatSink extends _ColumnSink {
   @override
   void _addPlaceholder() => add(0);
 
+  /// Adds [count] rows from [values], as for [_LongSink.addWholes].
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addDecimals(Float64List values, Uint8List? present, int count) {
+    _markPage(present, count);
+    if (length + count > _data.length) {
+      _data = Float32List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final data = _data;
+    var next = 0;
+    for (var i = 0; i < count; i++) {
+      data[length + i] =
+          present != null && present[i] == 0 ? 0 : values[next++];
+    }
+    length += count;
+  }
+
   @override
   Series<Object?> _build(int start, int end, Bitset? nulls) =>
       FloatSeries(column.name, FloatTensor.wrap(_data.sublist(start, end)),
@@ -185,6 +272,32 @@ final class _DoubleSink extends _ColumnSink {
   @override
   void _addPlaceholder() => add(0);
 
+  /// Adds [count] rows from [values], as for [_LongSink.addWholes].
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addDecimals(Float64List values, Uint8List? present, int count) {
+    _markPage(present, count);
+    if (length + count > _data.length) {
+      _data = Float64List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final data = _data;
+    if (present == null) {
+      data.setRange(length, length + count, values);
+    } else {
+      var next = 0;
+      for (var i = 0; i < count; i++) {
+        data[length + i] = present[i] == 0 ? 0 : values[next++];
+      }
+    }
+    length += count;
+  }
+
+  /// Adds [count] rows of whole numbers as decimals.
+  void addWholes(Int64List values, Uint8List? present, int count) {
+    addDecimals(Float64List.fromList([for (final v in values) v.toDouble()]),
+        present, count);
+  }
+
   @override
   Series<Object?> _build(int start, int end, Bitset? nulls) =>
       DoubleSeries(column.name, DoubleTensor.wrap(_data.sublist(start, end)),
@@ -210,6 +323,24 @@ final class _FlagSink extends _ColumnSink {
 
   @override
   void _addPlaceholder() => add(false);
+
+  /// Adds [count] rows, each true where its value is not 0, as for
+  /// [_LongSink.addWholes].
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addWholes(Int64List values, Uint8List? present, int count) {
+    _markPage(present, count);
+    if (length + count > _data.length) {
+      _data = _ColumnSink._grown(
+          _data, _ColumnSink._next(_data.length, length + count));
+    }
+    final data = _data;
+    var next = 0;
+    for (var i = 0; i < count; i++) {
+      data[length + i] =
+          present != null && present[i] == 0 || values[next++] == 0 ? 0 : 1;
+    }
+    length += count;
+  }
 
   @override
   Series<Object?> _build(int start, int end, Bitset? nulls) {
@@ -262,6 +393,54 @@ final class _TextSink extends _ColumnSink {
     }
     _used = used;
     _ends[length++] = used;
+  }
+
+  /// Adds [count] rows: `source[starts[k], ends[k])` for the k-th present
+  /// row, as for [_LongSink.addWholes].
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addRanges(Uint8List source, Int32List starts, Int32List ends,
+      Uint8List? present, int count) {
+    _markPage(present, count);
+    var values = count;
+    if (present != null) {
+      values = 0;
+      for (var i = 0; i < count; i++) {
+        values += present[i];
+      }
+    }
+    var bytes = 0;
+    for (var k = 0; k < values; k++) {
+      bytes += ends[k] - starts[k];
+    }
+    if (length + count > _ends.length) {
+      _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
+        ..setRange(0, length, _ends);
+    }
+    if (_used + bytes > _bytes.length) {
+      _bytes = _ColumnSink._grown(
+          _bytes, _ColumnSink._next(_bytes.length, _used + bytes));
+    }
+    final out = _bytes;
+    final ends_ = _ends;
+    var used = _used;
+    var next = 0;
+    for (var i = 0; i < count; i++) {
+      if (present == null || present[i] != 0) {
+        final from = starts[next];
+        final to = ends[next++];
+        if (to - from <= 32) {
+          for (var b = from; b < to; b++) {
+            out[used++] = source[b];
+          }
+        } else {
+          out.setRange(used, used + to - from, source, from);
+          used += to - from;
+        }
+      }
+      ends_[length + i] = used;
+    }
+    _used = used;
+    length += count;
   }
 
   /// Adds [text].

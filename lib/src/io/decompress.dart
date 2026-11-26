@@ -4,6 +4,7 @@ export 'zstd.dart' show unzstd;
 
 /// The bytes of Snappy-compressed [data], in raw block form as Parquet
 /// stores them.
+@pragma('vm:unsafe:no-bounds-checks')
 Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
   end ??= data.length;
   var at = start;
@@ -36,9 +37,15 @@ Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
       if (used + size > length || at + size > end) {
         throw const FormatException('Snappy data is corrupt');
       }
-      out.setRange(used, used + size, data, at);
-      used += size;
-      at += size;
+      if (size <= 16) {
+        for (var i = 0; i < size; i++) {
+          out[used++] = data[at++];
+        }
+      } else {
+        out.setRange(used, used + size, data, at);
+        used += size;
+        at += size;
+      }
       continue;
     }
     int size;
@@ -61,14 +68,15 @@ Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
     if (offset == 0 || offset > used || used + size > length) {
       throw const FormatException('Snappy data is corrupt');
     }
-    // copies may overlap themselves, so go byte by byte when they do
-    if (offset >= size) {
+    // copies may overlap themselves, so short or overlapping ones go
+    // byte by byte
+    if (offset >= size && size > 16) {
       out.setRange(used, used + size, out, used - offset);
       used += size;
     } else {
+      var from = used - offset;
       for (var i = 0; i < size; i++) {
-        out[used] = out[used - offset];
-        used++;
+        out[used++] = out[from++];
       }
     }
   }

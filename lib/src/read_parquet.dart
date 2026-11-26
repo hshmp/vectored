@@ -375,54 +375,56 @@ final class _ParquetChunk {
       _ => _fail('encoding $encoding is not supported'),
     };
     if (values.length < present) _fail('a page holds too few values');
-    var next = 0;
-    for (var i = 0; i < count; i++) {
-      if (levels != null && levels[i] == 0) {
-        sink.addNull();
-      } else {
-        _add(values, next++);
-      }
-    }
+    _emit(values, levels, count);
   }
 
-  /// Adds value [i] of [values] to the sink.
-  void _add(_PageValues values, int i) {
+  /// Adds the [count] rows of a decoded page to the sink.
+  void _emit(_PageValues values, Uint8List? levels, int count) {
     final sink = this.sink;
     if (values.whole case final whole?) {
-      var value = whole[i];
-      if (field.unsigned) {
-        if (field.physical == _parquetInt32) {
-          value &= 0xFFFFFFFF;
-        } else if (value < 0) {
-          _fail('a value is past the range of Column.longs');
+      final unsigned = field.unsigned;
+      final multiply = field.multiply;
+      final divide = field.divide;
+      if (unsigned || multiply != 1 || divide != 1) {
+        final int32 = field.physical == _parquetInt32;
+        for (var i = 0; i < whole.length; i++) {
+          var value = whole[i];
+          if (unsigned) {
+            if (int32) {
+              value &= 0xFFFFFFFF;
+            } else if (value < 0) {
+              _fail('a value is past the range of Column.longs');
+            }
+          }
+          if (multiply != 1) value *= multiply;
+          if (divide != 1) value = _floorDivide(value, divide);
+          whole[i] = value;
         }
       }
-      if (field.multiply != 1) value *= field.multiply;
-      if (field.divide != 1) value = _floorDivide(value, field.divide);
       switch (sink) {
         case _IntSink():
-          sink.add(value);
+          sink.addWholes(whole, levels, count);
         case _LongSink():
-          sink.add(value);
+          sink.addWholes(whole, levels, count);
         case _FlagSink():
-          sink.add(value != 0);
+          sink.addWholes(whole, levels, count);
         case _DoubleSink():
-          sink.add(value.toDouble());
+          sink.addWholes(whole, levels, count);
         default:
           _fail('whole numbers cannot fill ${sink.column.kind.label}');
       }
     } else if (values.decimal case final decimal?) {
       switch (sink) {
         case _DoubleSink():
-          sink.add(decimal[i]);
+          sink.addDecimals(decimal, levels, count);
         case _FloatSink():
-          sink.add(decimal[i]);
+          sink.addDecimals(decimal, levels, count);
         default:
           _fail('decimals cannot fill ${sink.column.kind.label}');
       }
     } else {
-      (sink as _TextSink)
-          .addBytes(values.source!, values.starts![i], values.ends![i]);
+      (sink as _TextSink).addRanges(
+          values.source!, values.starts!, values.ends!, levels, count);
     }
   }
 
