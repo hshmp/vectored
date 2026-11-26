@@ -1,0 +1,339 @@
+part of 'data_frame.dart';
+
+/// Reading tables from files: what every reader shares.
+///
+/// Readers write each column's values in their stored form straight into
+/// a [_ColumnSink], with no per-value objects, then [_frameOfSinks] cuts
+/// the columns into chunks.
+
+/// One column's values gathered while reading, in stored form: whole
+/// numbers, decimals, flags, or text as UTF-8 bytes with offsets. Dates
+/// are days since 1970, date-times and durations microseconds.
+sealed class _ColumnSink {
+  final Column<Object?> column;
+  int length = 0;
+
+  // one byte per row, 1 where missing; made at the first missing value
+  Uint8List? _missing;
+
+  _ColumnSink(this.column);
+
+  factory _ColumnSink.of(Column<Object?> column) =>
+      switch (_storageKind(column.kind)) {
+        ColumnKind.ints => _IntSink(column),
+        ColumnKind.longs => _LongSink(column),
+        ColumnKind.floats => _FloatSink(column),
+        ColumnKind.doubles => _DoubleSink(column),
+        ColumnKind.strings => _TextSink(column),
+        ColumnKind.bools => _FlagSink(column),
+        _ => throw StateError('No storage for ${column.kind}'),
+      };
+
+  /// Adds a missing value; throws a [FormatException] when the column
+  /// does not allow one.
+  void addNull() {
+    if (!column.isNullable) {
+      throw FormatException(
+          'Column ${column.name} does not allow missing values');
+    }
+    _addPlaceholder();
+    var missing = _missing ??= Uint8List(_capacity);
+    if (missing.length < _capacity) {
+      missing = _missing = _grown(missing, _capacity);
+    }
+    missing[length - 1] = 1;
+  }
+
+  int get _capacity;
+  void _addPlaceholder();
+
+  /// Rows `[start, end)` as a series, copied.
+  Series<Object?> build(int start, int end) {
+    final missing = _missing;
+    Bitset? nulls;
+    if (missing != null) {
+      final limit = missing.length < end ? missing.length : end;
+      for (var row = start; row < limit; row++) {
+        if (missing[row] != 0) (nulls ??= Bitset(end - start)).set(row - start);
+      }
+    }
+    return _retag(column.kind, _build(start, end, nulls));
+  }
+
+  Series<Object?> _build(int start, int end, Bitset? nulls);
+
+  static int _next(int capacity, int needed) {
+    var size = capacity < 64 ? 64 : capacity;
+    while (size < needed) {
+      size *= 2;
+    }
+    return size;
+  }
+
+  static Uint8List _grown(Uint8List list, int size) =>
+      Uint8List(size)..setRange(0, list.length, list);
+}
+
+final class _IntSink extends _ColumnSink {
+  Int32List _data = Int32List(0);
+
+  _IntSink(super.column);
+
+  @override
+  int get _capacity => _data.length;
+
+  /// Adds whole number [value]; throws a [FormatException] beyond the
+  /// range of 32 bits.
+  @pragma('vm:prefer-inline')
+  void add(int value) {
+    if (value < -0x80000000 || value > 0x7fffffff) {
+      throw FormatException('$value does not fit column ${column.name}; '
+          'use Column.longs for values beyond ±2.1 billion');
+    }
+    if (length == _data.length) _grow();
+    _data[length++] = value;
+  }
+
+  void _grow() {
+    _data = Int32List(_ColumnSink._next(_data.length, length + 1))
+      ..setRange(0, length, _data);
+  }
+
+  @override
+  void _addPlaceholder() {
+    if (length == _data.length) _grow();
+    _data[length++] = 0;
+  }
+
+  @override
+  Series<Object?> _build(int start, int end, Bitset? nulls) =>
+      IntSeries(column.name, IntTensor.wrap(_data.sublist(start, end)),
+          nulls: nulls);
+}
+
+final class _LongSink extends _ColumnSink {
+  Int64List _data = Int64List(0);
+
+  _LongSink(super.column);
+
+  @override
+  int get _capacity => _data.length;
+
+  @pragma('vm:prefer-inline')
+  void add(int value) {
+    if (length == _data.length) _grow();
+    _data[length++] = value;
+  }
+
+  void _grow() {
+    _data = Int64List(_ColumnSink._next(_data.length, length + 1))
+      ..setRange(0, length, _data);
+  }
+
+  @override
+  void _addPlaceholder() => add(0);
+
+  @override
+  Series<Object?> _build(int start, int end, Bitset? nulls) =>
+      LongSeries(column.name, LongTensor.wrap(_data.sublist(start, end)),
+          nulls: nulls);
+}
+
+final class _FloatSink extends _ColumnSink {
+  Float32List _data = Float32List(0);
+
+  _FloatSink(super.column);
+
+  @override
+  int get _capacity => _data.length;
+
+  @pragma('vm:prefer-inline')
+  void add(double value) {
+    if (length == _data.length) {
+      _data = Float32List(_ColumnSink._next(_data.length, length + 1))
+        ..setRange(0, length, _data);
+    }
+    _data[length++] = value;
+  }
+
+  @override
+  void _addPlaceholder() => add(0);
+
+  @override
+  Series<Object?> _build(int start, int end, Bitset? nulls) =>
+      FloatSeries(column.name, FloatTensor.wrap(_data.sublist(start, end)),
+          nulls: nulls);
+}
+
+final class _DoubleSink extends _ColumnSink {
+  Float64List _data = Float64List(0);
+
+  _DoubleSink(super.column);
+
+  @override
+  int get _capacity => _data.length;
+
+  @pragma('vm:prefer-inline')
+  void add(double value) {
+    if (length == _data.length) {
+      _data = Float64List(_ColumnSink._next(_data.length, length + 1))
+        ..setRange(0, length, _data);
+    }
+    _data[length++] = value;
+  }
+
+  @override
+  void _addPlaceholder() => add(0);
+
+  @override
+  Series<Object?> _build(int start, int end, Bitset? nulls) =>
+      DoubleSeries(column.name, DoubleTensor.wrap(_data.sublist(start, end)),
+          nulls: nulls);
+}
+
+final class _FlagSink extends _ColumnSink {
+  Uint8List _data = Uint8List(0);
+
+  _FlagSink(super.column);
+
+  @override
+  int get _capacity => _data.length;
+
+  @pragma('vm:prefer-inline')
+  void add(bool value) {
+    if (length == _data.length) {
+      _data = _ColumnSink._grown(
+          _data, _ColumnSink._next(_data.length, length + 1));
+    }
+    _data[length++] = value ? 1 : 0;
+  }
+
+  @override
+  void _addPlaceholder() => add(false);
+
+  @override
+  Series<Object?> _build(int start, int end, Bitset? nulls) {
+    final values = Bitset(end - start);
+    for (var row = start; row < end; row++) {
+      if (_data[row] != 0) values.set(row - start);
+    }
+    return BoolSeries(column.name, values, nulls: nulls);
+  }
+}
+
+final class _TextSink extends _ColumnSink {
+  Uint8List _bytes = Uint8List(0);
+  int _used = 0;
+  // where each row's text ends; row r spans [_ends[r - 1], _ends[r])
+  Int32List _ends = Int32List(0);
+
+  _TextSink(super.column);
+
+  @override
+  int get _capacity => _ends.length;
+
+  void _room(int bytes) {
+    if (length == _ends.length) {
+      _ends = Int32List(_ColumnSink._next(_ends.length, length + 1))
+        ..setRange(0, length, _ends);
+    }
+    if (_used + bytes > _bytes.length) {
+      _bytes = _ColumnSink._grown(
+          _bytes, _ColumnSink._next(_bytes.length, _used + bytes));
+    }
+  }
+
+  /// Adds the UTF-8 text in `source[start, end)`.
+  @pragma('vm:prefer-inline')
+  @pragma('vm:unsafe:no-bounds-checks')
+  void addBytes(Uint8List source, int start, int end) {
+    final width = end - start;
+    if (length == _ends.length || _used + width > _bytes.length) _room(width);
+    final bytes = _bytes;
+    var used = _used;
+    if (width <= 32) {
+      // short texts copy faster by hand than through setRange
+      for (var i = start; i < end; i++) {
+        bytes[used++] = source[i];
+      }
+    } else {
+      bytes.setRange(used, used + width, source, start);
+      used += width;
+    }
+    _used = used;
+    _ends[length++] = used;
+  }
+
+  /// Adds [text].
+  void addString(String text) {
+    final bytes = utf8.encode(text);
+    addBytes(bytes, 0, bytes.length);
+  }
+
+  /// Adds one byte to the text being built; finish it with [endText].
+  @pragma('vm:prefer-inline')
+  void addByte(int byte) {
+    if (_used == _bytes.length) _room(1);
+    _bytes[_used++] = byte;
+  }
+
+  /// Ends the text built with [addByte] as the next row.
+  void endText() {
+    _room(0);
+    _ends[length++] = _used;
+  }
+
+  @override
+  void _addPlaceholder() => addBytes(_noBytes, 0, 0);
+
+  @override
+  Series<Object?> _build(int start, int end, Bitset? nulls) {
+    final from = start == 0 ? 0 : _ends[start - 1];
+    final offsets = Int32List(end - start + 1);
+    for (var row = start; row < end; row++) {
+      offsets[row - start + 1] = _ends[row] - from;
+    }
+    final bytes = _bytes.sublist(from, from + offsets[end - start]);
+    return StringSeries.fromText(
+        column.name, TextSeries.fromBytes(column.name, bytes, offsets),
+        nulls: nulls);
+  }
+}
+
+/// A frame holding the values gathered in [sinks], cut into chunks.
+DataFrame _frameOfSinks(
+  List<_ColumnSink> sinks, {
+  required int chunkSize,
+  Iterable<Column<num?>>? tracked,
+  WorkerPool? workers,
+}) {
+  final frame = DataFrame([for (final sink in sinks) sink.column],
+      chunkSize: chunkSize, tracked: tracked, workers: workers);
+  final rows = sinks.first.length;
+  for (final sink in sinks) {
+    if (sink.length != rows) {
+      throw StateError('Column ${sink.column.name} read ${sink.length} '
+          'values, not $rows');
+    }
+  }
+  for (var start = 0; start < rows; start += chunkSize) {
+    final end = start + chunkSize < rows ? start + chunkSize : rows;
+    frame._appendChunk({
+      for (final sink in sinks) sink.column.name: sink.build(start, end),
+    });
+  }
+  return frame;
+}
+
+extension on DataFrame {
+  /// Adds a chunk of complete [series], keeping running totals current.
+  void _appendChunk(Map<String, Series<Object?>> series) {
+    _addChunk(series);
+    final chunk = _chunks.last;
+    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+      tracking.addChunk(chunk, source, null);
+    }
+  }
+}
+
+final _noBytes = Uint8List(0);

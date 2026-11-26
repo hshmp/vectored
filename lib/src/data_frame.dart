@@ -29,6 +29,10 @@ part 'parallel_group.dart';
 part 'parallel_join.dart';
 part 'parallel_work.dart';
 part 'range_totals.dart';
+part 'read_arrow.dart';
+part 'read_csv.dart';
+part 'read_json.dart';
+part 'read_support.dart';
 part 'schema.dart';
 part 'sort.dart';
 part 'time.dart';
@@ -192,6 +196,103 @@ class DataFrame {
         column.name: values,
     });
     return frame;
+  }
+
+  /// Reads CSV [bytes] into a frame of [columns].
+  ///
+  /// With a [header] (the default), the first record names the fields and
+  /// each column is found by its name; fields with no column are skipped.
+  /// Without one, the columns take the first fields in order.
+  ///
+  /// Values are parsed straight from the bytes as each column declares:
+  /// whole numbers, decimals (also `NaN` and `inf`), `true`/`false` or
+  /// `1`/`0`, ISO 8601 dates and date-times (UTC unless an offset is
+  /// given), and durations as whole microseconds. An unquoted field equal
+  /// to one of the [missing] markers is a missing value; a quoted one is
+  /// always text, so `""` is the empty text. A bad value throws a
+  /// [FormatException] naming its record and column.
+  ///
+  /// ```dart
+  /// final sales = DataFrame.fromCsv(bytes, [
+  ///   Column.strings('region'),
+  ///   Column.doubles('amount').nullable,
+  /// ]);
+  /// ```
+  factory DataFrame.fromCsv(
+    Uint8List bytes,
+    List<Column<Object?>> columns, {
+    String separator = ',',
+    bool header = true,
+    Set<String> missing = const {''},
+    int chunkSize = 1024,
+    Iterable<Column<num?>>? tracked,
+    WorkerPool? workers,
+  }) {
+    _validateChunkSize(chunkSize);
+    return _readCsv(bytes, columns,
+        separator: separator,
+        header: header,
+        missing: missing,
+        chunkSize: chunkSize,
+        tracked: tracked,
+        workers: workers);
+  }
+
+  /// Reads JSON records in [bytes] into a frame of [columns].
+  ///
+  /// The records are objects, either in one top-level array or one after
+  /// another as in JSON Lines. Each object is a row and its keys name
+  /// columns; other keys are skipped, and a missing key or `null` is a
+  /// missing value. Numbers fill number columns, `true` and `false` flag
+  /// columns, and text fills text columns, or date columns when written in
+  /// ISO 8601 as for [DataFrame.fromCsv]. A value that does not fit its
+  /// column throws a [FormatException] naming its record and column.
+  ///
+  /// ```dart
+  /// final people = DataFrame.fromJson(
+  ///   utf8.encode('[{"name": "ada", "age": 36}, {"name": "grace"}]'),
+  ///   [Column.strings('name'), Column.ints('age').nullable],
+  /// );
+  /// ```
+  factory DataFrame.fromJson(
+    Uint8List bytes,
+    List<Column<Object?>> columns, {
+    int chunkSize = 1024,
+    Iterable<Column<num?>>? tracked,
+    WorkerPool? workers,
+  }) {
+    _validateChunkSize(chunkSize);
+    return _readJson(bytes, columns,
+        chunkSize: chunkSize, tracked: tracked, workers: workers);
+  }
+
+  /// Reads Apache Arrow IPC [bytes], in the file format (Feather v2) or
+  /// the stream format, into a frame.
+  ///
+  /// The columns come from the data's schema: whole numbers up to 32 bits
+  /// as [Column.ints] and wider ones as [Column.longs], decimals, flags,
+  /// text (including views and dictionary-encoded text), dates,
+  /// timestamps as UTC date-times, and times of day and durations as
+  /// durations. Give [columns] to read only those, by name; each may also
+  /// widen what is stored, such as whole numbers into [Column.longs].
+  /// Compressed data, and nested or binary columns, are not read yet.
+  ///
+  /// ```dart
+  /// final trips = DataFrame.fromArrow(File('trips.arrow').readAsBytesSync());
+  /// ```
+  factory DataFrame.fromArrow(
+    Uint8List bytes, {
+    List<Column<Object?>>? columns,
+    int chunkSize = 1024,
+    Iterable<Column<num?>>? tracked,
+    WorkerPool? workers,
+  }) {
+    _validateChunkSize(chunkSize);
+    return _readArrow(bytes,
+        columns: columns,
+        chunkSize: chunkSize,
+        tracked: tracked,
+        workers: workers);
   }
 
   /// The typed columns of this frame.
