@@ -1,0 +1,17 @@
+import 'dart:typed_data';
+
+/// Reads and writes parts of one open file.
+abstract interface class FileAccess {
+  int get length;
+  Uint8List read(int start, int count);
+  void write(Uint8List bytes);
+  void truncate(int length);
+  void flush();
+  void close();
+}
+
+/// Files need dart:io; on the web, work with bytes instead.
+FileAccess openFile(String path, {bool write = false, bool create = false}) =>
+    throw UnsupportedError('Files cannot be opened on the web');
+
+bool fileExists(String path) => false;

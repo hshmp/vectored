@@ -28,6 +28,11 @@ const int _blockMagic = 0x4B4C4256; // VBLK
 const int _footerMagic = 0x52544656; // VFTR
 const int _endMagic = 0x444E4556; // VEND
 
+/// The bytes a footer and its trailer take, from the footer's first 16
+/// bytes in [data] at [at].
+int _footerSpan(ByteData data, int at) =>
+    16 + 24 * data.getUint64(at + 8, Endian.little) + 24;
+
 int _aligned(int at) => (at + _vctrAlign - 1) & ~(_vctrAlign - 1);
 
 /// Writes frames as .vctr bytes: the header, then blocks, then a footer.
@@ -35,10 +40,21 @@ final class _VctrWriter {
   final Schema schema;
   final Set<String> tracked;
   final BytesBuilder _out = BytesBuilder(copy: false);
-  final List<(int, int, int)> _blocks = []; // offset, length, rows
-  int _length = 0;
+  final void Function(Uint8List bytes)? _emit;
+  final List<(int, int, int)> _blocks; // offset, length, rows
+  int _length;
 
-  _VctrWriter(this.schema, this.tracked, int chunkSize) {
+  /// A writer that keeps the bytes, from the header on, or hands them to
+  /// [emit]. To append, give where the file's blocks end as [length] and
+  /// the blocks it holds; the header is then not written again.
+  _VctrWriter(this.schema, this.tracked, int chunkSize,
+      {void Function(Uint8List bytes)? emit,
+      int length = 0,
+      List<(int, int, int)>? blocks})
+      : _emit = emit,
+        _length = length,
+        _blocks = blocks ?? [] {
+    if (length > 0) return;
     final names = [for (final column in schema) utf8.encode(column.name)];
     var size = 32;
     for (final name in names) {
@@ -68,8 +84,32 @@ final class _VctrWriter {
   }
 
   void _add(Uint8List bytes) {
-    _out.add(bytes);
+    final emit = _emit;
+    if (emit != null) {
+      emit(bytes);
+    } else {
+      _out.add(bytes);
+    }
     _length += bytes.length;
+  }
+
+  /// Adds [frame]'s live rows in blocks of about [blockRows] rows.
+  void addFrame(DataFrame frame, int blockRows) {
+    frame._flushPending();
+    var block = <Map<String, Series<Object?>>>[];
+    var rows = 0;
+    for (final chunk in frame._chunks) {
+      final live = _liveSeries(frame, chunk);
+      if (live == null) continue;
+      block.add({for (final column in schema) column.name: live[column.name]!});
+      rows += live.values.first.length;
+      if (rows >= blockRows) {
+        addBlock(block);
+        block = [];
+        rows = 0;
+      }
+    }
+    if (block.isNotEmpty) addBlock(block);
   }
 
   /// Adds one block holding [chunks], each a map from column name to its
@@ -404,11 +444,19 @@ final class _VctrReader {
             _seriesAt(column, values, valuesLength,
                 offsetsAt == 0 ? 0 : at + offsetsAt, rows, nulls));
       }
+      frame._flushPending();
       frame._addChunk(series);
       final chunk = frame._chunks.last;
+      final summarized = <Expr<Object?>>{};
       for (final column in trackedColumns) {
-        _warm(frame, column, chunk, entry);
+        if (_warm(frame, column, chunk, entry)) summarized.add(column);
         entry += _vctrSummaryBytes;
+      }
+      for (final MapEntry(key: source, value: tracking)
+          in frame._tracking.entries) {
+        if (!summarized.contains(source)) {
+          tracking.addChunk(chunk, source, null);
+        }
       }
     }
   }
@@ -447,10 +495,14 @@ final class _VctrReader {
   /// Folds the summary at [at] for [column] of [chunk] into the column's
   /// default trackers, warming them; leaves them cold when the summary
   /// cannot be trusted.
-  void _warm(
+  bool _warm(
       DataFrame frame, Column<Object?> column, _FrameSegment chunk, int at) {
     final tracking = frame._tracking[column];
-    if (tracking == null || !tracking.hasDefaults(column.kind)) return;
+    if (tracking == null ||
+        !tracking.hasDefaults(column.kind) ||
+        tracking._byMonoid.length != 4) {
+      return false; // more than the totals the file keeps: count them
+    }
     final trackers = tracking._trackers.toList();
     final first = frame._chunks.length == 1;
     final valid = data.getUint32(at + 40, Endian.little) == 1;
@@ -459,7 +511,7 @@ final class _VctrReader {
       for (final tracker in trackers) {
         tracker.warm = false;
       }
-      return;
+      return true;
     }
     final whole = _sumsWhole(column.kind);
     final count = data.getInt64(at, Endian.little);
@@ -504,6 +556,7 @@ final class _VctrReader {
           tracker.warm = false;
       }
     }
+    return true;
   }
 }
 
@@ -519,20 +572,7 @@ Uint8List _writeVctr(DataFrame frame, int blockRows) {
         source.name,
   };
   final writer = _VctrWriter(frame._schema, tracked, frame._chunkSize);
-  var block = <Map<String, Series<Object?>>>[];
-  var rows = 0;
-  for (final chunk in frame._chunks) {
-    final live = _liveSeries(frame, chunk);
-    if (live == null) continue;
-    block.add(live);
-    rows += live.values.first.length;
-    if (rows >= blockRows) {
-      writer.addBlock(block);
-      block = [];
-      rows = 0;
-    }
-  }
-  if (block.isNotEmpty) writer.addBlock(block);
+  writer.addFrame(frame, blockRows);
   return writer.finish();
 }
 
@@ -590,6 +630,12 @@ DataFrame _readVctr(Uint8List bytes,
     // no footer yet, as while a file is written: walk the blocks
     var at = headerLength;
     while (true) {
+      if (at + 16 <= end &&
+          data.getUint32(at, Endian.little) == _footerMagic &&
+          at + _footerSpan(data, at) < end) {
+        at += _footerSpan(data, at); // an earlier footer, appended after
+        continue;
+      }
       final length = reader.blockLength(at);
       if (length == 0) break;
       reader.addBlock(frame, at);
@@ -634,4 +680,349 @@ abstract final class VectoredFile {
   static DataFrame open(String path,
           {bool verify = false, WorkerPool? workers}) =>
       _readVctr(mapFile(path), verify: verify, workers: workers);
+
+  /// A table following the .vctr file at [path] as a [VectoredWriter]
+  /// adds to it, holding what is there now.
+  static VectoredFollower follow(String path, {WorkerPool? workers}) =>
+      VectoredFollower._(path, workers)..refresh();
+}
+
+/// Builds a table from .vctr bytes as they arrive, from a socket, a
+/// download or a file being written.
+///
+/// Each block joins [frame] once all of it has come, and matches its
+/// checksum when [verify] is set (the default), so a reader never sees
+/// half a block. Tables built on the frame, such as sorted indexes and
+/// live groups, keep up as blocks arrive.
+///
+/// ```dart
+/// final stream = VectoredStream();
+/// await for (final bytes in socket) {
+///   stream.add(bytes);
+///   print(stream.frame.length);
+/// }
+/// ```
+final class VectoredStream {
+  /// Whether each block is checked against its checksum before it joins.
+  final bool verify;
+  final WorkerPool? _workers;
+  Uint8List _pending = Uint8List(0);
+  int _start = 0; // where unread bytes start in [_pending]
+  int _length = 0; // where they end
+  DataFrame? _frame;
+  _VctrReader? _reader;
+  bool _ended = false;
+
+  VectoredStream({this.verify = true, WorkerPool? workers})
+      : _workers = workers;
+
+  /// Whether the schema has come, so [frame] exists.
+  bool get hasFrame => _frame != null;
+
+  /// The table so far.
+  DataFrame get frame =>
+      _frame ?? (throw StateError('The schema has not arrived yet'));
+
+  /// Whether the footer has come: the writer finished.
+  bool get isFinished => _ended;
+
+  /// Takes the next [bytes]; returns how many rows joined [frame].
+  int add(List<int> bytes) {
+    _append(bytes);
+    var added = 0;
+    while (true) {
+      final available = _length - _start;
+      final view = Uint8List.sublistView(_pending, _start, _length);
+      final reader = _reader;
+      if (reader == null) {
+        if (available < 12) return added;
+        final headerLength =
+            ByteData.sublistView(view).getUint32(8, Endian.little);
+        if (available < headerLength) return added;
+        final (columns, tracked, chunkSize, _) = _vctrHeader(view);
+        _frame = DataFrame(columns,
+            chunkSize: chunkSize < 1 ? 1024 : chunkSize,
+            tracked: [
+              for (final column in columns)
+                if (tracked.contains(column.name)) column as Column<num?>,
+            ],
+            workers: _workers);
+        _reader = _VctrReader(Uint8List(0), columns, tracked, verify: false);
+        _start += headerLength;
+        continue;
+      }
+      if (available < 16) return added;
+      final data = ByteData.sublistView(view);
+      final magic = data.getUint32(0, Endian.little);
+      if (magic == _footerMagic) {
+        // the end, unless the file was appended to after it
+        final span = _footerSpan(data, 0);
+        if (available <= span) {
+          _ended = true;
+          return added;
+        }
+        _ended = false;
+        _start += span;
+        continue;
+      }
+      if (magic != _blockMagic) {
+        throw const FormatException('A .vctr stream holds something that '
+            'is not a block');
+      }
+      final length = data.getUint64(8, Endian.little);
+      if (available < length) return added;
+      // a block of its own, aligned so typed views can wrap it
+      final block = Uint8List.fromList(Uint8List.sublistView(view, 0, length));
+      final blockReader =
+          _VctrReader(block, reader.columns, reader.tracked, verify: verify);
+      final before = frame.length;
+      blockReader.addBlock(frame, 0);
+      added += frame.length - before;
+      _start += length;
+    }
+  }
+
+  void _append(List<int> bytes) {
+    final unread = _length - _start;
+    if (_length + bytes.length > _pending.length) {
+      var size = _pending.isEmpty ? 1 << 16 : _pending.length;
+      while (size < unread + bytes.length) {
+        size *= 2;
+      }
+      final grown = Uint8List(size)..setRange(0, unread, _pending, _start);
+      _pending = grown;
+      _length = unread;
+      _start = 0;
+    }
+    _pending.setRange(_length, _length + bytes.length, bytes);
+    _length += bytes.length;
+  }
+}
+
+/// Writes a .vctr file a block at a time, for tables that grow.
+///
+/// Each [add] writes whole blocks and flushes them, so a
+/// [VectoredFollower] or another process can read them straight away;
+/// [close] writes the footer. A file left open, as after a crash, still
+/// reads: readers walk its blocks, and [VectoredWriter.append] carries on
+/// after the last whole block.
+///
+/// ```dart
+/// final writer = VectoredWriter.create('ticks.vctr', [time, price]);
+/// writer.add(batch);
+/// writer.close();
+/// ```
+final class VectoredWriter {
+  final FileAccess _file;
+  final _VctrWriter _writer;
+  bool _closed = false;
+
+  VectoredWriter._(this._file, this._writer);
+
+  /// Starts a new file at [path] for tables of [columns], replacing any
+  /// file there. Numeric columns are tracked unless [tracked] says which:
+  /// their totals are written with every block.
+  factory VectoredWriter.create(String path, List<Column<Object?>> columns,
+      {Iterable<Column<num?>>? tracked, int chunkSize = 1024}) {
+    DataFrame._validateChunkSize(chunkSize);
+    final schema = Schema._(columns);
+    final names = tracked == null
+        ? {
+            for (final column in columns)
+              if (column.kind.isNumeric) column.name,
+          }
+        : {for (final column in tracked) column.name};
+    final file = openFile(path, create: true);
+    final writer = _VctrWriter(schema, names, chunkSize, emit: file.write);
+    file.flush();
+    return VectoredWriter._(file, writer);
+  }
+
+  /// Carries on writing the file at [path], after its last whole block.
+  /// Its footer stays, passed over by readers, and [close] writes a new
+  /// one; any part of a block a crash left behind is cut off.
+  factory VectoredWriter.append(String path) {
+    final reading = openFile(path);
+    final blocks = <(int, int, int)>[];
+    (List<Column<Object?>>, Set<String>, int, int) header;
+    var end = 0;
+    var torn = false;
+    try {
+      final length = reading.length;
+      final start = reading.read(0, length < 4096 ? length : 4096);
+      final headerLength = start.length >= 12
+          ? ByteData.sublistView(start).getUint32(8, Endian.little)
+          : 0;
+      header = _vctrHeader(
+          headerLength <= start.length ? start : reading.read(0, headerLength));
+      end = header.$4;
+      // walk the whole blocks, stepping over earlier footers; the last
+      // block must match its checksum
+      while (end + 16 <= length) {
+        final top = ByteData.sublistView(
+            reading.read(end, end + 40 <= length ? 40 : 16));
+        final magic = top.getUint32(0, Endian.little);
+        if (magic == _footerMagic) {
+          final span = _footerSpan(top, 0);
+          if (end + span > length) break;
+          end += span;
+          continue;
+        }
+        if (magic != _blockMagic || top.lengthInBytes < 40) break;
+        final size = top.getUint64(8, Endian.little);
+        if (end + size > length) break;
+        final rows = top.getUint32(28, Endian.little);
+        final next = end + size;
+        final following = next + 4 > length
+            ? 0
+            : ByteData.sublistView(reading.read(next, 4))
+                .getUint32(0, Endian.little);
+        final last = following != _blockMagic && following != _footerMagic;
+        if (last) {
+          final reader = _VctrReader(
+              reading.read(end, size), header.$1, header.$2,
+              verify: false);
+          if (!reader.intact(0, size)) break;
+        }
+        blocks.add((end, size, rows));
+        end = next;
+      }
+      torn = end < length;
+    } finally {
+      reading.close();
+    }
+    final (columns, tracked, chunkSize, _) = header;
+    final file = openFile(path, write: true);
+    // only what a crash left half written is cut off; earlier footers
+    // stay, so a file mapped elsewhere can still be appended to
+    if (torn) file.truncate(end);
+    final writer = _VctrWriter(Schema._(columns), tracked, chunkSize,
+        emit: file.write, length: end, blocks: blocks);
+    return VectoredWriter._(file, writer);
+  }
+
+  /// The columns this file holds.
+  Schema get schema => _writer.schema;
+
+  /// Writes [rows]' live rows, in blocks of about [blockRows] rows, and
+  /// flushes them to the file. [rows] must have this file's columns.
+  void add(DataFrame rows, {int blockRows = 65536}) {
+    if (_closed) throw StateError('The writer is closed');
+    RangeError.checkValueInInterval(blockRows, 1, 1 << 30, 'blockRows');
+    if (!rows._schema._sameColumns(_writer.schema)) {
+      throw ArgumentError('Rows must have the columns ${_writer.schema}, '
+          'not ${rows._schema}');
+    }
+    _writer.addFrame(rows, blockRows);
+    _file.flush();
+  }
+
+  /// Writes the footer and closes the file.
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _writer.finish();
+    _file.flush();
+    _file.close();
+  }
+}
+
+/// A table that follows a .vctr file as a [VectoredWriter] adds to it.
+///
+/// [refresh] reads the blocks written since the last look. A block only
+/// joins once all of it is written and matches its checksum, so the table
+/// never holds half a block. Sorted indexes, live groups and tracked
+/// totals built on [frame] keep up as it grows.
+///
+/// ```dart
+/// final ticks = VectoredFile.follow('ticks.vctr');
+/// final byPrice = ticks.frame.index(price);
+/// ticks.watch().listen((rows) => print(byPrice.highest(5)));
+/// ```
+final class VectoredFollower {
+  /// The file being followed.
+  final String path;
+  final WorkerPool? _workers;
+  DataFrame? _frame;
+  List<Column<Object?>> _columns = const [];
+  Set<String> _tracked = const {};
+  int _position = 0;
+  int _failedAt = -1; // a block that did not match its checksum
+
+  VectoredFollower._(this.path, this._workers);
+
+  /// The table so far.
+  DataFrame get frame =>
+      _frame ?? (throw StateError('$path holds no schema yet'));
+
+  /// Whether the schema has been read, so [frame] exists.
+  bool get hasFrame => _frame != null;
+
+  /// Reads the whole blocks written since the last look into [frame];
+  /// returns how many rows joined.
+  int refresh() {
+    final file = openFile(path);
+    try {
+      final length = file.length;
+      if (_frame == null) {
+        if (length < 12) return 0;
+        final headerLength =
+            ByteData.sublistView(file.read(0, 12)).getUint32(8, Endian.little);
+        if (length < headerLength) return 0;
+        final (columns, tracked, chunkSize, _) =
+            _vctrHeader(file.read(0, headerLength));
+        _columns = columns;
+        _tracked = tracked;
+        _frame = DataFrame(columns,
+            chunkSize: chunkSize < 1 ? 1024 : chunkSize,
+            tracked: [
+              for (final column in columns)
+                if (tracked.contains(column.name)) column as Column<num?>,
+            ],
+            workers: _workers);
+        _position = headerLength;
+      }
+      final frame = _frame!;
+      final before = frame.length;
+      while (_position + 40 <= length) {
+        final top = ByteData.sublistView(file.read(_position, 40));
+        final magic = top.getUint32(0, Endian.little);
+        if (magic == _footerMagic) {
+          // finished, unless appended to after it
+          final span = _footerSpan(top, 0);
+          if (_position + span >= length) break;
+          _position += span;
+          continue;
+        }
+        if (magic == 0) break; // the file grew before its bytes came
+        if (magic != _blockMagic) {
+          throw FormatException('$path holds something that is not a block '
+              'at byte $_position');
+        }
+        final size = top.getUint64(8, Endian.little);
+        if (_position + size > length) break; // still being written
+        final block = file.read(_position, size);
+        final reader = _VctrReader(block, _columns, _tracked, verify: false);
+        if (!reader.intact(0, size)) {
+          // still being written, unless it is still wrong once more follows
+          if (_failedAt == _position && length > _position + size) {
+            throw FormatException('A block of $path does not match its '
+                'checksum at byte $_position');
+          }
+          _failedAt = _position;
+          break;
+        }
+        reader.addBlock(frame, 0);
+        _position += size;
+      }
+      return frame.length - before;
+    } finally {
+      file.close();
+    }
+  }
+
+  /// Refreshes every [every] while listened to, giving how many rows
+  /// joined each time any did.
+  Stream<int> watch({Duration every = const Duration(seconds: 1)}) =>
+      Stream.periodic(every, (_) => refresh()).where((rows) => rows > 0);
 }

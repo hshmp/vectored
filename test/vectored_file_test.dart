@@ -163,4 +163,124 @@ void main() {
       dir.deleteSync(recursive: true);
     }
   });
+
+  group('streaming', () {
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('vctr'));
+    tearDown(() {
+      try {
+        dir.deleteSync(recursive: true);
+      } on FileSystemException {
+        // a mapped file stays until the mapping is collected
+      }
+    });
+
+    test('a stream builds the table from bytes as they arrive', () {
+      final original = sample(9000, chunkSize: 256);
+      final bytes = original.toVectored(blockRows: 1000);
+      final random = Random(5);
+      final stream = VectoredStream();
+      var at = 0;
+      var seen = 0;
+      while (at < bytes.length) {
+        final next = min(bytes.length, at + 1 + random.nextInt(9000));
+        stream.add(Uint8List.sublistView(bytes, at, next));
+        at = next;
+        if (stream.hasFrame) {
+          expect(stream.frame.length, greaterThanOrEqualTo(seen));
+          seen = stream.frame.length;
+        }
+      }
+      expect(stream.isFinished, isTrue);
+      expectSame(stream.frame, original);
+      expect(stream.frame.sum(id), equals(original.sum(id)));
+    });
+
+    test('a follower keeps up with a writer, indexes and totals included', () {
+      final path = '${dir.path}/live.vctr';
+      final writer = VectoredWriter.create(path, all, chunkSize: 256);
+      final follower = VectoredFile.follow(path);
+      expect(follower.hasFrame, isTrue);
+      expect(follower.frame.length, equals(0));
+      final byId = follower.frame.index(id);
+      final batches = [
+        for (var b = 0; b < 4; b++) sample(1500, chunkSize: 256, seed: b)
+      ];
+      var total = 0;
+      for (final batch in batches) {
+        writer.add(batch, blockRows: 700);
+        total += batch.length;
+        expect(follower.refresh(), equals(batch.length));
+        expect(follower.frame.length, equals(total));
+        expect(byId.highest(1).column(id).single, equals(1499));
+      }
+      expect(follower.refresh(), equals(0));
+      writer.close();
+      expect(follower.refresh(), equals(0));
+      final whole =
+          DataFrame.fromVectored(File(path).readAsBytesSync(), verify: true);
+      expect(whole.length, equals(total));
+      expect(whole.sum(id), equals(4 * (1499 * 1500 ~/ 2)));
+      expect(follower.frame.sum(id), equals(whole.sum(id)));
+      expect(follower.frame.values(name), equals(whole.values(name)));
+    });
+
+    test('half-written blocks wait until they are whole', () {
+      final path = '${dir.path}/half.vctr';
+      VectoredWriter.create(path, all).close();
+      final finished = File(path).readAsBytesSync();
+      final block = sample(500).toVectored();
+      final header = ByteData.sublistView(block).getUint32(8, Endian.little);
+      final footer = ByteData.sublistView(block)
+          .getUint64(block.length - 24, Endian.little);
+      final body = Uint8List.sublistView(block, header, footer);
+      // the file without its footer, then half a block
+      final head = ByteData.sublistView(finished).getUint32(8, Endian.little);
+      File(path).writeAsBytesSync(Uint8List.sublistView(finished, 0, head));
+      final follower = VectoredFile.follow(path);
+      File(path).writeAsBytesSync(
+          Uint8List.sublistView(body, 0, body.length ~/ 2),
+          mode: FileMode.append);
+      expect(follower.refresh(), equals(0));
+      // the rest arrives: whole now, but zeros first, as a file grows
+      final grown = Uint8List.fromList([
+        ...Uint8List.sublistView(finished, 0, head),
+        ...Uint8List(body.length)
+      ]);
+      File(path).writeAsBytesSync(grown);
+      expect(follower.refresh(), equals(0));
+      File(path).writeAsBytesSync(
+          [...Uint8List.sublistView(finished, 0, head), ...body]);
+      expect(follower.refresh(), equals(500));
+    });
+
+    test('append carries on after the last whole block, past a crash', () {
+      final path = '${dir.path}/crash.vctr';
+      final first = sample(2000, seed: 1);
+      final second = sample(1200, seed: 2);
+      final writer = VectoredWriter.create(path, all);
+      writer.add(first, blockRows: 512);
+      // a crash: no footer, and half a block at the end
+      final torn = sample(300, seed: 3).toVectored();
+      final header = ByteData.sublistView(torn).getUint32(8, Endian.little);
+      File(path).writeAsBytesSync(
+          Uint8List.sublistView(torn, header, header + 500),
+          mode: FileMode.append);
+      expect(DataFrame.fromVectored(File(path).readAsBytesSync()).length,
+          equals(2000));
+      final resumed = VectoredWriter.append(path);
+      resumed.add(second);
+      resumed.close();
+      final read = VectoredFile.open(path, verify: true);
+      expect(read.length, equals(3200));
+      expect(read.values(name),
+          equals([...first.values(name), ...second.values(name)]));
+      expect(read.sum(id), equals(first.sum(id) + second.sum(id)));
+      // and once more, appending to a finished file
+      VectoredWriter.append(path)
+        ..add(first)
+        ..close();
+      expect(VectoredFile.open(path, verify: true).length, equals(5200));
+    });
+  });
 }
