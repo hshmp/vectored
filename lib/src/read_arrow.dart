@@ -170,6 +170,9 @@ final class _ArrowField {
   final int indexWidth; // bits of dictionary indices
   final List<_ArrowField> children;
   final int unionMode;
+  // the time unit of timestamps, times and durations: 0 seconds,
+  // 1 milliseconds, 2 microseconds, 3 nanoseconds
+  int unit = 1;
   Column<Object?>? column;
 
   _ArrowField(this.name, this.nullable, this.type, this.typeTable,
@@ -288,6 +291,10 @@ final class _ArrowReader {
     }
     final type = flat.uint8Of(table, 2, 0);
     final typeTable = flat.tableOf(table, 3);
+    final unit =
+        type == _arrowTimestamp || type == _arrowDuration || type == _arrowTime
+            ? flat.int16Of(typeTable, 0, type == _arrowTimestamp ? 0 : 1)
+            : 1;
     return _ArrowField(
       flat.stringOf(table, 0) ?? '',
       flat.boolOf(table, 1, false),
@@ -297,7 +304,7 @@ final class _ArrowReader {
       indexWidth,
       _fieldsOf(table, 5),
       type == _arrowUnion ? flat.int16Of(typeTable, 0, 0) : 0,
-    );
+    )..unit = unit;
   }
 
   /// The column [field] reads into, or `null` when Vectored has no kind

@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:test/test.dart';
+import 'package:vectored/src/io/zstd.dart';
 import 'package:vectored/vectored.dart';
 
 Uint8List bytesOf(String text) => utf8.encode(text);
@@ -354,6 +355,85 @@ void main() {
           failsWith('does not allow missing values'));
       expect(() => DataFrame.fromArrow(fixture('types_lz4.arrow')),
           failsWith('Compressed Arrow data'));
+    });
+  });
+
+  group('parquet', () {
+    for (final codec in ['uncompressed', 'snappy', 'gzip', 'lz4', 'zstd']) {
+      test('reads every column written by Polars with $codec', () {
+        expectFixture(DataFrame.fromParquet(fixture('types_$codec.parquet')),
+            fixtureKinds);
+      });
+    }
+
+    test('reads Polars pages of the first version', () {
+      expectFixture(
+          DataFrame.fromParquet(fixture('types_v1.parquet')), fixtureKinds);
+    });
+
+    // DuckDB keeps no Arrow schema, so its durations are whole numbers
+    for (final version in ['v1', 'v2']) {
+      test('reads every column written by DuckDB, pages $version', () {
+        final frame = DataFrame.fromParquet(fixture('duckdb_$version.parquet'));
+        expectFixture(frame, {...fixtureKinds}..remove('wait'));
+        final wait = frame.values(Column.longs('wait').nullable);
+        for (var i = 0; i < fixtureRows; i++) {
+          expect(wait[i], equals(i * 1500));
+        }
+      });
+    }
+
+    test('reads chosen columns and refuses what is not Parquet', () {
+      final frame = DataFrame.fromParquet(fixture('types_snappy.parquet'),
+          columns: [
+            Column.strings('text').nullable,
+            Column.longs('i16').nullable
+          ]);
+      expect(frame.schema.names, equals(['text', 'i16']));
+      expect(frame.values(Column.longs('i16').nullable)[2], equals(-14980));
+      expect(() => DataFrame.fromParquet(fixture('types.arrow')),
+          throwsFormatException);
+    });
+  });
+
+  group('zstandard', () {
+    /// The bytes test/fixtures/make_fixtures.py compressed.
+    Uint8List zstdInput(String kind, int size) {
+      var x = 12345;
+      final out = BytesBuilder();
+      final words = [
+        'alpha', 'beta', 'gamma', 'delta', 'vectored', 'column', '\n', //
+      ];
+      while (out.length < size) {
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF;
+        if (kind == 'text') {
+          out.add(utf8.encode(words[x % words.length]));
+          out.add(utf8.encode(x % 3 == 0 ? ' ${x % 1000} ' : ' '));
+        } else if (kind == 'random') {
+          out.addByte(x >> 16 & 0xFF);
+        } else {
+          out.add(List.filled(x % 300 + 1, x % 7 + 65));
+        }
+      }
+      return Uint8List.sublistView(out.takeBytes(), 0, size);
+    }
+
+    for (final (kind, size) in [
+      ('text', 400000),
+      ('random', 50000),
+      ('runs', 200000)
+    ]) {
+      for (final level in [1, 9, 22]) {
+        test('decodes $kind compressed at level $level', () {
+          expect(unzstd(fixture('${kind}_$level.zst')),
+              equals(zstdInput(kind, size)));
+        });
+      }
+    }
+
+    test('refuses what is not Zstandard', () {
+      expect(() => unzstd(Uint8List.fromList([1, 2, 3, 4, 5])),
+          throwsFormatException);
     });
   });
 }

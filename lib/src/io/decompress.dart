@@ -1,0 +1,220 @@
+import 'dart:typed_data';
+
+export 'zstd.dart' show unzstd;
+
+/// The bytes of Snappy-compressed [data], in raw block form as Parquet
+/// stores them.
+Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
+  end ??= data.length;
+  var at = start;
+  // the uncompressed length, as a varint
+  var length = 0;
+  var shift = 0;
+  while (true) {
+    if (at >= end) throw const FormatException('Snappy data is cut short');
+    final byte = data[at++];
+    length |= (byte & 0x7F) << shift;
+    if (byte < 0x80) break;
+    shift += 7;
+  }
+  final out = Uint8List(length);
+  var used = 0;
+  while (at < end) {
+    final tag = data[at++];
+    final type = tag & 3;
+    if (type == 0) {
+      // literal
+      var size = tag >> 2;
+      if (size >= 60) {
+        final bytes = size - 59;
+        size = 0;
+        for (var i = 0; i < bytes; i++) {
+          size |= data[at++] << (8 * i);
+        }
+      }
+      size++;
+      if (used + size > length || at + size > end) {
+        throw const FormatException('Snappy data is corrupt');
+      }
+      out.setRange(used, used + size, data, at);
+      used += size;
+      at += size;
+      continue;
+    }
+    int size;
+    int offset;
+    if (type == 1) {
+      size = ((tag >> 2) & 7) + 4;
+      offset = ((tag >> 5) << 8) | data[at++];
+    } else if (type == 2) {
+      size = (tag >> 2) + 1;
+      offset = data[at] | (data[at + 1] << 8);
+      at += 2;
+    } else {
+      size = (tag >> 2) + 1;
+      offset = data[at] |
+          (data[at + 1] << 8) |
+          (data[at + 2] << 16) |
+          (data[at + 3] << 24);
+      at += 4;
+    }
+    if (offset == 0 || offset > used || used + size > length) {
+      throw const FormatException('Snappy data is corrupt');
+    }
+    // copies may overlap themselves, so go byte by byte when they do
+    if (offset >= size) {
+      out.setRange(used, used + size, out, used - offset);
+      used += size;
+    } else {
+      for (var i = 0; i < size; i++) {
+        out[used] = out[used - offset];
+        used++;
+      }
+    }
+  }
+  if (used != length) throw const FormatException('Snappy data is cut short');
+  return out;
+}
+
+/// The bytes of an LZ4 block, without frame, holding [length] bytes.
+Uint8List unlz4(Uint8List data, int length, [int start = 0, int? end]) {
+  end ??= data.length;
+  final out = Uint8List(length);
+  var at = start;
+  var used = 0;
+  while (at < end) {
+    final token = data[at++];
+    var literals = token >> 4;
+    if (literals == 15) {
+      while (true) {
+        final byte = data[at++];
+        literals += byte;
+        if (byte != 255) break;
+      }
+    }
+    if (used + literals > length || at + literals > end) {
+      throw const FormatException('LZ4 data is corrupt');
+    }
+    out.setRange(used, used + literals, data, at);
+    used += literals;
+    at += literals;
+    if (at >= end) break; // the last sequence has literals only
+    final offset = data[at] | (data[at + 1] << 8);
+    at += 2;
+    var size = token & 15;
+    if (size == 15) {
+      while (true) {
+        final byte = data[at++];
+        size += byte;
+        if (byte != 255) break;
+      }
+    }
+    size += 4;
+    if (offset == 0 || offset > used || used + size > length) {
+      throw const FormatException('LZ4 data is corrupt');
+    }
+    if (offset >= size) {
+      out.setRange(used, used + size, out, used - offset);
+      used += size;
+    } else {
+      for (var i = 0; i < size; i++) {
+        out[used] = out[used - offset];
+        used++;
+      }
+    }
+  }
+  if (used != length) throw const FormatException('LZ4 data is cut short');
+  return out;
+}
+
+/// Thrift compact protocol, read into plain values: a struct is a map
+/// from field id to value, lists are lists, binary fields are bytes.
+final class ThriftReader {
+  final Uint8List data;
+  int at;
+
+  ThriftReader(this.data, this.at);
+
+  int _byte() {
+    if (at >= data.length) {
+      throw const FormatException('Thrift data is cut short');
+    }
+    return data[at++];
+  }
+
+  int _varint() {
+    var value = 0;
+    var shift = 0;
+    while (true) {
+      final byte = _byte();
+      value |= (byte & 0x7F) << shift;
+      if (byte < 0x80) return value;
+      shift += 7;
+    }
+  }
+
+  int _zigzag() {
+    final value = _varint();
+    return (value >>> 1) ^ -(value & 1);
+  }
+
+  Map<int, Object?> struct() {
+    final fields = <int, Object?>{};
+    var id = 0;
+    while (true) {
+      final header = _byte();
+      if (header == 0) return fields;
+      final delta = header >> 4;
+      final type = header & 15;
+      id = delta == 0 ? _zigzag() : id + delta;
+      fields[id] = switch (type) {
+        1 => true,
+        2 => false,
+        _ => _value(type),
+      };
+    }
+  }
+
+  Object? _value(int type) {
+    switch (type) {
+      case 1:
+        return true;
+      case 2:
+        return false;
+      case 3:
+        return _byte().toSigned(8);
+      case 4 || 5 || 6:
+        return _zigzag();
+      case 7:
+        final value =
+            ByteData.sublistView(data, at, at + 8).getFloat64(0, Endian.little);
+        at += 8;
+        return value;
+      case 8:
+        final length = _varint();
+        final bytes = Uint8List.sublistView(data, at, at + length);
+        at += length;
+        return bytes;
+      case 9 || 10:
+        final header = _byte();
+        var size = header >> 4;
+        final element = header & 15;
+        if (size == 15) size = _varint();
+        return [
+          for (var i = 0; i < size; i++)
+            element == 1 || element == 2 ? _byte() == 1 : _value(element),
+        ];
+      case 11:
+        final size = _varint();
+        if (size == 0) return <Object?, Object?>{};
+        final types = _byte();
+        return {
+          for (var i = 0; i < size; i++) _value(types >> 4): _value(types & 15),
+        };
+      case 12:
+        return struct();
+      default:
+        throw FormatException('Unknown Thrift type $type');
+    }
+  }
+}

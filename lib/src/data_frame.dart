@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'bitset.dart';
 import 'double_tensor.dart';
 import 'float_tensor.dart';
+import 'io/decompress.dart';
+import 'io/gzip.dart';
 import 'int_tensor.dart';
 import 'long_tensor.dart';
 import 'mirror_segment_tree.dart';
@@ -32,6 +34,7 @@ part 'range_totals.dart';
 part 'read_arrow.dart';
 part 'read_csv.dart';
 part 'read_json.dart';
+part 'read_parquet.dart';
 part 'read_support.dart';
 part 'schema.dart';
 part 'sort.dart';
@@ -289,6 +292,34 @@ class DataFrame {
   }) {
     _validateChunkSize(chunkSize);
     return _readArrow(bytes,
+        columns: columns,
+        chunkSize: chunkSize,
+        tracked: tracked,
+        workers: workers);
+  }
+
+  /// Reads Apache Parquet [bytes] into a frame.
+  ///
+  /// The columns come from the file's schema, as for [DataFrame.fromArrow]:
+  /// whole numbers, decimals, flags, text, dates, timestamps as UTC
+  /// date-times, and times of day and durations as durations. Give
+  /// [columns] to read only those, by name, widening where asked. Pages of
+  /// both versions are read in every common encoding, uncompressed or
+  /// compressed with Snappy, GZIP, LZ4 or Zstandard. Nested, decimal and
+  /// binary columns are not read yet.
+  ///
+  /// ```dart
+  /// final trips = DataFrame.fromParquet(File('trips.parquet').readAsBytesSync());
+  /// ```
+  factory DataFrame.fromParquet(
+    Uint8List bytes, {
+    List<Column<Object?>>? columns,
+    int chunkSize = 1024,
+    Iterable<Column<num?>>? tracked,
+    WorkerPool? workers,
+  }) {
+    _validateChunkSize(chunkSize);
+    return _readParquet(bytes,
         columns: columns,
         chunkSize: chunkSize,
         tracked: tracked,
