@@ -137,6 +137,10 @@ sealed class Condition {
   /// Returns the physical rows of [chunk] selected by this condition.
   Bitset _evaluate(_FrameSegment chunk);
 
+  /// Whether no row of [chunk] can match, known from totals [frame]
+  /// already keeps, without reading the chunk; `false` when unsure.
+  bool _matchesNone(DataFrame frame, _FrameSegment chunk) => false;
+
   /// Whether a worker can evaluate this condition on its own, from just
   /// the chunk; not when it reads another table.
   bool get _portable => true;
@@ -150,6 +154,10 @@ sealed class Condition {
 final class _AndCondition extends Condition {
   final Condition left;
   final Condition right;
+
+  @override
+  bool _matchesNone(DataFrame frame, _FrameSegment chunk) =>
+      left._matchesNone(frame, chunk) || right._matchesNone(frame, chunk);
 
   const _AndCondition(this.left, this.right);
 
@@ -184,6 +192,10 @@ final class _AndCondition extends Condition {
 final class _OrCondition extends Condition {
   final Condition left;
   final Condition right;
+
+  @override
+  bool _matchesNone(DataFrame frame, _FrameSegment chunk) =>
+      left._matchesNone(frame, chunk) && right._matchesNone(frame, chunk);
 
   const _OrCondition(this.left, this.right);
 
@@ -328,6 +340,33 @@ final class _CompareCondition extends _ColumnCondition {
   final num value;
 
   const _CompareCondition(super.column, this.op, this.value);
+
+  /// Known when the column's minimum and maximum are tracked: the chunk's
+  /// range of live values, or no values at all, rules every row out.
+  @override
+  bool _matchesNone(DataFrame frame, _FrameSegment chunk) {
+    final source = column;
+    if (source is! Column<Object?>) return false;
+    final tracking = frame._tracking[source];
+    if (tracking == null) return false;
+    for (final tracker in tracking._trackers) {
+      if (tracker is! _ExtremeTracker || !tracker.warm || tracker.broken) {
+        continue;
+      }
+      final ranges = tracker._ranges;
+      if (ranges == null) return false;
+      final range = ranges[chunk.id];
+      if (range == null) return true; // no live values: none can match
+      final (low, high) = range;
+      return switch (op) {
+        _Compare.gt => high <= value,
+        _Compare.gte => high < value,
+        _Compare.lt => low >= value,
+        _Compare.lte => low > value,
+      };
+    }
+    return false;
+  }
 
   @override
   void _mark(Series<dynamic> series, Bitset out) {

@@ -298,7 +298,13 @@ extension on DataFrame {
         return _parallelSelections(pool, sendable, sources, table, condition);
       }
     }
-    return [for (final chunk in _chunks) condition._evaluate(chunk)];
+    // chunks whose tracked ranges rule every row out are never read
+    return [
+      for (final chunk in _chunks)
+        condition._matchesNone(this, chunk)
+            ? Bitset(chunk.length)
+            : condition._evaluate(chunk),
+    ];
   }
 
   List<Bitset> _parallelSelections(WorkerPool pool, Condition condition,
