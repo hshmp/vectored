@@ -616,3 +616,22 @@ extension VectoredFiles on DataFrame {
     return _writeVctr(this, blockRows);
   }
 }
+
+/// Working with .vctr files where they are, without reading them first.
+abstract final class VectoredFile {
+  /// The table in the .vctr file at [path], mapped into memory.
+  ///
+  /// Nothing is read up front: the operating system loads each part of the
+  /// file the first time the table touches it, and shares those pages
+  /// with every other reader. The table works like any other, and edits
+  /// never reach the file. Set [verify] to check every block against its
+  /// checksum first, which reads the whole file. Not available on the
+  /// web, where [DataFrame.fromVectored] reads bytes instead.
+  ///
+  /// ```dart
+  /// final sales = VectoredFile.open('sales.vctr');
+  /// ```
+  static DataFrame open(String path,
+          {bool verify = false, WorkerPool? workers}) =>
+      _readVctr(mapFile(path), verify: verify, workers: workers);
+}

@@ -8,6 +8,7 @@ import 'double_tensor.dart';
 import 'float_tensor.dart';
 import 'io/decompress.dart';
 import 'io/gzip.dart';
+import 'io/map_file.dart';
 import 'int_tensor.dart';
 import 'long_tensor.dart';
 import 'mirror_segment_tree.dart';

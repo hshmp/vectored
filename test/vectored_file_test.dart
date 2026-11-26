@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -85,16 +86,15 @@ void main() {
     final original = sample(10000, chunkSize: 512);
     final bytes = original.toVectored(blockRows: 2048);
     final read = DataFrame.fromVectored(bytes);
-    for (final column in [id, big, small, price]) {
-      final number = column as Column<num?>;
+    for (final Column<num?> number in [id, big, small, price]) {
       expect(read.sum(number), equals(original.sum(number)),
-          reason: column.name);
+          reason: number.name);
       expect(read.min<num?>(number), equals(original.min<num?>(number)),
-          reason: column.name);
+          reason: number.name);
       expect(read.max<num?>(number), equals(original.max<num?>(number)),
-          reason: column.name);
-      expect(read.count(column), equals(original.count(column)),
-          reason: column.name);
+          reason: number.name);
+      expect(read.count(number), equals(original.count(number)),
+          reason: number.name);
     }
     // the loaded totals keep following the table
     read.deleteRow(0);
@@ -111,7 +111,7 @@ void main() {
       ..set(small, 0.5)
       ..set(day, DateTime.utc(2001))
       ..set(wait, Duration.zero));
-    expect(read.sum(price), closeTo(original.sum(price)!, 1e-6));
+    expect(read.sum(price), closeTo(original.sum(price), 1e-6));
     expect(read.max(price), equals(1e6));
     expect(read.min(id), equals(-5));
     expect(read.sum(id), equals(original.sum(id)));
@@ -143,5 +143,24 @@ void main() {
         throwsA(isA<FormatException>()
             .having((e) => e.message, 'message', contains('checksum'))));
     expect(() => DataFrame.fromVectored(Uint8List(10)), throwsFormatException);
+  });
+
+  test('maps files in place, and edits never reach them', () {
+    final dir = Directory.systemTemp.createTempSync('vctr');
+    try {
+      final path = '${dir.path}/table.vctr';
+      final original = sample(30000, chunkSize: 512);
+      File(path).writeAsBytesSync(original.toVectored(blockRows: 4096));
+      final mapped = VectoredFile.open(path, verify: true);
+      expectSame(mapped, original);
+      expect(mapped.sum(id), equals(original.sum(id)));
+      mapped.set(id, 0, -1);
+      mapped.deleteRow(1);
+      expect(mapped.values(id).take(2), equals([-1, 2]));
+      // the file still holds what was written
+      expectSame(VectoredFile.open(path), original);
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
   });
 }
