@@ -40,6 +40,7 @@ part 'schema.dart';
 part 'sort.dart';
 part 'time.dart';
 part 'tracker.dart';
+part 'vectored_file.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
 ///
@@ -325,6 +326,24 @@ class DataFrame {
         tracked: tracked,
         workers: workers);
   }
+
+  /// Reads a table saved with [VectoredFiles.toVectored].
+  ///
+  /// The bytes are laid out as Vectored holds a table in memory, so the
+  /// frame wraps them in place instead of decoding them: [bytes] must not
+  /// change while the frame is in use. Columns that were tracked are
+  /// tracked again, with their totals already counted. Set [verify] to
+  /// check every block against its checksum first.
+  ///
+  /// ```dart
+  /// final sales = DataFrame.fromVectored(File('sales.vctr').readAsBytesSync());
+  /// ```
+  factory DataFrame.fromVectored(
+    Uint8List bytes, {
+    bool verify = false,
+    WorkerPool? workers,
+  }) =>
+      _readVctr(bytes, verify: verify, workers: workers);
 
   /// The typed columns of this frame.
   Schema get schema => _schema;
