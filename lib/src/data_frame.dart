@@ -486,19 +486,58 @@ class DataFrame {
   void deleteRow(int index) {
     _flushPending();
     final location = _locationAt(index);
-    final chunk = _chunks[location.chunk];
-    (_deleted[chunk.id] ??= Bitset(chunk.length)).set(location.row);
+    _deleteStored(_chunks[location.chunk], location.row);
+  }
+
+  /// Marks every live row matching [where] as deleted, in one pass, and
+  /// returns how many there were. Totals, indexes and live groups stay
+  /// exact, as with [deleteRow].
+  ///
+  /// ```dart
+  /// observations.deleteWhere(seen.lt(cutoff)); // a sliding window
+  /// ```
+  int deleteWhere(Condition where) {
+    _flushPending();
+    final condition = _prepare(where);
+    final selections = _selections(condition);
+    var count = 0;
+    for (var i = 0; i < _chunks.length; i++) {
+      final chunk = _chunks[i];
+      final selected = selections[i];
+      final deleted = _deleted[chunk.id];
+      for (final row in selected.toIndices()) {
+        if (deleted != null && deleted[row]) continue;
+        _deleteStored(chunk, row);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /// The number of rows deleted but still stored, until [compact] drops
+  /// them.
+  int get deletedCount => _deletedCount;
+
+  /// The share of stored rows that are deleted, from 0 to 1: a guide to
+  /// when [compact] is worth its cost.
+  double get deadRatio =>
+      physicalLength == 0 ? 0 : _deletedCount / physicalLength;
+
+  /// Marks stored [row] of [chunk] deleted and takes it out of everything
+  /// kept current.
+  void _deleteStored(_FrameSegment chunk, int row) {
+    (_deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
     _deletedCount++;
     _livePrefix = null;
     for (final live in _liveGroups) {
-      live._onRowDeleted(chunk, location.row);
+      live._onRowDeleted(chunk, row);
     }
     for (final ranges in _rangeTotals) {
       ranges._onChunkChanged(chunk);
     }
     for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
       if (!tracking.anyWarm) continue;
-      final value = source._valueAt(chunk, location.row);
+      final value = source._valueAt(chunk, row);
       if (value != null) tracking.removeValue(value, chunk, this, source);
     }
   }
