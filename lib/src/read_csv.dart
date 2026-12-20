@@ -86,10 +86,19 @@ DataFrame _readCsv(
   final needed = targets.lastIndexWhere((c) => c >= 0) + 1;
   final wanted = Int32List.fromList(targets.sublist(0, needed));
 
-  final input = workers == null || workers.isClosed || length - pos < 1 << 22
-      ? null
-      : _readCsvPooled(bytes, pos, sep, stops, columns,
-          [for (final m in missing) utf8.encode(m)], wanted, needed, workers);
+  final input =
+      workers == null || workers.isClosed || length - pos < poolReadThreshold
+          ? null
+          : _readCsvPooled(
+              bytes,
+              pos,
+              sep,
+              stops,
+              columns,
+              [for (final m in missing) utf8.encode(m)],
+              wanted,
+              needed,
+              workers);
   if (input != null) {
     return _frameOfParts(input,
         chunkSize: chunkSize, tracked: tracked, workers: workers);

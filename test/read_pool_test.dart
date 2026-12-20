@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:test/test.dart';
+import 'package:vectored/src/io/read_tuning.dart';
 import 'package:vectored/vectored.dart';
 
 void main() {
@@ -146,5 +147,33 @@ void main() {
         expect(pooled.values(age), equals(one.values(age)));
       }
     });
+  });
+
+  test('pooled Parquet reads exactly what one core reads', () {
+    final threshold = poolReadThreshold;
+    poolReadThreshold = 0; // the fixtures are small
+    try {
+      for (final name in [
+        'types_uncompressed.parquet',
+        'types_snappy.parquet',
+        'types_gzip.parquet',
+        'types_lz4.parquet',
+        'types_zstd.parquet',
+        'types_v1.parquet',
+        'duckdb_v1.parquet',
+        'duckdb_v2.parquet',
+      ]) {
+        final bytes = File('test/fixtures/$name').readAsBytesSync();
+        final one = DataFrame.fromParquet(bytes);
+        final pooled = DataFrame.fromParquet(bytes, workers: pool);
+        expect(pooled.length, equals(one.length), reason: name);
+        for (final column in one.schema) {
+          expect(pooled.values(column), equals(one.values(column)),
+              reason: '$name ${column.name}');
+        }
+      }
+    } finally {
+      poolReadThreshold = threshold;
+    }
   });
 }

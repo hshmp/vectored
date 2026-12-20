@@ -38,18 +38,37 @@ DataFrame _readParquet(
     columns,
     'Parquet',
   );
+  if (plan.isEmpty) throw const FormatException('No columns to read');
+  final groups = [
+    for (final group in meta[4] as List<Object?>? ?? const [])
+      group as Map<int, Object?>,
+  ];
+  for (final group in groups) {
+    for (final chunk in group[1] as List<Object?>) {
+      if ((chunk as Map<int, Object?>)[1] != null) {
+        throw const FormatException(
+            'Parquet columns stored in other files are not supported');
+      }
+    }
+  }
+  if (workers != null &&
+      !workers.isClosed &&
+      groups.isNotEmpty &&
+      bytes.length >= poolReadThreshold) {
+    final parts = _readParquetPooled(bytes, fields, plan, groups, workers);
+    if (parts != null) {
+      return _frameOfParts(parts,
+          chunkSize: chunkSize, tracked: tracked, workers: workers);
+    }
+  }
   final sinks = [for (final (_, column) in plan) _ColumnSink.of(column)];
-  for (final group in meta[4] as List<Object?>? ?? const []) {
-    final rowGroup = group as Map<int, Object?>;
+  for (final group in groups) {
+    final rowGroup = group;
     final chunks = rowGroup[1] as List<Object?>;
     final rows = rowGroup[3] as int;
     for (var p = 0; p < plan.length; p++) {
       final field = fields[plan[p].$1];
       final chunk = chunks[field.leaf] as Map<int, Object?>;
-      if (chunk[1] != null) {
-        throw const FormatException(
-            'Parquet columns stored in other files are not supported');
-      }
       final before = sinks[p].length;
       _ParquetChunk(bytes, field, chunk[3] as Map<int, Object?>, sinks[p])
           .read();
@@ -59,9 +78,66 @@ DataFrame _readParquet(
       }
     }
   }
-  if (sinks.isEmpty) throw const FormatException('No columns to read');
   return _frameOfSinks(sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
+}
+
+/// Every column of every row group decoded on [pool], one job each: per
+/// row group, a sink per planned column; `null` to read on one core
+/// instead when a job fails, so one core says what went wrong.
+List<List<_ColumnSink>>? _readParquetPooled(
+    Uint8List bytes,
+    List<_ParquetField> fields,
+    List<(int, Column<Object?>)> plan,
+    List<Map<int, Object?>> groups,
+    WorkerPool pool) {
+  final length = bytes.length;
+  final shared = native.addressOf(bytes) == null
+      ? (native.ownedUint8(length, zeroed: false)..setAll(0, bytes))
+      : bytes;
+  final address = native.addressOf(shared)!;
+  final slots = plan.length * _exportSlots;
+  final table = native.ownedInt64(groups.length * slots);
+  final tableAt = native.addressOf(table)!;
+  try {
+    pool.runAndWait([
+      for (var g = 0; g < groups.length; g++)
+        for (var p = 0; p < plan.length; p++)
+          () {
+            final field = fields[plan[p].$1];
+            final chunk = (groups[g][1] as List<Object?>)[field.leaf]
+                as Map<int, Object?>;
+            final sink = _ColumnSink.of(plan[p].$2);
+            _ParquetChunk(native.viewUint8(address, length), field,
+                    chunk[3] as Map<int, Object?>, sink)
+                .read();
+            _exportSink(sink, native.viewInt64(tableAt, groups.length * slots),
+                g * slots + p * _exportSlots);
+          },
+    ], keepAlive: [
+      shared,
+      table
+    ]);
+  } on StateError {
+    return null;
+  }
+  final parts = [
+    for (var g = 0; g < groups.length; g++)
+      [
+        for (var p = 0; p < plan.length; p++)
+          _adoptSink(plan[p].$2, table, g * slots + p * _exportSlots),
+      ],
+  ];
+  for (var g = 0; g < groups.length; g++) {
+    final rows = groups[g][3] as int;
+    for (final sink in parts[g]) {
+      if (sink.length != rows) {
+        throw FormatException('Parquet column ${sink.column.name} holds '
+            '${sink.length} values in a row group of $rows');
+      }
+    }
+  }
+  return parts;
 }
 
 /// The Arrow fields of the schema an Arrow writer embedded in the

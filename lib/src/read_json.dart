@@ -14,7 +14,9 @@ DataFrame _readJson(
   WorkerPool? workers,
 }) {
   if (columns.isEmpty) throw ArgumentError('Read at least one column');
-  if (workers != null && !workers.isClosed && bytes.length >= 1 << 22) {
+  if (workers != null &&
+      !workers.isClosed &&
+      bytes.length >= poolReadThreshold) {
     final parts = _readJsonPooled(bytes, columns, workers);
     if (parts != null) {
       return _frameOfParts(parts,
