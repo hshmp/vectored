@@ -25,6 +25,9 @@ FileAccess openFile(String path, {bool write = false, bool create = false}) {
 
 bool fileExists(String path) => File(path).existsSync();
 
+/// Moves the file at [from] over the one at [to].
+void replaceFile(String from, String to) => File(from).renameSync(to);
+
 final class _FileAccess implements FileAccess {
   final RandomAccessFile _file;
 

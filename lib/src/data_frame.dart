@@ -66,6 +66,9 @@ class DataFrame {
   final bool _aggregateCaching;
 
   final List<SortedIndex<Object?>> _indexes = [];
+
+  // set for tables opened from a .vctr file, so saving appends changes
+  _VctrOrigin? _vctrOrigin;
   final List<LiveGroupBy> _liveGroups = [];
   final List<RangeTotals<Object?>> _rangeTotals = [];
 

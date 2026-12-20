@@ -15,3 +15,6 @@ FileAccess openFile(String path, {bool write = false, bool create = false}) =>
     throw UnsupportedError('Files cannot be opened on the web');
 
 bool fileExists(String path) => false;
+
+void replaceFile(String from, String to) =>
+    throw UnsupportedError('Files cannot be moved on the web');

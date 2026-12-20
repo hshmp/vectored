@@ -164,6 +164,131 @@ void main() {
     }
   });
 
+  group('saving changes', () {
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('vctr'));
+    tearDown(() {
+      try {
+        dir.deleteSync(recursive: true);
+      } on FileSystemException {
+        // a mapped file stays until the mapping is collected
+      }
+    });
+
+    /// [frame]'s rows as plain values, for comparing tables.
+    List<List<Object?>> rowsOf(DataFrame frame) => [
+          for (final column in all) frame.values(column),
+        ];
+
+    test('appends only what changed, and reads back the same table', () {
+      final path = '${dir.path}/saved.vctr';
+      File(path).writeAsBytesSync(
+          sample(6000, chunkSize: 256).toVectored(blockRows: 1024));
+      final before = File(path).lengthSync();
+      final table = VectoredFile.open(path);
+      final random = Random(8);
+      // edit a few cells, delete rows across chunks, add rows
+      // edits in the first two chunks; deletes everywhere
+      for (var i = 0; i < 20; i++) {
+        table.set(price, random.nextInt(500), i * 1.5);
+      }
+      for (var i = 0; i < 300; i++) {
+        table.deleteRow(random.nextInt(table.length));
+      }
+      table.add((row) => row
+        ..set(id, -1)
+        ..set(small, 0.25)
+        ..set(day, DateTime.utc(2030))
+        ..set(wait, Duration.zero));
+      table.saveChanges();
+      // far smaller than writing the table again
+      expect(File(path).lengthSync() - before, lessThan(before ~/ 2));
+
+      final read = VectoredFile.open(path, verify: true);
+      expect(rowsOf(read), equals(rowsOf(table)));
+      expect(read.length, equals(table.length));
+      for (final Column<num?> number in [id, big, small, price]) {
+        expect(read.sum(number), equals(table.sum(number)),
+            reason: number.name);
+        expect(read.min<num?>(number), equals(table.min<num?>(number)),
+            reason: number.name);
+        expect(read.max<num?>(number), equals(table.max<num?>(number)),
+            reason: number.name);
+      }
+      // bytes read whole agree with the mapping
+      expect(rowsOf(DataFrame.fromVectored(File(path).readAsBytesSync())),
+          equals(rowsOf(table)));
+    });
+
+    test('saving again appends again, and compact rewrites without the rest',
+        () {
+      final path = '${dir.path}/twice.vctr';
+      File(path).writeAsBytesSync(sample(4000, chunkSize: 128).toVectored());
+      final table = VectoredFile.open(path);
+      final random = Random(9);
+      for (var round = 0; round < 3; round++) {
+        for (var i = 0; i < 50; i++) {
+          table.deleteRow(random.nextInt(table.length));
+        }
+        table.set(id, random.nextInt(table.length), 10000 + round);
+        table.saveChanges();
+        expect(rowsOf(VectoredFile.open(path, verify: true)),
+            equals(rowsOf(table)),
+            reason: 'round $round');
+      }
+      // nothing changed: saving writes only a footer
+      final size = File(path).lengthSync();
+      table.saveChanges();
+      expect(File(path).lengthSync() - size, lessThan(4096));
+
+      // compact a copy, since this process still maps the original
+      final copy = '${dir.path}/copy.vctr';
+      File(path).copySync(copy);
+      VectoredFile.compact(copy);
+      expect(File(copy).lengthSync(), lessThan(File(path).lengthSync()));
+      final compacted =
+          DataFrame.fromVectored(File(copy).readAsBytesSync(), verify: true);
+      expect(rowsOf(compacted), equals(rowsOf(table)));
+      expect(compacted.deletedCount, equals(0));
+    });
+
+    test('followers and appending writers see past saved changes', () {
+      final path = '${dir.path}/mixed.vctr';
+      final writer = VectoredWriter.create(path, all, chunkSize: 256);
+      writer.add(sample(1000, chunkSize: 256, seed: 1));
+      writer.close();
+      final follower = VectoredFile.follow(path);
+      expect(follower.frame.length, equals(1000));
+
+      final table = VectoredFile.open(path);
+      table.deleteRow(0);
+      table.set(id, 5, -5);
+      table.saveChanges();
+      // a follower reads blocks in order, so saved changes pass it by
+      expect(follower.refresh(), equals(0));
+
+      final more = sample(500, chunkSize: 256, seed: 2);
+      VectoredWriter.append(path)
+        ..add(more)
+        ..close();
+      expect(follower.refresh(), equals(500));
+      // the manifest keeps the saved changes and the appended rows
+      final read = VectoredFile.open(path, verify: true);
+      expect(read.length, equals(1499));
+      expect(read.values(id).take(6).toList(), equals([1, 2, 3, 4, 5, -5]));
+      expect(read.values(name).skip(999).toList(), equals(more.values(name)));
+    });
+
+    test('only tables opened from a file save, and only with the same columns',
+        () {
+      expect(() => sample(10).saveChanges(), throwsStateError);
+      final path = '${dir.path}/columns.vctr';
+      File(path).writeAsBytesSync(sample(100).toVectored());
+      final table = VectoredFile.open(path)..addColumn(Column.ints('extra'), 1);
+      expect(table.saveChanges, throwsStateError);
+    });
+  });
+
   group('streaming', () {
     late Directory dir;
     setUp(() => dir = Directory.systemTemp.createTempSync('vctr'));
