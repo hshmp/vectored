@@ -119,6 +119,16 @@ building, filtering and joining tables never count them for you. After
 lots of deletes, call `people.compact()` now and then to free up memory. It
 only rebuilds the parts of the table that changed.
 
+Delete every row that matches a condition in one pass, and see how much
+dead space is waiting for `compact`:
+
+```dart
+final trimmed = people.filter(age.gte(0)); // a copy to trim
+trimmed.deleteWhere(age.gt(40)); // 1
+trimmed.length;                  // 2
+trimmed.deletedCount;            // 1
+```
+
 Every number column offers instant totals by default. If you only need
 them for some columns, list just those:
 
@@ -521,3 +531,96 @@ final bonus = staff.addColumn(Column.doubles('bonus'), 0.0);
 staff.schema; // {team: String, salary: int, bonus: double}
 staff.sum(bonus); // 0.0
 ```
+
+## Loading files
+
+Point Vectored at the bytes of a CSV or JSON file and say which columns you
+want. Values land straight in typed columns, with no per-row objects on the
+way.
+
+```dart
+import 'dart:convert';
+
+final city = Column.strings('city');
+final temp = Column.doubles('temp').nullable;
+
+final weather = DataFrame.fromCsv(
+  utf8.encode('city,temp\noslo,-3.5\nlima,\n'),
+  [city, temp],
+);
+weather.values(temp); // [-3.5, null]
+
+final more = DataFrame.fromJson(
+  utf8.encode('{"city": "rome", "temp": 12.5}\n{"city": "cairo", "temp": 31}'),
+  [city, temp],
+);
+more.values(city); // [rome, cairo]
+```
+
+`DataFrame.fromParquet` and `DataFrame.fromArrow` read Parquet and Arrow
+files the same way, taking each column's type from the file. Parquet
+pages compressed with Snappy, GZIP, LZ4 or Zstandard are all read.
+
+Big files go faster on every core: start a pool once with
+`await WorkerPool.start(Platform.numberOfProcessors)` and pass it as
+`workers:` to any reader. CSV and JSON Lines files are split between
+records and Parquet between columns, so each core reads its own part.
+
+## The .vctr format
+
+Vectored's own file format holds a table exactly as Vectored keeps it in
+memory, so loading one decodes nothing: a million rows load in
+milliseconds. Tracked totals are saved too, so they are ready the moment
+the table opens.
+
+```dart
+import 'dart:io';
+
+final saved = weather.toVectored();
+DataFrame.fromVectored(saved).values(city); // [oslo, lima]
+```
+
+A file can be opened where it is. Nothing is read up front, and saving
+writes only what changed, however large the file:
+
+```dart
+final folder = Directory.systemTemp.createTempSync('vectored_readme');
+final path = '${folder.path}/weather.vctr';
+File(path).writeAsBytesSync(weather.toVectored());
+
+final onDisk = VectoredFile.open(path);
+onDisk.add((row) => row
+  ..set(city, 'rome')
+  ..set(temp, 12.5));
+onDisk.saveChanges(); // appends the new row, not the whole table
+
+DataFrame.fromVectored(File(path).readAsBytesSync()).length; // 3
+```
+
+Every block carries a checksum, and `VectoredFile.compact` rewrites a file
+that many saves have grown. `VectoredStream` builds a table from .vctr
+bytes as they arrive over a socket, and `VectoredFile.follow` keeps up with
+a file another program is still writing.
+
+## Sliding windows
+
+Ask about the latest values of a stream, such as the worst response time
+of the last three requests, and get the answer on every new value without
+going back over the window:
+
+```dart
+final slowest = SlidingWindow(Monoids.max<num>());
+for (final ms in [120, 340, 95, 80]) {
+  slowest.add(ms);
+  if (slowest.length > 3) slowest.removeOldest();
+}
+slowest.result; // 340
+
+SlidingWindow.over(Monoids.wholeSum, [1, 2, 3, 4, 5], 3); // [6, 9, 12]
+```
+
+Any monoid works, including your own, and the window picks the fastest
+method its laws allow: sums subtract what leaves, minimums and maximums
+keep a short queue of candidates, and anything else uses two stacks.
+Pass `steady: true` when no single step may be slow, as with live
+telemetry, and every step takes a few combines at most.
