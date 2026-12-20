@@ -15,6 +15,7 @@ export 'src/text_series.dart';
 export 'src/bitset.dart';
 export 'src/data_frame.dart';
 export 'src/simd_ops.dart';
+export 'src/sliding_window.dart';
 export 'src/console_table.dart';
 
 typedef TensorF = FloatTensor;
