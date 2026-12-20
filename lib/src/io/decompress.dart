@@ -3,9 +3,10 @@ import 'dart:typed_data';
 export 'zstd.dart' show unzstd;
 
 /// The bytes of Snappy-compressed [data], in raw block form as Parquet
-/// stores them.
+/// stores them; written into [into] when it is long enough, and a view of
+/// it returned.
 @pragma('vm:unsafe:no-bounds-checks')
-Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
+Uint8List unsnappy(Uint8List data, [int start = 0, int? end, Uint8List? into]) {
   end ??= data.length;
   var at = start;
   // the uncompressed length, as a varint
@@ -18,7 +19,7 @@ Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
     if (byte < 0x80) break;
     shift += 7;
   }
-  final out = Uint8List(length);
+  final out = into != null && into.length >= length ? into : Uint8List(length);
   var used = 0;
   while (at < end) {
     final tag = data[at++];
@@ -81,13 +82,15 @@ Uint8List unsnappy(Uint8List data, [int start = 0, int? end]) {
     }
   }
   if (used != length) throw const FormatException('Snappy data is cut short');
-  return out;
+  return out.length == length ? out : Uint8List.sublistView(out, 0, length);
 }
 
-/// The bytes of an LZ4 block, without frame, holding [length] bytes.
-Uint8List unlz4(Uint8List data, int length, [int start = 0, int? end]) {
+/// The bytes of an LZ4 block, without frame, holding [length] bytes;
+/// written into [into] when it is long enough, and a view of it returned.
+Uint8List unlz4(Uint8List data, int length,
+    [int start = 0, int? end, Uint8List? into]) {
   end ??= data.length;
-  final out = Uint8List(length);
+  final out = into != null && into.length >= length ? into : Uint8List(length);
   var at = start;
   var used = 0;
   while (at < end) {
@@ -132,7 +135,7 @@ Uint8List unlz4(Uint8List data, int length, [int start = 0, int? end]) {
     }
   }
   if (used != length) throw const FormatException('LZ4 data is cut short');
-  return out;
+  return out.length == length ? out : Uint8List.sublistView(out, 0, length);
 }
 
 /// Thrift compact protocol, read into plain values: a struct is a map
@@ -200,7 +203,9 @@ final class ThriftReader {
         return value;
       case 8:
         final length = _varint();
-        final bytes = Uint8List.sublistView(data, at, at + length);
+        // a copy, not a view: a view would keep, and send to workers, the
+        // whole buffer the metadata was read from
+        final bytes = data.sublist(at, at + length);
         at += length;
         return bytes;
       case 9 || 10:

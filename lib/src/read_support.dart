@@ -47,6 +47,10 @@ sealed class _ColumnSink {
   int get _capacity;
   void _addPlaceholder();
 
+  /// Makes room for [rows] more rows at once, when a reader knows how many
+  /// are coming.
+  void reserve(int rows) {}
+
   /// Drops spare capacity worth keeping no longer, before chunks view the
   /// values.
   void trim() {}
@@ -168,6 +172,13 @@ final class _IntSink extends _ColumnSink {
   }
 
   @override
+  void reserve(int rows) {
+    if (length + rows > _data.length) {
+      _data = Int32List(length + rows)..setRange(0, length, _data);
+    }
+  }
+
+  @override
   void _addPlaceholder() {
     if (length == _data.length) _grow();
     _data[length++] = 0;
@@ -247,6 +258,13 @@ final class _LongSink extends _ColumnSink {
   @override
   void _addPlaceholder() => add(0);
 
+  @override
+  void reserve(int rows) {
+    if (length + rows > _data.length) {
+      _data = Int64List(length + rows)..setRange(0, length, _data);
+    }
+  }
+
   /// Adds [count] rows: [values] in order where [present] is not 0, or
   /// all of them when it is `null`.
   @pragma('vm:unsafe:no-bounds-checks')
@@ -311,6 +329,13 @@ final class _FloatSink extends _ColumnSink {
   @override
   void _addPlaceholder() => add(0);
 
+  @override
+  void reserve(int rows) {
+    if (length + rows > _data.length) {
+      _data = Float32List(length + rows)..setRange(0, length, _data);
+    }
+  }
+
   /// Adds [count] rows from [values], as for [_LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addDecimals(Float64List values, Uint8List? present, int count) {
@@ -374,6 +399,13 @@ final class _DoubleSink extends _ColumnSink {
   @override
   void _addPlaceholder() => add(0);
 
+  @override
+  void reserve(int rows) {
+    if (length + rows > _data.length) {
+      _data = Float64List(length + rows)..setRange(0, length, _data);
+    }
+  }
+
   /// Adds [count] rows from [values], as for [_LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addDecimals(Float64List values, Uint8List? present, int count) {
@@ -394,10 +426,22 @@ final class _DoubleSink extends _ColumnSink {
     length += count;
   }
 
-  /// Adds [count] rows of whole numbers as decimals.
+  /// Adds [count] rows of whole numbers as decimals, as for
+  /// [_LongSink.addWholes].
+  @pragma('vm:unsafe:no-bounds-checks')
   void addWholes(Int64List values, Uint8List? present, int count) {
-    addDecimals(Float64List.fromList([for (final v in values) v.toDouble()]),
-        present, count);
+    _markPage(present, count);
+    if (length + count > _data.length) {
+      _data = Float64List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final data = _data;
+    var next = 0;
+    for (var i = 0; i < count; i++) {
+      data[length + i] =
+          present != null && present[i] == 0 ? 0 : values[next++].toDouble();
+    }
+    length += count;
   }
 
   @override
@@ -446,6 +490,13 @@ final class _FlagSink extends _ColumnSink {
 
   @override
   void _addPlaceholder() => add(false);
+
+  @override
+  void reserve(int rows) {
+    if (length + rows > _data.length) {
+      _data = _ColumnSink._grown(_data, length + rows);
+    }
+  }
 
   /// Adds [count] rows of Arrow flags: one bit each at `bytes[start]`,
   /// with missing rows marked by the validity bitmap at [validity], or
@@ -502,6 +553,13 @@ final class _TextSink extends _ColumnSink {
 
   @override
   int get _capacity => _ends.length;
+
+  @override
+  void reserve(int rows) {
+    if (length + rows > _ends.length) {
+      _ends = Int32List(length + rows)..setRange(0, length, _ends);
+    }
+  }
 
   void _room(int bytes) {
     if (length == _ends.length) {

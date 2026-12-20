@@ -394,6 +394,37 @@ void main() {
       expect(() => DataFrame.fromParquet(fixture('types.arrow')),
           throwsFormatException);
     });
+
+    test('damaged files are refused, never read past their bytes', () {
+      // decoding loops skip bounds checks, so a bad length in a damaged
+      // file must be caught before it is used: a stray read would crash
+      // the test rather than throw
+      final random = Random(5);
+      final files = [
+        for (final name in [
+          'types_uncompressed',
+          'types_snappy',
+          'types_zstd',
+          'types_lz4',
+          'types_gzip',
+          'types_v1',
+          'duckdb_v1',
+          'duckdb_v2',
+        ])
+          fixture('$name.parquet'),
+      ];
+      for (var round = 0; round < 1500; round++) {
+        final bytes = Uint8List.fromList(files[round % files.length]);
+        for (var k = 0; k <= random.nextInt(4); k++) {
+          bytes[4 + random.nextInt(bytes.length - 12)] = random.nextInt(256);
+        }
+        try {
+          DataFrame.fromParquet(bytes);
+        } on Object {
+          // refusing is right; reading something is fine too
+        }
+      }
+    });
   });
 
   group('zstandard', () {

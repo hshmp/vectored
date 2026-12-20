@@ -4,9 +4,11 @@ import 'dart:typed_data';
 // reference educational decoder. Frames without dictionaries are read;
 // checksums are not checked.
 
-/// The bytes of Zstandard-compressed [data], every frame in turn.
-Uint8List unzstd(Uint8List data) {
-  final out = _Output();
+/// The bytes of Zstandard-compressed [data], every frame in turn; written
+/// into [into] when it is long enough, and a view of it returned, so a
+/// caller decoding many pages reuses one buffer.
+Uint8List unzstd(Uint8List data, [Uint8List? into]) {
+  final out = _Output(into);
   var at = 0;
   while (at + 4 <= data.length) {
     final magic = data[at] |
@@ -36,12 +38,14 @@ int _highestBit(int value) => value.bitLength - 1;
 
 /// A growing output buffer that matches copy from.
 final class _Output {
-  Uint8List data = Uint8List(1 << 16);
+  Uint8List data;
   int length = 0;
+
+  _Output([Uint8List? into]) : data = into ?? Uint8List(1 << 16);
 
   void _room(int more) {
     if (length + more <= data.length) return;
-    var size = data.length * 2;
+    var size = data.length < 1024 ? 2048 : data.length * 2;
     while (size < length + more) {
       size *= 2;
     }
@@ -404,6 +408,8 @@ final _literalLengthTable = _FseTable.of(_literalLengthDefault, 6);
 final _matchLengthTable = _FseTable.of(_matchLengthDefault, 6);
 final _offsetTable = _FseTable.of(_offsetDefault, 5);
 
+Uint8List _literals = Uint8List(1 << 17);
+
 /// One frame being decoded.
 final class _Frame {
   final Uint8List data;
@@ -416,7 +422,10 @@ final class _Frame {
   _FseTable? offsets;
   _FseTable? matchLengths;
   final repeats = [1, 4, 8];
-  Uint8List literals = Uint8List(1 << 17);
+  // a block holds at most 128 KiB of literals, so one buffer for each
+  // isolate serves every frame
+  Uint8List get literals => _literals;
+  set literals(Uint8List value) => _literals = value;
 
   _Frame(this.data, this.at, this.out) : frameStart = out.length;
 
