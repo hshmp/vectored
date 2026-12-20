@@ -18,6 +18,13 @@ import 'data_frame.dart';
 /// The two-stack form needs only associativity, so order-sensitive
 /// monoids work too: the result always combines values oldest first.
 ///
+/// Amortized means most steps are cheap but a few are not: two stacks
+/// refold the whole window now and then, and a new minimum empties the
+/// queue. Pass `steady: true` where every step must be quick, as when
+/// answering live telemetry: any monoid but a group then runs on DABA
+/// Lite, which spreads that refold over the steps that follow, so no step
+/// takes more than a few combines, at the price of more work on average.
+///
 /// ```dart
 /// final peak = SlidingWindow(Monoids.max<num>());
 /// for (final reading in [3, 9, 4, 1]) {
@@ -31,9 +38,12 @@ import 'data_frame.dart';
 abstract class SlidingWindow<V, S, R> {
   SlidingWindow._(this.monoid);
 
-  /// An empty window folding with [monoid].
-  factory SlidingWindow(Monoid<V, S, R> monoid) => switch (monoid) {
+  /// An empty window folding with [monoid]; [steady] trades some speed
+  /// for no slow steps, as described above.
+  factory SlidingWindow(Monoid<V, S, R> monoid, {bool steady = false}) =>
+      switch (monoid) {
         CommGroup<V, S, R>() => _GroupWindow(monoid),
+        _ when steady => _SteadyWindow(monoid),
         CommMonoid<V, S, R>() when monoid is Selective => _QueueWindow(monoid),
         _ => _StackWindow(monoid),
       };
@@ -201,4 +211,93 @@ final class _StackWindow<V, S, R> extends SlidingWindow<V, S, R> {
   S get state => _frontStates.isEmpty
       ? _backState
       : monoid.combine(_frontStates.last, _backState);
+}
+
+/// A window over any monoid in which every step takes a few combines at
+/// most: DABA Lite (Tangwongsan, Hirzel and Schneider). Values sit in one
+/// queue, positions `f <= l <= r <= a <= b <= e`:
+///
+/// - `[f, b)`, the front, mostly holds suffix states, the state of a value
+///   and everything after it up to `b`; `[b, e)`, the back, is folded
+///   into [_back].
+/// - When the back outgrows the front, the queue flips: the old front
+///   becomes `[l, r)`, whose states run only up to `r`, and the old back
+///   becomes `[r, a)`, with no states yet. Every later step finishes one
+///   value of each: `l` combines in [_flipped], the fixed state of the old
+///   back, and `a` steps down building suffix states. The right side is
+///   finished before the oldest value reaches it, so reads never wait.
+final class _SteadyWindow<V, S, R> extends SlidingWindow<V, S, R> {
+  final List<S> _values = [];
+  final List<S> _states = [];
+  int _start = 0; // the position of `_values[0]`
+  int f = 0, l = 0, r = 0, a = 0, b = 0, e = 0;
+  S _back; // the state of `[b, e)`
+  S _flipped; // the state of `[r, b)` while a flip is under way
+
+  _SteadyWindow(super.monoid)
+      : _back = monoid.identity,
+        _flipped = monoid.identity,
+        super._();
+
+  @override
+  int get length => e - f;
+
+  S _value(int at) => _values[at - _start];
+  S _state(int at) => _states[at - _start];
+  void _setState(int at, S state) => _states[at - _start] = state;
+
+  @override
+  void add(V value) {
+    final lifted = monoid.lift(value);
+    _values.add(lifted);
+    _states.add(monoid.identity);
+    e++;
+    _back = monoid.combine(_back, lifted);
+    _step();
+  }
+
+  @override
+  void removeOldest() {
+    _checkNotEmpty();
+    f++;
+    // drop removed values now and then; this moves memory but combines
+    // nothing
+    if (f - _start >= 1024 && f - _start >= _values.length >> 1) {
+      _values.removeRange(0, f - _start);
+      _states.removeRange(0, f - _start);
+      _start = f;
+    }
+    _step();
+  }
+
+  void _step() {
+    if (l < f) l = f < r ? f : r; // removed values need no finishing
+    if (l == r && a == r && e - b > b - f) {
+      // flip: the front still to finish runs to r, the old back is next
+      l = f;
+      r = b;
+      a = e;
+      b = e;
+      _flipped = _back;
+      _back = monoid.identity;
+    }
+    if (l < r) {
+      _setState(l, monoid.combine(_state(l), _flipped));
+      l++;
+    }
+    if (a > r) {
+      final after = a == b ? monoid.identity : _state(a);
+      a--;
+      _setState(a, monoid.combine(_value(a), after));
+    }
+  }
+
+  @override
+  S get state {
+    if (f == b) return _back;
+    // the oldest value's state up to b, then the back
+    final front =
+        f < l || f >= r ? _state(f) : monoid.combine(_state(f), _flipped);
+    return monoid.combine(front, _back);
+  }
 }
