@@ -90,4 +90,61 @@ void main() {
       dir.deleteSync(recursive: true);
     }
   });
+
+  group('json', () {
+    final name = Column.strings('name');
+    final age = Column.ints('age').nullable;
+    final score = Column.doubles('score').nullable;
+
+    List<Map<String, Object?>> records(int seed) {
+      final random = Random(seed);
+      return [
+        for (var i = 0; i < 90000; i++)
+          {
+            'name': 'person $i "quoted" \u00e9 {not a record}\n',
+            if (random.nextInt(5) > 0) 'age': random.nextInt(90),
+            'score': random.nextInt(4) == 0 ? null : random.nextDouble() * 100,
+            if (i % 7 == 0)
+              'nested': {
+                'a': [
+                  1,
+                  {'b': 2}
+                ]
+              },
+          }
+      ];
+    }
+
+    test('pooled JSON Lines read exactly what one core reads', () {
+      final lines = records(5).map(jsonEncode).join('\n');
+      final bytes = utf8.encode(lines);
+      expect(bytes.length, greaterThan(1 << 22));
+      final one = DataFrame.fromJson(bytes, [name, age, score]);
+      final pooled =
+          DataFrame.fromJson(bytes, [name, age, score], workers: pool);
+      expect(pooled.length, equals(90000));
+      for (final column in [name, age, score]) {
+        expect(pooled.values(column), equals(one.values(column)));
+      }
+    });
+
+    test('arrays and pretty printing read the same on the pool', () {
+      final data = records(6);
+      for (final text in [
+        jsonEncode(data),
+        const JsonEncoder.withIndent('  ').convert(data.take(30000).toList()),
+        [
+          for (final record in data.take(30000))
+            const JsonEncoder.withIndent(' ').convert(record)
+        ].join('\n'),
+      ]) {
+        final bytes = utf8.encode(text);
+        final one = DataFrame.fromJson(bytes, [name, age, score]);
+        final pooled =
+            DataFrame.fromJson(bytes, [name, age, score], workers: pool);
+        expect(pooled.values(name), equals(one.values(name)));
+        expect(pooled.values(age), equals(one.values(age)));
+      }
+    });
+  });
 }

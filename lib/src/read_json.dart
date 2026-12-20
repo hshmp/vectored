@@ -14,10 +14,99 @@ DataFrame _readJson(
   WorkerPool? workers,
 }) {
   if (columns.isEmpty) throw ArgumentError('Read at least one column');
+  if (workers != null && !workers.isClosed && bytes.length >= 1 << 22) {
+    final parts = _readJsonPooled(bytes, columns, workers);
+    if (parts != null) {
+      return _frameOfParts(parts,
+          chunkSize: chunkSize, tracked: tracked, workers: workers);
+    }
+  }
   final reader = _JsonReader(bytes, columns);
   reader.readAll();
   return _frameOfSinks(reader.sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
+}
+
+/// Where the first record boundary at or past [at] is: a `}` then a line
+/// break then a `{`, with only spaces between. JSON strings hold no raw
+/// line breaks, and records inside a value are parted by commas, so this
+/// is only ever between top-level records. The length of [bytes] when
+/// there is none.
+@pragma('vm:unsafe:no-bounds-checks')
+int _jsonRecordStart(Uint8List bytes, int at) {
+  final length = bytes.length;
+  bool blank(int byte) =>
+      byte == 0x20 || byte == 0x09 || byte == 0x0D || byte == 0x0A;
+  for (; at < length; at++) {
+    if (bytes[at] != 0x0A) continue;
+    var before = at - 1;
+    while (before >= 0 && blank(bytes[before])) {
+      before--;
+    }
+    if (before < 0 || bytes[before] != 0x7D) continue;
+    var after = at + 1;
+    while (after < length && blank(bytes[after])) {
+      after++;
+    }
+    if (after < length && bytes[after] == 0x7B) return after;
+  }
+  return length;
+}
+
+/// Records one after another in [bytes], read on [pool]: one list of
+/// sinks per worker, in order; `null` to read on one core instead, for a
+/// top-level array or when a worker fails.
+List<List<_ColumnSink>>? _readJsonPooled(
+    Uint8List bytes, List<Column<Object?>> columns, WorkerPool pool) {
+  var first = bytes.length >= 3 && bytes[0] == 0xEF ? 3 : 0;
+  while (first < bytes.length && bytes[first] <= 0x20) {
+    first++;
+  }
+  if (first < bytes.length && bytes[first] == 0x5B) return null; // an array
+  final length = bytes.length;
+  final shared = native.addressOf(bytes) == null
+      ? (native.ownedUint8(length, zeroed: false)..setAll(0, bytes))
+      : bytes;
+  final address = native.addressOf(shared)!;
+  final parts = pool.size;
+  final slots = 2 + columns.length * _exportSlots;
+  final table = native.ownedInt64(parts * slots);
+  final tableAt = native.addressOf(table)!;
+  try {
+    pool.runAndWait([
+      for (var i = 0; i < parts; i++)
+        () {
+          final view = native.viewUint8(address, length);
+          final from = i == 0 ? 0 : _jsonRecordStart(view, length * i ~/ parts);
+          final to = i == parts - 1
+              ? length
+              : _jsonRecordStart(view, length * (i + 1) ~/ parts);
+          // the first starts where the reader does, past any byte order mark
+          final reader = _JsonReader(view, columns);
+          if (i > 0) reader.pos = from;
+          reader.readRange(to);
+          final out = native.viewInt64(tableAt, parts * slots);
+          out[i * slots] = from;
+          out[i * slots + 1] = reader.pos;
+          for (var c = 0; c < columns.length; c++) {
+            _exportSink(reader.sinks[c], out, i * slots + 2 + c * _exportSlots);
+          }
+        },
+    ], keepAlive: [
+      shared,
+      table
+    ]);
+  } on StateError {
+    return null; // one core says what went wrong, and where
+  }
+  final result = [
+    for (var i = 0; i < parts; i++)
+      [
+        for (var c = 0; c < columns.length; c++)
+          _adoptSink(columns[c], table, i * slots + 2 + c * _exportSlots),
+      ],
+  ];
+  return result;
 }
 
 final class _JsonReader {
@@ -95,9 +184,14 @@ final class _JsonReader {
       return;
     }
     // {...} {...}, one per line or not
+    readRange(bytes.length);
+  }
+
+  /// Reads the records one after another that start before [end].
+  void readRange(int end) {
     while (true) {
       _skipSpace();
-      if (pos >= bytes.length) return;
+      if (pos >= end || pos >= bytes.length) return;
       _object();
     }
   }
