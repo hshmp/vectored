@@ -47,6 +47,48 @@ sealed class _ColumnSink {
   int get _capacity;
   void _addPlaceholder();
 
+  /// Drops spare capacity worth keeping no longer, before chunks view the
+  /// values.
+  void trim() {}
+
+  /// Before [count] rows are added in bulk: marks as missing those whose
+  /// bit is clear in the validity bitmap starting at `bytes[start]`, as
+  /// Arrow stores it. Throws when the column allows none.
+  @pragma('vm:unsafe:no-bounds-checks')
+  void _markValidity(Uint8List bytes, int start, int count) {
+    Uint8List? missing;
+    for (var i = 0; i < count; i += 8) {
+      final byte = bytes[start + (i >> 3)];
+      if (byte == 0xFF) continue; // eight rows present
+      for (var b = 0; b < 8 && i + b < count; b++) {
+        if (byte & (1 << b) != 0) continue;
+        if (missing == null) {
+          if (!column.isNullable) {
+            throw FormatException(
+                'Column ${column.name} does not allow missing values');
+          }
+          missing = _missing ??= Uint8List(_next(0, length + count));
+          if (missing.length < length + count) {
+            missing = _missing =
+                _grown(missing, _next(missing.length, length + count));
+          }
+        }
+        missing[length + i + b] = 1;
+      }
+    }
+  }
+
+  /// Adds [count] rows whose values are stored as this column stores
+  /// them, `bytes[start, …)`, with missing rows marked by the validity
+  /// bitmap at [validity], or none when it is negative.
+  void copyStored(Uint8List bytes, int start, int count, int validity) {
+    if (validity >= 0) _markValidity(bytes, validity, count);
+    _copy(bytes, start, count);
+  }
+
+  void _copy(Uint8List bytes, int start, int count) =>
+      throw StateError('${column.kind} values are not copied in bulk');
+
   /// Before [count] rows are added in bulk: marks those whose [present]
   /// byte is 0 as missing. Throws when the column allows none.
   void _markPage(Uint8List? present, int count) {
@@ -158,9 +200,29 @@ final class _IntSink extends _ColumnSink {
   }
 
   @override
-  Series<Object?> _build(int start, int end, Bitset? nulls) =>
-      IntSeries(column.name, IntTensor.wrap(_data.sublist(start, end)),
-          nulls: nulls);
+  Series<Object?> _build(int start, int end, Bitset? nulls) => IntSeries(
+      column.name, IntTensor.wrap(Int32List.sublistView(_data, start, end)),
+      nulls: nulls);
+
+  @override
+  void _copy(Uint8List bytes, int start, int count) {
+    if (length + count > _data.length) {
+      _data = Int32List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final values = (bytes.offsetInBytes + start) % 4 == 0
+        ? bytes.buffer.asInt32List(bytes.offsetInBytes + start, count)
+        : Int32List.view(Uint8List.fromList(
+                Uint8List.sublistView(bytes, start, start + count * 4))
+            .buffer);
+    _data.setRange(length, length + count, values);
+    length += count;
+  }
+
+  @override
+  void trim() {
+    if (_data.length > length + (length >> 3)) _data = _data.sublist(0, length);
+  }
 }
 
 final class _LongSink extends _ColumnSink {
@@ -204,9 +266,29 @@ final class _LongSink extends _ColumnSink {
   }
 
   @override
-  Series<Object?> _build(int start, int end, Bitset? nulls) =>
-      LongSeries(column.name, LongTensor.wrap(_data.sublist(start, end)),
-          nulls: nulls);
+  Series<Object?> _build(int start, int end, Bitset? nulls) => LongSeries(
+      column.name, LongTensor.wrap(Int64List.sublistView(_data, start, end)),
+      nulls: nulls);
+
+  @override
+  void _copy(Uint8List bytes, int start, int count) {
+    if (length + count > _data.length) {
+      _data = Int64List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final values = (bytes.offsetInBytes + start) % 8 == 0
+        ? bytes.buffer.asInt64List(bytes.offsetInBytes + start, count)
+        : Int64List.view(Uint8List.fromList(
+                Uint8List.sublistView(bytes, start, start + count * 8))
+            .buffer);
+    _data.setRange(length, length + count, values);
+    length += count;
+  }
+
+  @override
+  void trim() {
+    if (_data.length > length + (length >> 3)) _data = _data.sublist(0, length);
+  }
 }
 
 final class _FloatSink extends _ColumnSink {
@@ -247,9 +329,29 @@ final class _FloatSink extends _ColumnSink {
   }
 
   @override
-  Series<Object?> _build(int start, int end, Bitset? nulls) =>
-      FloatSeries(column.name, FloatTensor.wrap(_data.sublist(start, end)),
-          nulls: nulls);
+  Series<Object?> _build(int start, int end, Bitset? nulls) => FloatSeries(
+      column.name, FloatTensor.wrap(Float32List.sublistView(_data, start, end)),
+      nulls: nulls);
+
+  @override
+  void _copy(Uint8List bytes, int start, int count) {
+    if (length + count > _data.length) {
+      _data = Float32List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final values = (bytes.offsetInBytes + start) % 4 == 0
+        ? bytes.buffer.asFloat32List(bytes.offsetInBytes + start, count)
+        : Float32List.view(Uint8List.fromList(
+                Uint8List.sublistView(bytes, start, start + count * 4))
+            .buffer);
+    _data.setRange(length, length + count, values);
+    length += count;
+  }
+
+  @override
+  void trim() {
+    if (_data.length > length + (length >> 3)) _data = _data.sublist(0, length);
+  }
 }
 
 final class _DoubleSink extends _ColumnSink {
@@ -299,9 +401,30 @@ final class _DoubleSink extends _ColumnSink {
   }
 
   @override
-  Series<Object?> _build(int start, int end, Bitset? nulls) =>
-      DoubleSeries(column.name, DoubleTensor.wrap(_data.sublist(start, end)),
-          nulls: nulls);
+  Series<Object?> _build(int start, int end, Bitset? nulls) => DoubleSeries(
+      column.name,
+      DoubleTensor.wrap(Float64List.sublistView(_data, start, end)),
+      nulls: nulls);
+
+  @override
+  void _copy(Uint8List bytes, int start, int count) {
+    if (length + count > _data.length) {
+      _data = Float64List(_ColumnSink._next(_data.length, length + count))
+        ..setRange(0, length, _data);
+    }
+    final values = (bytes.offsetInBytes + start) % 8 == 0
+        ? bytes.buffer.asFloat64List(bytes.offsetInBytes + start, count)
+        : Float64List.view(Uint8List.fromList(
+                Uint8List.sublistView(bytes, start, start + count * 8))
+            .buffer);
+    _data.setRange(length, length + count, values);
+    length += count;
+  }
+
+  @override
+  void trim() {
+    if (_data.length > length + (length >> 3)) _data = _data.sublist(0, length);
+  }
 }
 
 final class _FlagSink extends _ColumnSink {
@@ -323,6 +446,23 @@ final class _FlagSink extends _ColumnSink {
 
   @override
   void _addPlaceholder() => add(false);
+
+  /// Adds [count] rows of Arrow flags: one bit each at `bytes[start]`,
+  /// with missing rows marked by the validity bitmap at [validity], or
+  /// none when it is negative.
+  @pragma('vm:unsafe:no-bounds-checks')
+  void copyBits(Uint8List bytes, int start, int count, int validity) {
+    if (validity >= 0) _markValidity(bytes, validity, count);
+    if (length + count > _data.length) {
+      _data = _ColumnSink._grown(
+          _data, _ColumnSink._next(_data.length, length + count));
+    }
+    final data = _data;
+    for (var i = 0; i < count; i++) {
+      data[length + i] = (bytes[start + (i >> 3)] >> (i & 7)) & 1;
+    }
+    length += count;
+  }
 
   /// Adds [count] rows, each true where its value is not 0, as for
   /// [_LongSink.addWholes].
@@ -443,6 +583,81 @@ final class _TextSink extends _ColumnSink {
     length += count;
   }
 
+  /// Adds [count] rows of Arrow text: their 32-bit offsets at
+  /// `bytes[offsetsAt]`, into the bytes at `bytes[dataAt]`, with missing
+  /// rows marked by the validity bitmap at [validity], or none when it is
+  /// negative.
+  @pragma('vm:unsafe:no-bounds-checks')
+  void copyText(
+      Uint8List bytes, int offsetsAt, int dataAt, int count, int validity) {
+    if (validity >= 0) _markValidity(bytes, validity, count);
+    final view = ByteData.sublistView(bytes);
+    final first = view.getInt32(offsetsAt, Endian.little);
+    final last = view.getInt32(offsetsAt + count * 4, Endian.little);
+    if (length + count > _ends.length) {
+      _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
+        ..setRange(0, length, _ends);
+    }
+    if (_used + last - first > _bytes.length) {
+      _bytes = _ColumnSink._grown(
+          _bytes, _ColumnSink._next(_bytes.length, _used + last - first));
+    }
+    _bytes.setRange(_used, _used + last - first, bytes, dataAt + first);
+    final shift = _used - first;
+    final ends = _ends;
+    for (var i = 0; i < count; i++) {
+      ends[length + i] =
+          view.getInt32(offsetsAt + (i + 1) * 4, Endian.little) + shift;
+    }
+    _used += last - first;
+    length += count;
+  }
+
+  /// Adds [count] rows of Arrow text views: 16 bytes each at
+  /// `bytes[viewsAt]`, texts of up to 12 bytes inline and longer ones in
+  /// the data buffers starting at [buffers]; missing rows are marked by
+  /// the validity bitmap at [validity], or none when it is negative.
+  @pragma('vm:unsafe:no-bounds-checks')
+  void copyViews(Uint8List bytes, int viewsAt, List<int> buffers, int count,
+      int validity) {
+    if (validity >= 0) _markValidity(bytes, validity, count);
+    // views are 16-byte aligned: read them as whole numbers
+    final views = (bytes.offsetInBytes + viewsAt) % 4 == 0
+        ? bytes.buffer.asInt32List(bytes.offsetInBytes + viewsAt, count * 4)
+        : Int32List.view(Uint8List.fromList(
+                Uint8List.sublistView(bytes, viewsAt, viewsAt + count * 16))
+            .buffer);
+    var total = 0;
+    for (var i = 0; i < count; i++) {
+      total += views[i * 4];
+    }
+    if (length + count > _ends.length) {
+      _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
+        ..setRange(0, length, _ends);
+    }
+    if (_used + total > _bytes.length) {
+      _bytes = _ColumnSink._grown(
+          _bytes, _ColumnSink._next(_bytes.length, _used + total));
+    }
+    final out = _bytes;
+    final ends = _ends;
+    final start = length;
+    var used = _used;
+    for (var i = 0; i < count; i++) {
+      final size = views[i * 4];
+      final from = size > 12
+          ? buffers[views[i * 4 + 2]] + views[i * 4 + 3]
+          : viewsAt + i * 16 + 4;
+      final stop = from + size;
+      for (var b = from; b < stop; b++) {
+        out[used++] = bytes[b];
+      }
+      ends[start + i] = used;
+    }
+    _used = used;
+    length += count;
+  }
+
   /// Adds [text].
   void addString(String text) {
     final bytes = utf8.encode(text);
@@ -494,6 +709,9 @@ DataFrame _frameOfSinks(
       throw StateError('Column ${sink.column.name} read ${sink.length} '
           'values, not $rows');
     }
+  }
+  for (final sink in sinks) {
+    sink.trim();
   }
   for (var start = 0; start < rows; start += chunkSize) {
     final end = start + chunkSize < rows ? start + chunkSize : rows;

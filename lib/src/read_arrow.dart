@@ -534,6 +534,45 @@ final class _Batch {
       return;
     }
 
+    // stored as the column stores them: copy whole buffers
+    final bits = field.type == _arrowInt ? flat.int32Of(t, 0, 0) : 0;
+    final signed = field.type == _arrowInt && flat.boolOf(t, 1, false);
+    final validityAt = nullCount > 0 && validityLength > 0 ? validity : -1;
+    final direct = switch ((field.type, sink)) {
+      (_arrowInt, _IntSink()) => bits == 32 && signed,
+      (_arrowInt, _LongSink()) => bits == 64 && signed,
+      (_arrowFloat, _FloatSink()) => flat.int16Of(t, 0, 0) == 1,
+      (_arrowFloat, _DoubleSink()) => flat.int16Of(t, 0, 0) == 2,
+      (_arrowDate, _IntSink()) => flat.int16Of(t, 0, 1) == 0,
+      (_arrowTimestamp, _LongSink()) => flat.int16Of(t, 0, 0) == 2,
+      (_arrowDuration, _LongSink()) => flat.int16Of(t, 0, 1) == 2,
+      _ => false,
+    };
+    if (direct) {
+      final (data, _) = _buffer();
+      sink.copyStored(reader.bytes, data, count, validityAt);
+      return;
+    }
+    if (field.type == _arrowBool && sink is _FlagSink) {
+      final (data, _) = _buffer();
+      sink.copyBits(reader.bytes, data, count, validityAt);
+      return;
+    }
+    if (field.type == _arrowUtf8View && sink is _TextSink) {
+      final (views, _) = _buffer();
+      final buffers = [
+        for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
+      ];
+      sink.copyViews(reader.bytes, views, buffers, count, validityAt);
+      return;
+    }
+    if (field.type == _arrowUtf8 && sink is _TextSink) {
+      final (offsets, _) = _buffer();
+      final (data, _) = _buffer();
+      sink.copyText(reader.bytes, offsets, data, count, validityAt);
+      return;
+    }
+
     switch (field.type) {
       case _arrowInt:
         final (data, _) = _buffer();
