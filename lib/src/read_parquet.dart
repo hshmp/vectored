@@ -54,7 +54,8 @@ DataFrame _readParquet(
   if (workers != null &&
       !workers.isClosed &&
       groups.isNotEmpty &&
-      bytes.length >= poolReadThreshold) {
+      bytes.length >= poolReadThreshold &&
+      _worthPooling(groups)) {
     final parts = _readParquetPooled(bytes, fields, plan, groups, workers);
     if (parts != null) {
       return _frameOfParts(parts,
@@ -80,6 +81,18 @@ DataFrame _readParquet(
   }
   return _frameOfSinks(sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
+}
+
+/// Whether decoding [groups] on a pool repays its cost. Decoding
+/// allocates, and workers share one heap that pauses them all to collect,
+/// so only the heavy decompression of Zstandard and GZIP outweighs it.
+bool _worthPooling(List<Map<int, Object?>> groups) {
+  for (final chunk in groups.first[1] as List<Object?>) {
+    final meta = (chunk as Map<int, Object?>)[3] as Map<int, Object?>?;
+    final codec = meta?[4] as int? ?? 0;
+    if (codec == 2 || codec == 6) return true;
+  }
+  return false;
 }
 
 /// Every column of every row group decoded on [pool], one job each: per
