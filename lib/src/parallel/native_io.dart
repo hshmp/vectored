@@ -98,6 +98,20 @@ Uint8List ownedUint8(int length, {bool zeroed = true}) {
   return list;
 }
 
+/// [bytes] of native memory nothing frees yet, for a worker to fill and
+/// another isolate to take over with [adoptBytes]; its address.
+int allocateRaw(int bytes) => _allocate(bytes).address;
+
+/// The [length] bytes at [address], from [allocateRaw], freed once the
+/// list and every view of it are no longer used.
+Uint8List adoptBytes(int address, int length) {
+  final pointer = Pointer<Uint8>.fromAddress(address);
+  final list = pointer.asTypedList(length < 1 ? 1 : length,
+      finalizer: _freePointer.cast(), token: pointer.cast());
+  _addresses[list] = address;
+  return length < 1 ? Uint8List.sublistView(list, 0, 0) : list;
+}
+
 /// Records that [view], a view into a list this library owns, starts at
 /// [address], so [addressOf] finds it; the view keeps that list alive.
 void markAddress(TypedData view, int address) => _addresses[view] = address;

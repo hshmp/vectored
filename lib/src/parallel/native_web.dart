@@ -25,6 +25,8 @@ Float32List viewFloat32(int address, int length) => _unsupported();
 Float64List viewFloat64(int address, int length) => _unsupported();
 Uint32List viewUint32(int address, int length) => _unsupported();
 Uint8List viewUint8(int address, int length) => _unsupported();
+int allocateRaw(int bytes) => _unsupported();
+Uint8List adoptBytes(int address, int length) => _unsupported();
 
 void gather32(int source, int target, Int32List rows, int count) =>
     _unsupported();

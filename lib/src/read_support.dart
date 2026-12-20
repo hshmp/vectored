@@ -694,33 +694,117 @@ final class _TextSink extends _ColumnSink {
   }
 }
 
+/// Values a sink holds per row in a slot of [_exportedSink] numbers.
+const int _exportSlots = 6;
+
+/// Copies [sink]'s values into native memory nothing frees yet, and
+/// writes where they are into `table[at, at + _exportSlots)`: rows, the
+/// values and their byte length, the missing marks, and for text the
+/// byte count and row ends. For workers handing columns back.
+void _exportSink(_ColumnSink sink, Int64List table, int at) {
+  int copy(TypedData data, int bytes) {
+    final address = native.allocateRaw(bytes);
+    native
+        .viewUint8(address, bytes)
+        .setRange(0, bytes, data.buffer.asUint8List(data.offsetInBytes, bytes));
+    return address;
+  }
+
+  final rows = sink.length;
+  table[at] = rows;
+  final missing = sink._missing;
+  table[at + 3] = missing == null
+      ? 0
+      : copy(missing, missing.length < rows ? missing.length : rows);
+  table[at + 4] =
+      missing == null ? 0 : (missing.length < rows ? missing.length : rows);
+  switch (sink) {
+    case _IntSink(:final _data):
+      table[at + 1] = copy(_data, rows * 4);
+    case _LongSink(:final _data):
+      table[at + 1] = copy(_data, rows * 8);
+    case _FloatSink(:final _data):
+      table[at + 1] = copy(_data, rows * 4);
+    case _DoubleSink(:final _data):
+      table[at + 1] = copy(_data, rows * 8);
+    case _FlagSink(:final _data):
+      table[at + 1] = copy(_data, rows);
+    case _TextSink(:final _bytes, :final _used, :final _ends):
+      table[at + 1] = copy(_bytes, _used);
+      table[at + 2] = _used;
+      table[at + 5] = copy(_ends, rows * 4);
+  }
+}
+
+/// A sink for [column] holding the values a worker exported at
+/// `table[at]`, which it now owns.
+_ColumnSink _adoptSink(Column<Object?> column, Int64List table, int at) {
+  final sink = _ColumnSink.of(column);
+  final rows = table[at];
+  Uint8List bytes(int address, int length) =>
+      native.adoptBytes(address, length);
+  if (table[at + 3] != 0) {
+    sink._missing = bytes(table[at + 3], table[at + 4]);
+  }
+  switch (sink) {
+    case _IntSink():
+      sink._data = bytes(table[at + 1], rows * 4).buffer.asInt32List(0, rows);
+    case _LongSink():
+      sink._data = bytes(table[at + 1], rows * 8).buffer.asInt64List(0, rows);
+    case _FloatSink():
+      sink._data = bytes(table[at + 1], rows * 4).buffer.asFloat32List(0, rows);
+    case _DoubleSink():
+      sink._data = bytes(table[at + 1], rows * 8).buffer.asFloat64List(0, rows);
+    case _FlagSink():
+      sink._data = bytes(table[at + 1], rows);
+    case _TextSink():
+      sink._used = table[at + 2];
+      sink._bytes = bytes(table[at + 1], sink._used);
+      sink._ends = bytes(table[at + 5], rows * 4).buffer.asInt32List(0, rows);
+  }
+  sink.length = rows;
+  return sink;
+}
+
+/// A frame of [parts], each one list of sinks per column in the same
+/// order, read one after another; each part's rows make their own chunks.
+DataFrame _frameOfParts(
+  List<List<_ColumnSink>> parts, {
+  required int chunkSize,
+  Iterable<Column<num?>>? tracked,
+  WorkerPool? workers,
+}) {
+  final first = parts.first;
+  final frame = DataFrame([for (final sink in first) sink.column],
+      chunkSize: chunkSize, tracked: tracked, workers: workers);
+  for (final sinks in parts) {
+    final rows = sinks.first.length;
+    for (final sink in sinks) {
+      if (sink.length != rows) {
+        throw StateError('Column ${sink.column.name} read ${sink.length} '
+            'values, not $rows');
+      }
+      sink.trim();
+    }
+    for (var start = 0; start < rows; start += chunkSize) {
+      final end = start + chunkSize < rows ? start + chunkSize : rows;
+      frame._appendChunk({
+        for (final sink in sinks) sink.column.name: sink.build(start, end),
+      });
+    }
+  }
+  return frame;
+}
+
 /// A frame holding the values gathered in [sinks], cut into chunks.
 DataFrame _frameOfSinks(
   List<_ColumnSink> sinks, {
   required int chunkSize,
   Iterable<Column<num?>>? tracked,
   WorkerPool? workers,
-}) {
-  final frame = DataFrame([for (final sink in sinks) sink.column],
-      chunkSize: chunkSize, tracked: tracked, workers: workers);
-  final rows = sinks.first.length;
-  for (final sink in sinks) {
-    if (sink.length != rows) {
-      throw StateError('Column ${sink.column.name} read ${sink.length} '
-          'values, not $rows');
-    }
-  }
-  for (final sink in sinks) {
-    sink.trim();
-  }
-  for (var start = 0; start < rows; start += chunkSize) {
-    final end = start + chunkSize < rows ? start + chunkSize : rows;
-    frame._appendChunk({
-      for (final sink in sinks) sink.column.name: sink.build(start, end),
-    });
-  }
-  return frame;
-}
+}) =>
+    _frameOfParts([sinks],
+        chunkSize: chunkSize, tracked: tracked, workers: workers);
 
 extension on DataFrame {
   /// Adds a chunk of complete [series], keeping running totals current.

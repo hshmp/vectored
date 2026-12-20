@@ -86,9 +86,39 @@ DataFrame _readCsv(
   final needed = targets.lastIndexWhere((c) => c >= 0) + 1;
   final wanted = Int32List.fromList(targets.sublist(0, needed));
 
-  // one record per turn, each field stored as soon as it is found
-  var at = pos;
-  while (at < length) {
+  final input = workers == null || workers.isClosed || length - pos < 1 << 22
+      ? null
+      : _readCsvPooled(bytes, pos, sep, stops, columns,
+          [for (final m in missing) utf8.encode(m)], wanted, needed, workers);
+  if (input != null) {
+    return _frameOfParts(input,
+        chunkSize: chunkSize, tracked: tracked, workers: workers);
+  }
+  _parseCsvRecords(
+      bytes, pos, length, sep, stops, parser, wanted, needed, record);
+  return _frameOfSinks(sinks,
+      chunkSize: chunkSize, tracked: tracked, workers: workers);
+}
+
+/// Parses the records that start in `bytes[from, to)` into [parser]'s
+/// sinks, counting them on from [firstRecord]; returns where parsing
+/// stopped, the start of the first record at or past [to], and the last
+/// record's number.
+@pragma('vm:unsafe:no-bounds-checks')
+(int, int) _parseCsvRecords(
+    Uint8List bytes,
+    int from,
+    int to,
+    int sep,
+    Uint8List stops,
+    _CsvValues parser,
+    Int32List wanted,
+    int needed,
+    int firstRecord) {
+  final length = bytes.length;
+  var record = firstRecord;
+  var at = from;
+  while (at < to) {
     record++;
     var field = 0;
     while (true) {
@@ -154,8 +184,124 @@ DataFrame _readCsv(
           'Record $record has $field fields; $needed are needed');
     }
   }
-  return _frameOfSinks(sinks,
-      chunkSize: chunkSize, tracked: tracked, workers: workers);
+  return (at, record);
+}
+
+/// Where the first record at or past [at] starts, when [inQuotes] says
+/// whether [at] is inside a quoted field.
+@pragma('vm:unsafe:no-bounds-checks')
+int _csvRecordStart(Uint8List bytes, int at, bool inQuotes) {
+  var quoted = inQuotes;
+  final length = bytes.length;
+  for (; at < length; at++) {
+    final byte = bytes[at];
+    if (byte == _quoteByte) {
+      quoted = !quoted;
+    } else if (byte == _newlineByte && !quoted) {
+      return at + 1;
+    }
+  }
+  return length;
+}
+
+/// [bytes] parsed on [pool], from [start] on: one list of sinks per
+/// worker, in order; `null` to parse on one core instead, when a worker
+/// fails or the split falls between records wrongly, as stray quotes in
+/// unquoted fields can make it.
+List<List<_ColumnSink>>? _readCsvPooled(
+    Uint8List bytes,
+    int start,
+    int sep,
+    Uint8List stops,
+    List<Column<Object?>> columns,
+    List<Uint8List> missing,
+    Int32List wanted,
+    int needed,
+    WorkerPool pool) {
+  final length = bytes.length;
+  // the workers read the bytes where they are
+  final shared = native.addressOf(bytes) == null
+      ? (native.ownedUint8(length, zeroed: false)..setAll(0, bytes))
+      : bytes;
+  final address = native.addressOf(shared)!;
+  final parts = pool.size;
+  final bounds = [
+    for (var i = 0; i <= parts; i++) start + (length - start) * i ~/ parts,
+  ];
+
+  // quotes in each slice tell whether a slice starts inside quotes
+  final quotes = native.ownedInt64(parts);
+  final quotesAt = native.addressOf(quotes)!;
+  try {
+    pool.runAndWait([
+      for (var i = 0; i < parts; i++)
+        () {
+          final view = native.viewUint8(address, length);
+          var count = 0;
+          for (var at = bounds[i]; at < bounds[i + 1]; at++) {
+            if (view[at] == _quoteByte) count++;
+          }
+          native.viewInt64(quotesAt, parts)[i] = count;
+        },
+    ], keepAlive: [
+      shared,
+      quotes
+    ]);
+  } on StateError {
+    return null;
+  }
+  final inQuotes = <bool>[];
+  var seen = 0;
+  for (var i = 0; i <= parts; i++) {
+    inQuotes.add(seen.isOdd);
+    if (i < parts) seen += quotes[i];
+  }
+
+  // each worker parses the records starting in its slice
+  final slots = 2 + columns.length * _exportSlots;
+  final table = native.ownedInt64(parts * slots);
+  final tableAt = native.addressOf(table)!;
+  try {
+    pool.runAndWait([
+      for (var i = 0; i < parts; i++)
+        () {
+          final view = native.viewUint8(address, length);
+          final from = i == 0
+              ? bounds[0]
+              : _csvRecordStart(view, bounds[i], inQuotes[i]);
+          final to = i == parts - 1
+              ? length
+              : _csvRecordStart(view, bounds[i + 1], inQuotes[i + 1]);
+          final sinks = [for (final column in columns) _ColumnSink.of(column)];
+          final parser = _CsvValues(sinks, missing);
+          final (stop, records) = _parseCsvRecords(
+              view, from, to, sep, stops, parser, wanted, needed, 0);
+          final out = native.viewInt64(tableAt, parts * slots);
+          out[i * slots] = from;
+          out[i * slots + 1] = stop;
+          for (var c = 0; c < sinks.length; c++) {
+            _exportSink(sinks[c], out, i * slots + 2 + c * _exportSlots);
+          }
+        },
+    ], keepAlive: [
+      shared,
+      table
+    ]);
+  } on StateError {
+    return null; // one core says what went wrong, and where
+  }
+  final result = [
+    for (var i = 0; i < parts; i++)
+      [
+        for (var c = 0; c < columns.length; c++)
+          _adoptSink(columns[c], table, i * slots + 2 + c * _exportSlots),
+      ],
+  ];
+  // every slice must start where the one before stopped
+  for (var i = 1; i < parts; i++) {
+    if (table[i * slots] != table[(i - 1) * slots + 1]) return null;
+  }
+  return result;
 }
 
 /// Reads the field at [at]: its bytes `[start, end)`, its flags, where
