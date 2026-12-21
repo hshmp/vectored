@@ -766,3 +766,22 @@ Vector([3, 4]).length;    // 5.0
 Vector([1, 0]).proj(Vector([2, 3])); // Vector([2.0, 0.0])
 ```
 
+Vectors work on SIMD lanes, two numbers at a time, so dot products over
+long vectors run about twice as fast as a plain loop.
+
+Tables and vectors meet both ways. A column becomes one long vector, a row
+across several columns becomes a point, and a vector fills a row.
+
+```dart
+final px = Column.doubles('px');
+final py = Column.doubles('py');
+final plane = DataFrame([px, py]);
+
+plane.add((row) => row.setVector([px, py], Vector([3, 4])));
+plane.add((row) => row.setVector([px, py], Vector([6, 8])));
+
+plane.rowVector([px, py], 1);            // Vector([6.0, 8.0])
+plane.vector(px).dot(plane.vector(py));   // 60.0
+plane.rowVectors([px, py]).last.length;   // 10.0
+```
+

@@ -16,25 +16,40 @@ import 'dart:typed_data';
 /// Vectors never change: every operation gives a new one. Combining two
 /// vectors of different [dimensions] throws. Scale with the number on the
 /// right, `a * 2`, as Dart's numbers cannot multiply a vector.
+///
+/// The numbers are doubles held two to a lane and worked on a lane at a
+/// time with the processor's SIMD instructions.
 final class Vector {
-  final Float64List _values;
+  // the numbers two to a lane, the last lane padded with a zero when the
+  // count is odd; [_values] views the same memory one number at a time
+  final Float64x2List _lanes;
+  final int _dimensions;
 
-  Vector._(this._values);
+  // made on first use: creating a view costs more than a short sum
+  late final Float64List _values = _lanes.buffer.asFloat64List(0, _dimensions);
+
+  Vector._(this._lanes, this._dimensions);
 
   /// A vector of [values].
-  Vector(Iterable<num> values)
-      : _values = Float64List.fromList([for (final v in values) v.toDouble()]);
+  factory Vector(Iterable<num> values) {
+    final list = values is List<num> ? values : values.toList();
+    final out = Vector.zero(list.length);
+    for (var i = 0; i < list.length; i++) {
+      out._values[i] = list[i].toDouble();
+    }
+    return out;
+  }
 
   /// A vector of [dimensions] zeros.
-  Vector.zero(int dimensions) : _values = Float64List(dimensions);
+  Vector.zero(int dimensions)
+      : this._(Float64x2List((dimensions + 1) >> 1), dimensions);
 
   /// A vector of [dimensions] copies of [value].
-  Vector.filled(int dimensions, num value)
-      : _values = Float64List(dimensions)
-          ..fillRange(0, dimensions, value.toDouble());
+  factory Vector.filled(int dimensions, num value) => Vector.zero(dimensions)
+    .._values.fillRange(0, dimensions, value.toDouble());
 
   /// How many numbers the vector holds.
-  int get dimensions => _values.length;
+  int get dimensions => _dimensions;
 
   /// The number at [index].
   double operator [](int index) => _values[index];
@@ -42,60 +57,84 @@ final class Vector {
   /// This vector plus [other], number by number.
   Vector operator +(Vector other) {
     _sameDimensions(other);
-    final out = Float64List(dimensions);
-    for (var i = 0; i < out.length; i++) {
-      out[i] = _values[i] + other._values[i];
+    final a = _lanes, b = other._lanes;
+    final out = Float64x2List(a.length);
+    for (var i = 0; i < a.length; i++) {
+      out[i] = a[i] + b[i];
     }
-    return Vector._(out);
+    return Vector._(out, dimensions);
   }
 
   /// This vector minus [other], number by number.
   Vector operator -(Vector other) {
     _sameDimensions(other);
-    final out = Float64List(dimensions);
-    for (var i = 0; i < out.length; i++) {
-      out[i] = _values[i] - other._values[i];
+    final a = _lanes, b = other._lanes;
+    final out = Float64x2List(a.length);
+    for (var i = 0; i < a.length; i++) {
+      out[i] = a[i] - b[i];
     }
-    return Vector._(out);
+    return Vector._(out, dimensions);
   }
 
   /// This vector pointing the other way.
   Vector operator -() {
-    final out = Float64List(dimensions);
-    for (var i = 0; i < out.length; i++) {
-      out[i] = -_values[i];
+    final a = _lanes;
+    final out = Float64x2List(a.length);
+    for (var i = 0; i < a.length; i++) {
+      out[i] = -a[i];
     }
-    return Vector._(out);
+    return Vector._(out, dimensions);
   }
 
   /// This vector scaled by [factor].
   Vector operator *(num factor) {
-    final f = factor.toDouble();
-    final out = Float64List(dimensions);
-    for (var i = 0; i < out.length; i++) {
-      out[i] = _values[i] * f;
+    final scale = factor.toDouble();
+    final f = Float64x2.splat(scale);
+    final a = _lanes;
+    final out = Float64x2List(a.length);
+    for (var i = 0; i < a.length; i++) {
+      out[i] = a[i] * f;
     }
-    return Vector._(out);
+    // zero padding stays zero unless scaled by infinity or NaN
+    return scale.isFinite ? Vector._(out, dimensions) : _padded(out);
   }
 
   /// This vector divided by [divisor].
   Vector operator /(num divisor) {
-    final d = divisor.toDouble();
-    final out = Float64List(dimensions);
-    for (var i = 0; i < out.length; i++) {
-      out[i] = _values[i] / d;
+    final by = divisor.toDouble();
+    final d = Float64x2.splat(by);
+    final a = _lanes;
+    final out = Float64x2List(a.length);
+    for (var i = 0; i < a.length; i++) {
+      out[i] = a[i] / d;
     }
-    return Vector._(out);
+    // zero padding stays zero unless divided by zero or NaN
+    return by != 0 && !by.isNaN ? Vector._(out, dimensions) : _padded(out);
   }
 
   /// The dot product: the sum of the numbers multiplied pairwise.
   double dot(Vector other) {
     _sameDimensions(other);
-    var total = 0.0;
-    for (var i = 0; i < _values.length; i++) {
-      total += _values[i] * other._values[i];
+    final a = _lanes, b = other._lanes;
+    // two accumulators, so the processor overlaps the additions
+    var even = Float64x2.zero();
+    var odd = Float64x2.zero();
+    var i = 0;
+    for (; i + 1 < a.length; i += 2) {
+      even += a[i] * b[i];
+      odd += a[i + 1] * b[i + 1];
     }
-    return total;
+    if (i < a.length) even += a[i] * b[i];
+    final both = even + odd;
+    return both.x + both.y;
+  }
+
+  // the padding lane back to zero, which scaling by infinity or dividing
+  // by zero would have spoiled
+  Vector _padded(Float64x2List lanes) {
+    final n = dimensions;
+    if (n.isOdd) lanes[lanes.length - 1] = lanes[lanes.length - 1].withY(0);
+    return Vector._(lanes, n);
   }
 
   /// The length of the arrow the vector draws: the square root of its dot

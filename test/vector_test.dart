@@ -52,6 +52,74 @@ void main() {
     });
   });
 
+  group('Vector lanes', () {
+    test('match plain arithmetic at every length', () {
+      final random = Random(8);
+      for (var n = 0; n < 40; n++) {
+        final xs = [for (var i = 0; i < n; i++) random.nextDouble() * 10 - 5];
+        final ys = [for (var i = 0; i < n; i++) random.nextDouble() * 10 - 5];
+        final a = Vector(xs), b = Vector(ys);
+        expect((a + b).toList(), [for (var i = 0; i < n; i++) xs[i] + ys[i]]);
+        expect((a - b).toList(), [for (var i = 0; i < n; i++) xs[i] - ys[i]]);
+        expect((a * 3).toList(), [for (var i = 0; i < n; i++) xs[i] * 3]);
+        expect((a / 7).toList(), [for (var i = 0; i < n; i++) xs[i] / 7]);
+        expect((-a).toList(), [for (var i = 0; i < n; i++) -xs[i]]);
+        var dot = 0.0;
+        for (var i = 0; i < n; i++) {
+          dot += xs[i] * ys[i];
+        }
+        expect(a.dot(b), closeTo(dot, 1e-9));
+        expect(a.dimensions, n);
+      }
+    });
+
+    test('the padding of an odd length never leaks', () {
+      // 0 × ∞ and 0 / 0 are NaN: in the padding they would make every
+      // length NaN instead of infinite
+      final odd = Vector([1, 2, 3]);
+      expect((odd * double.infinity).length, double.infinity);
+      expect((odd / 0).length, double.infinity);
+      expect((odd * double.infinity).toList(), everyElement(double.infinity));
+      expect((odd * double.nan).dimensions, 3);
+      expect(odd / 0 == odd / 0, isTrue);
+    });
+  });
+
+  group('vectors from tables', () {
+    final x = Column.doubles('x');
+    final y = Column.doubles('y');
+    final weight = Column.ints('weight').nullable;
+
+    test('a column, a row and every row as vectors', () {
+      final frame = DataFrame.of([
+        x.of([1, 2, 3]),
+        y.of([4, 5, 6]),
+        weight.of([1, null, 3]),
+      ]);
+      expect(frame.vector(x), Vector([1, 2, 3]));
+      expect(frame.vector(x * 2).dot(frame.vector(y)), 64.0);
+      expect(frame.rowVector([x, y], 1), Vector([2, 5]));
+      expect(frame.rowVectors([x, y]), [
+        Vector([1, 4]),
+        Vector([2, 5]),
+        Vector([3, 6]),
+      ]);
+      expect(() => frame.vector(weight), throwsArgumentError);
+      expect(frame.vector(weight.orElse(0)), Vector([1, 0, 3]));
+      frame.deleteRow(0);
+      expect(frame.vector(x), Vector([2, 3]));
+      expect(frame.rowVector([x, y], 0), Vector([2, 5]));
+    });
+
+    test('rows set from vectors', () {
+      final frame = DataFrame([x, y]);
+      frame.add((row) => row.setVector([x, y], Vector([7, 8])));
+      expect(frame.rowVector([x, y], 0), Vector([7, 8]));
+      expect(() => frame.add((row) => row.setVector([x, y], Vector([1]))),
+          throwsArgumentError);
+    });
+  });
+
   group('RunningTop and RunningBottom', () {
     test('match sorting the whole stream', () {
       final random = Random(2);

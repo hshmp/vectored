@@ -80,6 +80,7 @@ export 'src/simd_ops.dart';
 export 'src/running_quantile.dart' show RunningMedian, RunningQuantile;
 export 'src/running_top.dart';
 export 'src/vector.dart';
+export 'src/vector_frame.dart';
 export 'src/sliding_window.dart';
 export 'src/console_table.dart';
 
