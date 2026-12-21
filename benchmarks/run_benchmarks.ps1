@@ -35,7 +35,7 @@ try {
   Push-Location $repoRoot
   try {
     Write-Host "Compiling Dart AOT benchmark..."
-    & dart compile exe bin/benchmark.dart -o $exePath
+    & dart compile exe benchmarks/benchmark.dart -o $exePath
     if ($LASTEXITCODE -ne 0) {
       throw "Dart AOT compilation failed with exit code $LASTEXITCODE."
     }

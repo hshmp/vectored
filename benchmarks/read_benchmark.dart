@@ -1,7 +1,7 @@
 // Times every reader on the files benchmarks/read_data.py writes:
 //
 //   python benchmarks/read_data.py <folder>
-//   dart compile exe bin/read_benchmark.dart -o read.exe
+//   dart compile exe benchmarks/read_benchmark.dart -o read.exe
 //   read.exe <folder>
 import 'dart:io';
 import 'dart:typed_data';

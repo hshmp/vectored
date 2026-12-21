@@ -28,7 +28,7 @@ try {
   Push-Location $repoRoot
   try {
     Write-Host "Compiling Vectored..."
-    & dart compile exe bin/frontier_benchmark.dart -o $exePath | Out-Null
+    & dart compile exe benchmarks/frontier_benchmark.dart -o $exePath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Dart compilation failed." }
     foreach ($cores in @("1", "all")) {
       Write-Host "Running Vectored ($cores)..."

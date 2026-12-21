@@ -1,14 +1,20 @@
 name: vectored
-description: A sample command-line application.
+description: >-
+  The mutable data frame library for Dart and Flutter. Typed columns, edits
+  in place, totals, indexes and groups that stay current, and Parquet,
+  Arrow, CSV, JSON and crash-safe .vctr files.
 version: 1.0.0
-# repository: https://github.com/my_org/my_repo
+repository: https://github.com/hshmp/vectored
+issue_tracker: https://github.com/hshmp/vectored/issues
+topics:
+  - dataframe
+  - data
+  - parquet
+  - arrow
+  - streaming
 
 environment:
   sdk: ^3.6.0
-
-# Add regular dependencies here.
-dependencies:
-  # path: ^1.8.0
 
 dev_dependencies:
   lints: ^5.0.0

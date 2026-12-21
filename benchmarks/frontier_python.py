@@ -1,5 +1,5 @@
 """Joins, set logic, grouping and live workloads on 1M rows for Pandas,
-Polars and DuckDB, matching bin/frontier_benchmark.dart row for row.
+Polars and DuckDB, matching benchmarks/frontier_benchmark.dart row for row.
 
 Usage: python frontier_python.py pandas|polars|duckdb [cores-label]
 Prints `library|operation|ms` lines. Polars and DuckDB use every core

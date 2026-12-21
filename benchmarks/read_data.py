@@ -1,4 +1,4 @@
-"""Writes the 1M-row files bin/read_benchmark.dart reads, and times Polars
+"""Writes the 1M-row files benchmarks/read_benchmark.dart reads, and times Polars
 reading them. Run with the folder to write into:
 
     python benchmarks/read_data.py <folder>
