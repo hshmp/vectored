@@ -27,6 +27,7 @@ final class GroupBy {
   final DataFrame _frame;
   final List<Expr<Object?>> _keys;
 
+  /// Meant for use inside Vectored; it may change between versions.
   GroupBy.internal(this._frame, this._keys);
 
   /// Returns one row per group: the key columns, then one column per agg.

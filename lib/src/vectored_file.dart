@@ -1115,7 +1115,7 @@ final class VectoredWriter {
   /// their totals are written with every block.
   factory VectoredWriter.create(String path, List<Column<Object?>> columns,
       {Iterable<Column<num?>>? tracked, int chunkSize = 1024}) {
-    DataFrame.validateChunkSize(chunkSize);
+    validateChunkSize(chunkSize);
     final schema = Schema.internal(columns);
     final names = tracked == null
         ? {

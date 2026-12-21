@@ -42,6 +42,7 @@ final class RangeTotals<T> {
   int _layout = -1;
   bool _closed = false;
 
+  /// Meant for use inside Vectored; it may change between versions.
   RangeTotals.internal(this._frame, this._agg) : _monoids = _monoidsIn(_agg);
 
   static List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoidsIn(
@@ -187,6 +188,8 @@ final class RangeTotals<T> {
   bool get _warm => _trees != null && _layout == _frame.layout;
 
   /// Notes a chunk the frame just added at the end.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void onChunkAdded(FrameSegment chunk) {
     if (!_warm) return;
     for (var m = 0; m < _monoids.length; m++) {
@@ -196,6 +199,8 @@ final class RangeTotals<T> {
   }
 
   /// Notes that a row of [chunk] was deleted or edited.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void onChunkChanged(FrameSegment chunk) {
     if (!_warm) return;
     final position = _frame.chunkPosition(chunk.id);
@@ -205,6 +210,7 @@ final class RangeTotals<T> {
     }
   }
 
+  /// Meant for use inside Vectored; it may change between versions.
   bool uses(String column) =>
       _agg.parts.any((part) => part.source?.uses(column) ?? false);
 }

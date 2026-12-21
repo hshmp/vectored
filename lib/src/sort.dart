@@ -33,6 +33,7 @@ final class SortKey {
   /// Whether rows without a value come before the others.
   final bool placesNullsFirst;
 
+  /// Meant for use inside Vectored; it may change between versions.
   const SortKey.internal(this.source, this.descending, this.placesNullsFirst);
 
   /// The same key, with rows that hold no value placed first.

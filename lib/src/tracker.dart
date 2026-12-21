@@ -217,7 +217,7 @@ Object? foldSeries(Monoid<Object?, Object?, Object?> monoid,
         return series.length - series.nullCount;
       // nulls hold a zero placeholder, so typed sums skip nothing
       case Kernel.sum when series is IntSeries || series is LongSeries:
-        return DataFrame.typedSum(series);
+        return typedSum(series);
       case Kernel.sum:
         switch (series) {
           case FloatSeries(:final tensor):

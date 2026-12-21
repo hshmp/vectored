@@ -370,10 +370,10 @@ extension FrameJoins on DataFrame {
                 gatherer.build(slice(leftSource), slice(leftRow)),
             },
         }),
-        DataFrame.newSegmentId(),
+        newSegmentId(),
       ));
     }
-    final frame = DataFrame.internal(schema, chunkSize, chunks, {}, {}, true)
+    final frame = buildFrame(schema, chunkSize, chunks, {}, {}, true)
       ..workers = workers;
     for (final column in schema) {
       if (column.kind.isNumeric) frame.trackDefaults(column);

@@ -88,9 +88,11 @@ final class ColumnData<T> {
 /// print(frame.schema); // {age: int, name: String, email: String?}
 /// ```
 final class Schema extends IterableBase<Column<Object?>> {
+  /// Meant for use inside Vectored; it may change between versions.
   final List<Column<Object?>> columns;
   final Map<String, int> _indexByName;
 
+  /// Meant for use inside Vectored; it may change between versions.
   Schema.internal(List<Column<Object?>> columns)
       : columns = List.unmodifiable(columns),
         _indexByName = {
@@ -120,6 +122,8 @@ final class Schema extends IterableBase<Column<Object?>> {
   }
 
   /// Returns the position of [column], checking its type matches.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   int indexOf(Column<Object?> column) {
     final index = _indexByName[column.name];
     if (index == null) {
@@ -134,6 +138,8 @@ final class Schema extends IterableBase<Column<Object?>> {
   }
 
   /// Whether [other] holds the same columns, in any order.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   bool sameColumns(Schema other) =>
       length == other.length && other.columns.every(columns.contains);
 
@@ -147,12 +153,18 @@ final class Schema extends IterableBase<Column<Object?>> {
 /// Columns left unset must be nullable; they are stored as `null`.
 final class RowBuilder {
   final DataFrame _frame;
+
+  /// Meant for use inside Vectored; it may change between versions.
   final List<int> stamps;
+
+  /// Meant for use inside Vectored; it may change between versions.
   int generation = 0;
 
   // set while editing a row: values gathered by column position
+  /// Meant for use inside Vectored; it may change between versions.
   Map<int, Object?>? edits;
 
+  /// Meant for use inside Vectored; it may change between versions.
   RowBuilder.internal(this._frame)
       : stamps = List.filled(_frame.schema.length, -1);
 

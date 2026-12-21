@@ -47,6 +47,7 @@ final class SortedIndex<T> {
   // ties are put in row order explicitly
   bool _edited = false;
 
+  /// Meant for use inside Vectored; it may change between versions.
   SortedIndex.internal(this._frame, this.source);
 
   /// Every indexed row in order, smallest first unless [descending].
@@ -200,6 +201,8 @@ final class SortedIndex<T> {
   }
 
   /// Notes a chunk the frame just added.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void onChunkAdded(FrameSegment chunk) {
     if (_layout != _frame.layout) return;
     _tail.addChunk(chunk, source, null);
@@ -209,6 +212,8 @@ final class SortedIndex<T> {
 
   /// Retires the entry for [row] of [chunk] before its value is edited,
   /// while the old value can still be read.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void beforeEdit(FrameSegment chunk, int row) {
     if (_layout != _frame.layout) return;
     _edited = true;
@@ -269,6 +274,8 @@ final class SortedIndex<T> {
   }
 
   /// Adds the entry for [row] of [chunk] after its value was edited.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void afterEdit(FrameSegment chunk, int row) {
     if (_layout != _frame.layout) return;
     final value = source.valueAt(chunk, row);
@@ -426,7 +433,7 @@ final class SortedIndex<T> {
   }
 
   DataFrameView _view(List<RowPointer> rows) =>
-      DataFrameView.internal(_frame, _frame.schema, rows);
+      buildView(_frame, _frame.schema, rows);
 }
 
 /// Index entries in parallel arrays: sort key, segment id and row.

@@ -47,15 +47,23 @@ sealed class Expr<T> implements Trackable {
 
   /// How the values are stored when computed: a column's own kind, or
   /// [ColumnKind.longs] and [ColumnKind.doubles] for arithmetic.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   ColumnKind get resultKind;
 
   /// Whether a row can lack a value.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   bool get resultNullable;
 
   /// The columns this expression reads.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   Iterable<Column<Object?>> get columns;
 
   /// Throws when [schema] lacks a column this expression reads.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void validate(Schema schema) {
     for (final column in this.columns) {
       schema.indexOf(column);
@@ -63,11 +71,16 @@ sealed class Expr<T> implements Trackable {
   }
 
   /// The values for every stored row of [chunk], deleted rows included.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   Series<Object?> series(FrameSegment chunk);
 
   /// The value for one stored row of [chunk].
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   Object? valueAt(FrameSegment chunk, int row);
 
+  /// Meant for use inside Vectored; it may change between versions.
   bool uses(String column) => this.columns.any((c) => c.name == column);
 
   /// A typed handle for this expression's values once stored, such as a
@@ -941,6 +954,7 @@ final class Column<T> extends Expr<T> {
   /// Whether rows may hold no value.
   final bool isNullable;
 
+  /// Meant for use inside Vectored; it may change between versions.
   const Column.internal(this.name, this.kind, this.isNullable);
 
   /// A column of 32-bit whole numbers (about ±2.1 billion).
@@ -1283,15 +1297,19 @@ final class TimeMap<T> extends Expr<T> {
 /// row order, so monoids that care about order are well defined.
 final class Agg<T> implements Trackable {
   // the aggregations this result is computed from
+  /// Meant for use inside Vectored; it may change between versions.
   final List<AggPart> parts;
 
   // turns the parts' results into this result; null for a single part
   final T Function(List<Object?> results)? _formula;
 
+  /// Meant for use inside Vectored; it may change between versions.
   final Column<T>? resultColumn;
 
+  /// Meant for use inside Vectored; it may change between versions.
   Agg.internal(this.parts, this._formula, this.resultColumn);
 
+  /// Meant for use inside Vectored; it may change between versions.
   Agg.single(AggPart part, Column<T> column)
       : this.internal([part], null, column);
 
@@ -1340,12 +1358,16 @@ final class Agg<T> implements Trackable {
   }
 
   /// This result from its parts' [results], in the order of [parts].
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   T finish(List<Object?> results) {
     final formula = _formula;
     return formula == null ? results[0] as T : formula(results);
   }
 
   /// One result per group, given each part's per-group [results].
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   List<Object?> perGroup(Map<AggPart, List<Object?>> results, int groups) {
     if (_formula == null) return results[this.parts.single]!;
     final columns = [for (final part in this.parts) results[part]!];
@@ -1355,6 +1377,7 @@ final class Agg<T> implements Trackable {
     ];
   }
 
+  /// Meant for use inside Vectored; it may change between versions.
   String get label => resultColumn?.name ?? 'agg';
 
   @override

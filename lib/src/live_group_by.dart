@@ -56,6 +56,7 @@ final class LiveGroupBy {
   int _layout = -1;
   bool _closed = false;
 
+  /// Meant for use inside Vectored; it may change between versions.
   LiveGroupBy.internal(this._frame, this._keys, this._aggs)
       : _parts = AggPart.distinct(_aggs) {
     _rebuild();
@@ -128,6 +129,8 @@ final class LiveGroupBy {
   }
 
   /// Notes a chunk the frame just added.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void onChunkAdded(FrameSegment chunk) {
     // after a compaction the next read rebuilds everything
     if (_layout != _frame.layout) return;
@@ -155,6 +158,8 @@ final class LiveGroupBy {
   }
 
   /// Notes that [row] of [chunk] was just deleted.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void onRowDeleted(FrameSegment chunk, int row) {
     if (_layout != _frame.layout) return;
     final ids = _ids[chunk.id]!;
@@ -170,6 +175,8 @@ final class LiveGroupBy {
 
   /// Notes that [row] of [chunk] is live again after an edit, with values
   /// that may belong to another group; [onRowDeleted] took it out first.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void onRowAdded(FrameSegment chunk, int row) {
     if (_layout != _frame.layout) return;
     final ids = _ids[chunk.id]!;
@@ -187,8 +194,11 @@ final class LiveGroupBy {
   }
 
   /// Whether any key or part reads one of [columns].
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   bool usesAny(Iterable<String> columns) => columns.any(uses);
 
+  /// Meant for use inside Vectored; it may change between versions.
   bool uses(String column) =>
       _keys.any((key) => key.uses(column)) ||
       _parts.any((part) => part.source?.uses(column) ?? false);

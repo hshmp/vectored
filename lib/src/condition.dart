@@ -139,25 +139,37 @@ sealed class Condition {
   Condition operator ~() => _NotCondition(this);
 
   /// Throws when a referenced column is missing from [frame].
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   void validate(Schema schema);
 
   /// The columns this condition reads.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   Iterable<Column<Object?>> get columns;
 
   /// Returns the physical rows of [chunk] selected by this condition.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   Bitset evaluate(FrameSegment chunk);
 
   /// Whether no row of [chunk] can match, known from totals [frame]
   /// already keeps, without reading the chunk; `false` when unsure.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   bool matchesNone(DataFrame frame, FrameSegment chunk) => false;
 
   /// Whether a worker can evaluate this condition on its own, from just
   /// the chunk; not when it reads another table.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   bool get portable => true;
 
   /// This condition as a worker evaluates it: itself when [portable], a
   /// stand-in that reads native memory instead of another table, or
   /// `null` to stay on one core.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
   Condition? get forWorkers => portable ? this : null;
 }
 

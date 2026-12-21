@@ -391,10 +391,10 @@ extension FrameParallelJoins on DataFrame {
         };
         series[name] = retag(column.kind, stored);
       }
-      result.add(FrameSegment(SeriesChunk(series), DataFrame.newSegmentId()));
+      result.add(FrameSegment(SeriesChunk(series), newSegmentId()));
     }
     // the same rows in a new order keep their totals; others count afresh
-    final frame = DataFrame.internal(
+    final frame = buildFrame(
         schema,
         this.chunkSize,
         result,

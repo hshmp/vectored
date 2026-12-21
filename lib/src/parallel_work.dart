@@ -667,7 +667,7 @@ extension FrameParallelCopies on DataFrame {
         }
         series[name] = retag(column.kind, stored);
       }
-      output.add(FrameSegment(SeriesChunk(series), DataFrame.newSegmentId()));
+      output.add(FrameSegment(SeriesChunk(series), newSegmentId()));
     }
     return fromSelectedChunks(output);
   }
