@@ -325,8 +325,23 @@ void main() {
             rest.add(row);
           }
         }
+        // [b]'s rows left over once each copy in [a] has used one up
+        final spareA = <Row, int>{};
+        for (final row in a) {
+          spareA[row] = (spareA[row] ?? 0) + 1;
+        }
+        final extra = <Row>[];
+        for (final row in b) {
+          if ((spareA[row] ?? 0) > 0) {
+            spareA[row] = spareA[row]! - 1;
+          } else {
+            extra.add(row);
+          }
+        }
         expect(rowsOf(left.distinct()), equals(a.toSet().toList()));
-        expect(rowsOf(left.union(right)), equals([...a, ...b]));
+        expect(rowsOf(left.union(right)), equals([...a, ...extra]));
+        expect(rowsOf(left.symmetricDifference(right)),
+            equals([...rest, ...extra]));
         expect(rowsOf(left.intersection(right)), equals(shared));
         expect(rowsOf(left.difference(right)), equals(rest));
         expect(rowsOf(left.union(right).distinct()),

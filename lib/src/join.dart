@@ -1289,10 +1289,17 @@ extension on DataFrame {
   }
 }
 
-/// Set logic on whole rows, counting copies: rows are equal when every
-/// column is, two missing values count as equal, and a row that appears
-/// three times counts three times. Nothing is deduplicated unless you ask
-/// with [distinct], before or after. Results keep this table's row order.
+/// Set logic on whole rows, counting copies as in a multiset: rows are
+/// equal when every column is, two missing values count as equal, and a
+/// row this table holds `a` times and the other `b` times is kept
+///
+/// - `max(a, b)` times by [union],
+/// - `min(a, b)` times by [intersection],
+/// - `a - min(a, b)` times by [difference],
+/// - `max(a, b) - min(a, b)` times by [symmetricDifference],
+///
+/// while [DataFrame.concat] keeps `a + b`. Nothing is deduplicated unless
+/// you ask with [distinct], before or after.
 extension SetLogic on DataFrame {
   /// The rows with duplicates removed, keeping the first of each.
   ///
@@ -1322,14 +1329,10 @@ extension SetLogic on DataFrame {
     return _gatherPicked(chunkOf, rowOf, encoder.groupCount);
   }
 
-  /// Every row of this table, then every row of [other], copies included.
-  ///
-  /// Both tables must declare the same columns; for unique rows, call
-  /// [distinct] on the result.
-  DataFrame union(DataFrame other) {
-    _checkSameColumns(other);
-    return concat(other);
-  }
+  /// Every row of this table, then the copies of [other]'s rows this
+  /// table lacks: a row here twice and there three times is kept three
+  /// times. Both tables must declare the same columns.
+  DataFrame union(DataFrame other) => concat(other.difference(this));
 
   /// The rows of this table that [other] also has, as many copies of each
   /// as both have: a row here three times and there twice is kept twice,
@@ -1341,4 +1344,9 @@ extension SetLogic on DataFrame {
   /// kept once, its last copy. Together with [intersection], every row of
   /// this table.
   DataFrame difference(DataFrame other) => _comparedRows(other, shared: false);
+
+  /// The rows of either table without a match in the other: this table's
+  /// [difference] with [other], then [other]'s with this one.
+  DataFrame symmetricDifference(DataFrame other) =>
+      difference(other).concat(other.difference(this));
 }

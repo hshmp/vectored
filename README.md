@@ -427,21 +427,23 @@ rather than guessing.
 
 ## Set logic
 
-Tables with the same columns combine row by row: `union`, `intersection`
-and `difference` compare whole rows and count copies, as in SQL's `ALL`
-forms. A row twice in one table and once in the other is shared once.
-Nothing is deduplicated behind your back: call `distinct` before or after,
-optionally by chosen columns, as in `distinct(on: [email])`.
+Tables with the same columns combine as multisets: whole rows are
+compared and copies counted. A row one table holds `a` times and the other
+`b` times is kept `max(a, b)` times by `union`, `min(a, b)` by
+`intersection`, `a - min(a, b)` by `difference` and `max(a, b) - min(a, b)`
+by `symmetricDifference`, while `concat` keeps all `a + b`. Nothing is
+deduplicated behind your back: call `distinct` before or after, optionally
+by chosen columns, as in `distinct(on: [email])`.
 
 ```dart
 final email = Column.strings('email');
 final monday = DataFrame.of([email.of(['ada@x.io', 'bo@x.io', 'ada@x.io'])]);
 final tuesday = DataFrame.of([email.of(['ada@x.io', 'cy@x.io'])]);
 
-monday.union(tuesday).values(email);        // [ada@x.io, bo@x.io, ada@x.io, ada@x.io, cy@x.io]
+monday.union(tuesday).values(email);        // [ada@x.io, bo@x.io, ada@x.io, cy@x.io]
 monday.intersection(tuesday).values(email); // [ada@x.io]
 monday.difference(tuesday).values(email);   // [bo@x.io, ada@x.io]
-monday.union(tuesday).distinct().values(email); // [ada@x.io, bo@x.io, cy@x.io]
+monday.symmetricDifference(tuesday).values(email); // [bo@x.io, ada@x.io, cy@x.io]
 monday.distinct().values(email);            // [ada@x.io, bo@x.io]
 ```
 
