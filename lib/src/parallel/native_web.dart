@@ -1,3 +1,6 @@
+// Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // Stands in for native_io.dart where dart:ffi doesn't exist, such as on
 // the web: there is no native memory, so work stays on one core.
 import 'dart:typed_data';

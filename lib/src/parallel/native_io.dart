@@ -1,3 +1,6 @@
+// Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // Native memory and synchronisation for multi-core work, on platforms with
 // dart:ffi. Everything here is reached through native.dart, which swaps in
 // native_web.dart where dart:ffi doesn't exist.

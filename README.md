@@ -90,6 +90,7 @@ rebuild the table and never wait for a recount.
 - [Medians and quantiles](#medians-and-quantiles)
 - [Top values of a stream](#top-values-of-a-stream)
 - [Vectors](#vectors)
+- [License](#license)
 
 ## Getting started
 
@@ -888,3 +889,19 @@ plane.vector(px).dot(plane.vector(py));   // 60.0
 plane.rowVectors([px, py]).last.length;   // 10.0
 ```
 
+
+## License
+
+Vectored is free software under the
+[GNU Affero General Public License v3](LICENSE). Use it, change it and
+share it, in commercial work too, as long as the program using it is
+released under the AGPL as well, including programs people only reach over
+a network.
+
+For closed-source apps and services, a commercial license is available
+instead: open an issue on
+[GitHub](https://github.com/hshmp/vectored/issues) titled "Commercial
+license" to talk terms.
+
+Contributions are welcome under the terms in
+[CONTRIBUTING.md](CONTRIBUTING.md).

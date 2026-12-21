@@ -1,3 +1,6 @@
+// Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /// The largest [count] values of a stream, kept in a min-heap: the
 /// smallest of those kept sits on top, and a new value only gets in by
 /// pushing it out.

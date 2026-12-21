@@ -1,3 +1,6 @@
+// Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /// A fixed set of worker isolates that tables use to spread work across
 /// CPU cores.
 ///

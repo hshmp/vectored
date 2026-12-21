@@ -1,3 +1,6 @@
+// Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /// A mirror iterative segment tree (MIST): point updates and inclusive
 /// range queries over a sequence of monoid states, in O(log n) each.
 ///
