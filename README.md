@@ -427,23 +427,23 @@ rather than guessing.
 
 ## Set logic
 
-Tables with the same columns work like Dart sets: `union`, `intersection`
-and `difference` compare whole rows, keep each distinct row once and keep
-the order rows first appear. `distinct` removes duplicates, optionally by
-chosen columns, as in `distinct(on: [email])`.
+Tables with the same columns combine row by row: `union`, `intersection`
+and `difference` compare whole rows and count copies, as in SQL's `ALL`
+forms. A row twice in one table and once in the other is shared once.
+Nothing is deduplicated behind your back: call `distinct` before or after,
+optionally by chosen columns, as in `distinct(on: [email])`.
 
 ```dart
 final email = Column.strings('email');
 final monday = DataFrame.of([email.of(['ada@x.io', 'bo@x.io', 'ada@x.io'])]);
-final tuesday = DataFrame.of([email.of(['bo@x.io', 'cy@x.io'])]);
+final tuesday = DataFrame.of([email.of(['ada@x.io', 'cy@x.io'])]);
 
+monday.union(tuesday).values(email);        // [ada@x.io, bo@x.io, ada@x.io, ada@x.io, cy@x.io]
+monday.intersection(tuesday).values(email); // [ada@x.io]
+monday.difference(tuesday).values(email);   // [bo@x.io, ada@x.io]
+monday.union(tuesday).distinct().values(email); // [ada@x.io, bo@x.io, cy@x.io]
 monday.distinct().values(email);            // [ada@x.io, bo@x.io]
-monday.union(tuesday).values(email);        // [ada@x.io, bo@x.io, cy@x.io]
-monday.intersection(tuesday).values(email); // [bo@x.io]
-monday.difference(tuesday).values(email);   // [ada@x.io]
 ```
-
-To stack tables and keep every row, duplicates included, use `concat`.
 
 ## Exact numbers, any size
 

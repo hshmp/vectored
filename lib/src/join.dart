@@ -1246,36 +1246,53 @@ extension on DataFrame {
     }
   }
 
-  /// The distinct rows of this table, first of each, kept when [other]
-  /// has them too if [shared], or when it lacks them if not.
+  /// This table's rows, in order, matched copy for copy against
+  /// [other]'s: a row [other] holds `n` times matches the first `n`
+  /// copies here. Keeps the matched rows if [shared], the rest if not.
   DataFrame _comparedRows(DataFrame other, {required bool shared}) {
     _checkSameColumns(other);
     _flushPending();
     other._flushPending();
     final keys = [..._schema];
     final encoder = _rowEncoder(keys);
-    final (chunkOf, rowOf) = _firstRowsById(this, keys, encoder);
+    // every live row's id, chunk by chunk; -1 for deleted rows
+    final idsOf = [
+      for (final chunk in _chunks)
+        encoder.encodeWith(keys, chunk, _deleted[chunk.id]),
+    ];
     final known = encoder.groupCount;
-    final found = Bitset(known);
+    // how many copies of each row [other] has
+    final copies = Int32List(known);
     for (final chunk in other._chunks) {
       final ids = encoder.encodeWith(keys, chunk, other._deleted[chunk.id]);
       for (final id in ids) {
-        if (id >= 0 && id < known) found.set(id);
+        if (id >= 0 && id < known) copies[id]++;
       }
     }
+    final chunkOf = Int32List(length);
+    final rowOf = Int32List(length);
     var kept = 0;
-    for (var id = 0; id < known; id++) {
-      if (found[id] != shared) continue;
-      chunkOf[kept] = chunkOf[id];
-      rowOf[kept++] = rowOf[id];
+    for (var c = 0; c < idsOf.length; c++) {
+      final ids = idsOf[c];
+      for (var row = 0; row < ids.length; row++) {
+        final id = ids[row];
+        if (id < 0) continue;
+        // each copy here uses up one copy there
+        final matched = copies[id] > 0;
+        if (matched) copies[id]--;
+        if (matched != shared) continue;
+        chunkOf[kept] = c;
+        rowOf[kept++] = row;
+      }
     }
     return _gatherPicked(chunkOf, rowOf, kept);
   }
 }
 
-/// Set logic on whole rows, as in Dart's [Set]: rows are equal when every
-/// column is, two missing values count as equal, and results keep each
-/// distinct row once, in the order it first appears.
+/// Set logic on whole rows, counting copies: rows are equal when every
+/// column is, two missing values count as equal, and a row that appears
+/// three times counts three times. Nothing is deduplicated unless you ask
+/// with [distinct], before or after. Results keep this table's row order.
 extension SetLogic on DataFrame {
   /// The rows with duplicates removed, keeping the first of each.
   ///
@@ -1305,18 +1322,23 @@ extension SetLogic on DataFrame {
     return _gatherPicked(chunkOf, rowOf, encoder.groupCount);
   }
 
-  /// The distinct rows of this table and [other] together.
+  /// Every row of this table, then every row of [other], copies included.
   ///
-  /// Both tables must declare the same columns. To keep every row,
-  /// duplicates included, use [DataFrame.concat].
+  /// Both tables must declare the same columns; for unique rows, call
+  /// [distinct] on the result.
   DataFrame union(DataFrame other) {
     _checkSameColumns(other);
-    return concat(other).distinct();
+    return concat(other);
   }
 
-  /// The distinct rows of this table that are also in [other].
+  /// The rows of this table that [other] also has, as many copies of each
+  /// as both have: a row here three times and there twice is kept twice,
+  /// its first two copies.
   DataFrame intersection(DataFrame other) => _comparedRows(other, shared: true);
 
-  /// The distinct rows of this table that are not in [other].
+  /// The rows of this table left once [other]'s are taken away, one copy
+  /// for each copy [other] has: a row here three times and there twice is
+  /// kept once, its last copy. Together with [intersection], every row of
+  /// this table.
   DataFrame difference(DataFrame other) => _comparedRows(other, shared: false);
 }

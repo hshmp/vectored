@@ -294,7 +294,7 @@ void main() {
       return [for (var i = 0; i < xs.length; i++) (xs[i], ys[i])];
     }
 
-    test('match Dart Set semantics, first-seen order, nulls equal', () {
+    test('count copies, keep row order, nulls equal', () {
       final random = Random(3);
       Row randomRow() => (
             random.nextInt(5) == 0 ? null : random.nextInt(4),
@@ -310,13 +310,27 @@ void main() {
           left.deleteRow(at);
           a.removeAt(at);
         }
-        final inB = b.toSet();
+        // each row of [a], in order, matched against a copy left in [b]
+        final spare = <Row, int>{};
+        for (final row in b) {
+          spare[row] = (spare[row] ?? 0) + 1;
+        }
+        final shared = <Row>[];
+        final rest = <Row>[];
+        for (final row in a) {
+          if ((spare[row] ?? 0) > 0) {
+            spare[row] = spare[row]! - 1;
+            shared.add(row);
+          } else {
+            rest.add(row);
+          }
+        }
         expect(rowsOf(left.distinct()), equals(a.toSet().toList()));
-        expect(rowsOf(left.union(right)), equals({...a, ...b}.toList()));
-        expect(rowsOf(left.intersection(right)),
-            equals(a.toSet().where(inB.contains).toList()));
-        expect(rowsOf(left.difference(right)),
-            equals(a.toSet().where((r) => !inB.contains(r)).toList()));
+        expect(rowsOf(left.union(right)), equals([...a, ...b]));
+        expect(rowsOf(left.intersection(right)), equals(shared));
+        expect(rowsOf(left.difference(right)), equals(rest));
+        expect(rowsOf(left.union(right).distinct()),
+            equals({...a, ...b}.toList()));
         final firstPerY = <String, Row>{};
         for (final row in a) {
           firstPerY.putIfAbsent(row.$2, () => row);
@@ -362,8 +376,10 @@ void main() {
             'longer prefix two',
             'longer prefix one'
           ]));
+      // each distinct row once there: its first copy here matches
       expect(frame.intersection(rows).length, equals(5));
-      expect(frame.difference(rows).length, equals(0));
+      expect(frame.difference(rows).values(note),
+          equals(['prefix-a', 'longer prefix one', '']));
     });
 
     test('large tables keep the first of every whole row, in order', () {
