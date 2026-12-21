@@ -16,7 +16,7 @@ DataFrame _readArrow(
   final reader = _ArrowReader(bytes);
   final fields = reader.schema();
   final plan = _plannedColumns(
-    [for (final field in fields) (field.name, field.column)],
+    [for (final field in fields) (field.name, field.column, field.onRequest)],
     columns,
     'Arrow',
   );
@@ -32,17 +32,22 @@ DataFrame _readArrow(
 
 /// The columns to read from a file whose fields are [fields] by name,
 /// with the column each would make (`null` when it has no Vectored
-/// kind): all of them, or [requested] with each kind checked. Returns
-/// each read field's position with its column.
+/// kind) and the kinds it is read as only when asked, such as decimals
+/// as doubles: all of them, or [requested] with each kind checked.
+/// Returns each read field's position with its column.
 List<(int, Column<Object?>)> _plannedColumns(
-  List<(String, Column<Object?>?)> fields,
+  List<(String, Column<Object?>?, Set<ColumnKind>)> fields,
   List<Column<Object?>>? requested,
   String format,
 ) {
   if (requested == null) {
     final unknown = [
-      for (final (name, column) in fields)
-        if (column == null) name
+      for (final (name, column, onRequest) in fields)
+        if (column == null)
+          onRequest.isEmpty
+              ? name
+              : '$name (list it as '
+                  '${onRequest.map((kind) => 'Column.${kind.name}').join(' or ')})',
     ];
     if (unknown.isNotEmpty) {
       throw FormatException('Vectored has no kind for the $format '
@@ -63,9 +68,12 @@ List<(int, Column<Object?>)> _plannedColumns(
         if (at == null) {
           throw FormatException('The $format data has no column '
               '"${wanted.name}"; it has '
-              '${[for (final (name, _) in fields) name].join(', ')}');
+              '${[for (final (name, _, _) in fields) name].join(', ')}');
         }
         final found = fields[at].$2;
+        if (found == null && fields[at].$3.contains(wanted.kind)) {
+          return (at, wanted);
+        }
         if (found == null || !_widens(found.kind, wanted.kind)) {
           throw FormatException('The $format column "${wanted.name}" holds '
               '${found == null ? 'values Vectored has no kind for' : found.kind.label}, '
@@ -174,6 +182,8 @@ final class _ArrowField {
   // 1 milliseconds, 2 microseconds, 3 nanoseconds
   int unit = 1;
   Column<Object?>? column;
+  // kinds it is read as only when asked, such as decimals as doubles
+  Set<ColumnKind> onRequest = const {};
 
   _ArrowField(this.name, this.nullable, this.type, this.typeTable,
       this.dictionaryId, this.indexWidth, this.children, this.unionMode);
@@ -186,6 +196,7 @@ const int _arrowFloat = 3;
 const int _arrowBinary = 4;
 const int _arrowUtf8 = 5;
 const int _arrowBool = 6;
+const int _arrowDecimal = 7;
 const int _arrowDate = 8;
 const int _arrowTime = 9;
 const int _arrowTimestamp = 10;
@@ -206,8 +217,8 @@ final class _ArrowReader {
   final _Flat flat;
   final bool isFile;
 
-  // per dictionary id: its text values as bytes and offsets
-  final Map<int, (Uint8List, Int64List)> _dictionaries = {};
+  // per dictionary id: its values
+  final Map<int, _ColumnSink> _dictionaries = {};
 
   _ArrowReader(this.bytes)
       : flat = _Flat(bytes),
@@ -318,7 +329,7 @@ final class _ArrowReader {
           _ => null,
         },
       _arrowFloat => switch (flat.int16Of(t, 0, 0)) {
-          1 => Column.floats(field.name),
+          0 || 1 => Column.floats(field.name),
           2 => Column.doubles(field.name),
           _ => null,
         },
@@ -332,8 +343,10 @@ final class _ArrowReader {
       _arrowDuration || _arrowTime => Column.durations(field.name),
       _ => null,
     };
-    if (field.dictionaryId >= 0 && column?.kind != ColumnKind.strings) {
-      column = null; // only text dictionaries are read
+    if (field.type == _arrowDecimal && field.dictionaryId < 0) {
+      // decimals become doubles rounded, or longs when whole: lossy or
+      // refusable, so only when asked
+      field.onRequest = const {ColumnKind.doubles, ColumnKind.longs};
     }
     if (column != null && field.nullable) column = column.nullable;
     return column;
@@ -389,30 +402,17 @@ final class _ArrowReader {
 
     find(fields);
     final field = owner;
-    if (field == null) return;
+    final column = field?.column;
+    if (field == null || column == null) return;
     final batch = _Batch(this, data, body);
-    final sink = _TextSink(Column.strings('dictionary').nullable);
-    // the dictionary holds values of the field's own type
+    // the dictionary holds values of the field's own type; a delta adds
+    // to the values before it
+    final old = isDelta ? _dictionaries[id] : null;
+    final sink = old ?? _ColumnSink.of(column.nullable);
     final valueField = _ArrowField(field.name, true, field.type,
         field.typeTable, -1, 32, field.children, field.unionMode);
     batch.read(valueField, sink);
-    var values =
-        (sink._bytes.sublist(0, sink._used), Int64List(sink.length + 1));
-    for (var i = 0; i < sink.length; i++) {
-      values.$2[i + 1] = sink._ends[i];
-    }
-    final old = isDelta ? _dictionaries[id] : null;
-    if (old != null) {
-      final (oldBytes, oldOffsets) = old;
-      final count = oldOffsets.length - 1;
-      final offsets = Int64List(count + values.$2.length);
-      offsets.setRange(0, count + 1, oldOffsets);
-      for (var i = 1; i < values.$2.length; i++) {
-        offsets[count + i] = oldOffsets[count] + values.$2[i];
-      }
-      values = (Uint8List.fromList([...oldBytes, ...values.$1]), offsets);
-    }
-    _dictionaries[id] = values;
+    _dictionaries[id] = sink;
   }
 
   void _batch(int header, int body, List<_ArrowField> fields,
@@ -589,8 +589,6 @@ final class _Batch {
         throw FormatException('Column ${field.name} uses a dictionary that '
             'never came');
       }
-      final (words, offsets) = dictionary;
-      final text = sink as _TextSink;
       final width = field.indexWidth;
       for (var row = 0; row < count; row++) {
         if (missing(row)) {
@@ -603,7 +601,11 @@ final class _Batch {
           64 => values.i64(indices + row * 8),
           _ => values.u32(indices + row * 4),
         };
-        text.addBytes(words, offsets[index], offsets[index + 1]);
+        if (index < 0 || index >= dictionary.length) {
+          throw FormatException('Column ${field.name} refers to a value its '
+              'dictionary lacks');
+        }
+        sink.addCopy(dictionary, index);
       }
       return;
     }
@@ -674,15 +676,17 @@ final class _Batch {
         }
       case _arrowFloat:
         final (data, _) = _buffer();
-        final single = flat.int16Of(t, 0, 0) == 1;
+        final precision = flat.int16Of(t, 0, 0);
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
             continue;
           }
-          final value = single
-              ? values.data.getFloat32(data + row * 4, Endian.little)
-              : values.data.getFloat64(data + row * 8, Endian.little);
+          final value = switch (precision) {
+            0 => _halfFloat(values.u16(data + row * 2)),
+            1 => values.data.getFloat32(data + row * 4, Endian.little),
+            _ => values.data.getFloat64(data + row * 8, Endian.little),
+          };
           if (sink is _DoubleSink) {
             sink.add(value);
           } else {
@@ -768,6 +772,33 @@ final class _Batch {
             2 => raw,
             _ => _floorDivide(raw, 1000),
           });
+        }
+      case _arrowDecimal:
+        final (data, _) = _buffer();
+        final scale = flat.int32Of(t, 1, 0);
+        final width = flat.int32Of(t, 2, 128) ~/ 8;
+        for (var row = 0; row < count; row++) {
+          if (missing(row)) {
+            sink.addNull();
+            continue;
+          }
+          final at = data + row * width;
+          final small = _smallWhole(source, at, width, bigEndian: false);
+          final big = small == null
+              ? _bigWhole(source, at, width, bigEndian: false)
+              : null;
+          switch (sink) {
+            case _DoubleSink():
+              sink.add(small != null
+                  ? _decimalDouble(small, scale)
+                  : _bigDecimalDouble(big!, scale));
+            case _LongSink():
+              sink.add(small != null
+                  ? _decimalLong(small, scale, field.name)
+                  : _bigDecimalLong(big!, scale, field.name));
+            default:
+              throw StateError('Decimals fill doubles or longs');
+          }
         }
       default:
         throw FormatException('Column ${field.name} has an Arrow type '

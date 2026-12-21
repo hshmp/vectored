@@ -280,13 +280,18 @@ class DataFrame {
   /// the stream format, into a frame.
   ///
   /// The columns come from the data's schema: whole numbers up to 32 bits
-  /// as [Column.ints] and wider ones as [Column.longs], decimals, flags,
-  /// text (including views and dictionary-encoded text), dates,
+  /// as [Column.ints] and wider ones as [Column.longs], floating-point
+  /// numbers of every width, flags, text (including views), dates,
   /// timestamps as UTC date-times, and times of day and durations as
-  /// durations. Give [columns] to read only those, by name; each may also
-  /// widen what is stored, such as whole numbers into [Column.longs].
-  /// Batches compressed with LZ4 or Zstandard are read too. Nested and
-  /// binary columns are not read yet.
+  /// durations, dictionary-encoded or not. Give [columns] to read only
+  /// those, by name; each may also widen what is stored, such as whole
+  /// numbers into [Column.longs]. Batches compressed with LZ4 or
+  /// Zstandard are read too.
+  ///
+  /// Fixed-point decimals are read only when listed in [columns]: as
+  /// [Column.doubles], each rounded to the nearest double, or as
+  /// [Column.longs], exactly, refusing any value with a fraction. Nested
+  /// and binary columns are not read yet.
   ///
   /// ```dart
   /// final trips = DataFrame.fromArrow(File('trips.arrow').readAsBytesSync());
@@ -309,12 +314,14 @@ class DataFrame {
   /// Reads Apache Parquet [bytes] into a frame.
   ///
   /// The columns come from the file's schema, as for [DataFrame.fromArrow]:
-  /// whole numbers, decimals, flags, text, dates, timestamps as UTC
-  /// date-times, and times of day and durations as durations. Give
-  /// [columns] to read only those, by name, widening where asked. Pages of
-  /// both versions are read in every common encoding, uncompressed or
-  /// compressed with Snappy, GZIP, LZ4 or Zstandard. Nested, decimal and
-  /// binary columns are not read yet.
+  /// whole numbers, floating-point numbers including half precision,
+  /// flags, text, dates, timestamps as UTC date-times, and times of day
+  /// and durations as durations. Give [columns] to read only those, by
+  /// name, widening where asked. Pages of both versions are read in every
+  /// common encoding, uncompressed or compressed with Snappy, GZIP, LZ4 or
+  /// Zstandard. Fixed-point decimals are read when listed in [columns], as
+  /// for [DataFrame.fromArrow]. Nested and binary columns are not read
+  /// yet.
   ///
   /// ```dart
   /// final trips = DataFrame.fromParquet(File('trips.parquet').readAsBytesSync());

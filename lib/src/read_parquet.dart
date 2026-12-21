@@ -34,7 +34,7 @@ DataFrame _readParquet(
     field.column = field.columnOf(arrowTypes[field.name]);
   }
   final plan = _plannedColumns(
-    [for (final field in fields) (field.name, field.column)],
+    [for (final field in fields) (field.name, field.column, field.onRequest)],
     columns,
     'Parquet',
   );
@@ -236,6 +236,11 @@ final class _ParquetField {
   int multiply = 1;
   int divide = 1;
   bool unsigned = false;
+  // decimals: their scale, read as doubles or longs only when asked
+  int? decimalScale;
+  Set<ColumnKind> onRequest = const {};
+  // half-precision floats, two bytes each
+  bool half = false;
 
   _ParquetField(this.name, this.element, this.leaf, {required this.nested});
 
@@ -251,6 +256,21 @@ final class _ParquetField {
     if (nested || element[3] == 2) return null;
     final logical = this.logical;
     final converted = this.converted;
+    if (logical?[5] case final Map<int, Object?> decimal) {
+      decimalScale = decimal[1] as int? ?? 0;
+    } else if (converted == 5) {
+      decimalScale = element[7] as int? ?? 0;
+    }
+    if (decimalScale != null &&
+        physical != _parquetBoolean &&
+        physical != _parquetFloat &&
+        physical != _parquetDouble) {
+      // decimals become doubles rounded, or longs when whole: lossy or
+      // refusable, so only when asked
+      onRequest = const {ColumnKind.doubles, ColumnKind.longs};
+      return null;
+    }
+    decimalScale = null;
     Column<Object?>? column;
     // scales to microseconds: 0 milliseconds, 1 microseconds, 2 nanoseconds
     void unit(int code) {
@@ -330,6 +350,10 @@ final class _ParquetField {
                     arrow.type == _arrowUtf8View));
         if (!text) return null;
         column = Column.strings(name);
+      case _parquetFixedBytes:
+        if (logical?[15] == null || typeLength != 2) return null;
+        half = true;
+        column = Column.floats(name);
       default:
         return null;
     }
@@ -593,6 +617,9 @@ final class _ParquetChunk {
   /// Adds the [count] rows of a decoded page to the sink.
   void _emit(_PageValues values, Uint8List? levels, int count) {
     final sink = this.sink;
+    if (field.decimalScale != null || field.half) {
+      _convert(values);
+    }
     switch (values.kind) {
       case _pageWholes:
         final whole = values.whole;
@@ -639,6 +666,66 @@ final class _ParquetChunk {
       default:
         (sink as _TextSink).addRanges(
             values.source, values.starts, values.ends, levels, count);
+    }
+  }
+
+  /// Turns decimals into doubles or whole numbers, as the sink holds,
+  /// and half floats into decimals.
+  void _convert(_PageValues values) {
+    final count = values.count;
+    if (field.half) {
+      final source = values.source;
+      final starts = values.starts;
+      final decimal = values.decimals(count);
+      for (var i = 0; i < count; i++) {
+        final at = starts[i];
+        decimal[i] = _halfFloat(source[at] | (source[at + 1] << 8));
+      }
+      return;
+    }
+    final scale = field.decimalScale!;
+    final name = field.name;
+    final toDoubles = sink is _DoubleSink;
+    if (values.kind == _pageWholes) {
+      final whole = values.whole;
+      if (toDoubles) {
+        final decimal = values.decimals(count);
+        for (var i = 0; i < count; i++) {
+          decimal[i] = _decimalDouble(whole[i], scale);
+        }
+      } else {
+        for (var i = 0; i < count; i++) {
+          whole[i] = _decimalLong(whole[i], scale, name);
+        }
+      }
+      return;
+    }
+    // big-endian two's complement bytes
+    final source = values.source;
+    final starts = values.starts;
+    final ends = values.ends;
+    if (toDoubles) {
+      final decimal = values.decimals(count);
+      for (var i = 0; i < count; i++) {
+        final width = ends[i] - starts[i];
+        final small = _smallWhole(source, starts[i], width, bigEndian: true);
+        decimal[i] = small != null
+            ? _decimalDouble(small, scale)
+            : _bigDecimalDouble(
+                _bigWhole(source, starts[i], width, bigEndian: true), scale);
+      }
+    } else {
+      final whole = values.wholes(count);
+      for (var i = 0; i < count; i++) {
+        final width = ends[i] - starts[i];
+        final small = _smallWhole(source, starts[i], width, bigEndian: true);
+        whole[i] = small != null
+            ? _decimalLong(small, scale, name)
+            : _bigDecimalLong(
+                _bigWhole(source, starts[i], width, bigEndian: true),
+                scale,
+                name);
+      }
     }
   }
 
@@ -711,6 +798,14 @@ final class _ParquetChunk {
           }
           starts[i] = at + 4;
           ends[i] = at += 4 + length;
+        }
+      case _parquetFixedBytes:
+        out.ranges(data, count);
+        final starts = out.starts;
+        final ends = out.ends;
+        for (var i = 0; i < count; i++) {
+          starts[i] = start + i * width;
+          ends[i] = start + (i + 1) * width;
         }
       default:
         _fail('its physical type is not supported');

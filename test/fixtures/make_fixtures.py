@@ -85,3 +85,28 @@ for kind, size in [("text", 400_000), ("random", 50_000), ("runs", 200_000)]:
         with open(os.path.join(here, f"{kind}_{level}.zst"), "wb") as f:
             f.write(zstd.compress(zstd_input(kind, size), level=level))
 print("zstd ok")
+
+# decimals, half floats and dictionaries over numbers, from pyarrow;
+# mirrored by the 'more types' tests
+import decimal
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.ipc as ipc
+import pyarrow.parquet as pq
+
+m = 300
+more = pa.table({
+    "price": pa.array([None if i % 6 == 0 else decimal.Decimal(i * 125 - 9000) / 100 for i in range(m)], pa.decimal128(12, 2)),
+    "units": pa.array([decimal.Decimal(i * 10**12 - 7) for i in range(m)], pa.decimal128(20, 0)),
+    "huge": pa.array([decimal.Decimal(i) * 10**30 + decimal.Decimal("0.125") for i in range(m)], pa.decimal256(40, 3)),
+    "half": pa.array(np.array([i / 8 - 10 for i in range(m)], dtype=np.float16), pa.float16()),
+    "level": pa.array([[10, 20, 30, -5][i % 4] for i in range(m)], pa.int32()).dictionary_encode(),
+})
+with ipc.new_file(os.path.join(here, "more.arrow"), more.schema) as w:
+    w.write_table(more, max_chunksize=128)
+with ipc.new_file(os.path.join(here, "more_zstd.arrow"), more.schema, options=ipc.IpcWriteOptions(compression="zstd")) as w:
+    w.write_table(more, max_chunksize=128)
+pq.write_table(more, os.path.join(here, "more.parquet"), row_group_size=128)
+pq.write_table(more, os.path.join(here, "more_ints.parquet"), row_group_size=128, store_decimal_as_integer=True)
+print("more ok")

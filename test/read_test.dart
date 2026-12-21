@@ -431,6 +431,63 @@ void main() {
     });
   });
 
+  group('more types', () {
+    final price = Column.doubles('price').nullable;
+    final units = Column.longs('units');
+    final huge = Column.doubles('huge');
+    final half = Column.floats('half');
+    final level = Column.ints('level');
+    DataFrame read(String name, List<Column<Object?>> columns) {
+      final bytes = fixture(name);
+      return name.endsWith('.arrow')
+          ? DataFrame.fromArrow(bytes, columns: columns)
+          : DataFrame.fromParquet(bytes, columns: columns);
+    }
+
+    for (final name in [
+      'more.arrow',
+      'more_zstd.arrow',
+      'more.parquet',
+      'more_ints.parquet',
+    ]) {
+      test('$name: decimals when asked, half floats, number dictionaries', () {
+        final frame = read(name, [price, units, huge, half, level]);
+        expect(frame.length, 300);
+        for (var i = 0; i < 300; i++) {
+          expect(
+              frame.get(price, i), i % 6 == 0 ? null : (i * 125 - 9000) / 100);
+          expect(frame.get(units, i), i * 1000000000000 - 7);
+          expect(frame.get(huge, i), double.parse('${i}e30') + 0.125,
+              reason: 'row $i');
+          expect(frame.get(half, i), i / 8 - 10);
+          expect(frame.get(level, i), [10, 20, 30, -5][i % 4]);
+        }
+        // whole decimals read as doubles too
+        expect(
+            read(name, [Column.doubles('units')])
+                .get(Column.doubles('units'), 3),
+            3e12 - 7);
+      });
+
+      test('$name: decimals are only read when asked, and longs stay exact',
+          () {
+        Matcher failsWith(String text) => throwsA(isA<FormatException>()
+            .having((error) => error.message, 'message', contains(text)));
+        expect(
+            () => name.endsWith('.arrow')
+                ? DataFrame.fromArrow(fixture(name))
+                : DataFrame.fromParquet(fixture(name)),
+            failsWith('price (list it as Column.doubles or Column.longs)'));
+        expect(() => read(name, [Column.longs('price').nullable]),
+            failsWith('a fraction'));
+        expect(
+            () => read(name, [Column.longs('huge')]), failsWith('a fraction'));
+        expect(() => read(name, [Column.ints('price').nullable]),
+            failsWith('price'));
+      });
+    }
+  });
+
   group('zstandard', () {
     /// The bytes test/fixtures/make_fixtures.py compressed.
     Uint8List zstdInput(String kind, int size) {

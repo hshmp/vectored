@@ -51,6 +51,40 @@ sealed class _ColumnSink {
   /// are coming.
   void reserve(int rows) {}
 
+  /// Adds a copy of [from]'s row [row], as a dictionary lookup does;
+  /// [from] holds values this column can take without loss.
+  void addCopy(_ColumnSink from, int row) {
+    final missing = from._missing;
+    if (missing != null && row < missing.length && missing[row] != 0) {
+      addNull();
+      return;
+    }
+    switch ((this, from)) {
+      case (final _IntSink to, final _IntSink from):
+        to.add(from._data[row]);
+      case (final _LongSink to, final _IntSink from):
+        to.add(from._data[row]);
+      case (final _LongSink to, final _LongSink from):
+        to.add(from._data[row]);
+      case (final _FloatSink to, final _FloatSink from):
+        to.add(from._data[row]);
+      case (final _DoubleSink to, final _FloatSink from):
+        to.add(from._data[row]);
+      case (final _DoubleSink to, final _DoubleSink from):
+        to.add(from._data[row]);
+      case (final _DoubleSink to, final _IntSink from):
+        to.add(from._data[row].toDouble());
+      case (final _FlagSink to, final _FlagSink from):
+        to.add(from._data[row] != 0);
+      case (final _TextSink to, final _TextSink from):
+        to.addBytes(
+            from._bytes, row == 0 ? 0 : from._ends[row - 1], from._ends[row]);
+      default:
+        throw StateError('${from.column.kind} values cannot fill '
+            '${column.kind}');
+    }
+  }
+
   /// Drops spare capacity worth keeping no longer, before chunks view the
   /// values.
   void trim() {}
@@ -876,3 +910,100 @@ extension on DataFrame {
 }
 
 final _noBytes = Uint8List(0);
+
+// decimals, stored as whole numbers with a scale: the value is
+// `unscaled × 10^-scale`
+
+final List<double> _powersOfTen = [
+  for (var i = 0; i <= 22; i++) double.parse('1e$i'),
+];
+
+/// The decimal [unscaled] × 10^-[scale] as the nearest double.
+double _decimalDouble(int unscaled, int scale) {
+  // both exact as doubles, so one division rounds once
+  if (scale >= 0 && scale <= 22 && unscaled.abs() < 1 << 53) {
+    return unscaled / _powersOfTen[scale];
+  }
+  return double.parse('${unscaled}e${-scale}');
+}
+
+/// The decimal [unscaled] × 10^-[scale] as the nearest double.
+double _bigDecimalDouble(BigInt unscaled, int scale) =>
+    double.parse('${unscaled}e${-scale}');
+
+/// The decimal [unscaled] × 10^-[scale] as a whole number; throws a
+/// [FormatException] naming [column] when it has a fraction or is past
+/// the range of [Column.longs].
+int _decimalLong(int unscaled, int scale, String column) {
+  if (scale == 0) return unscaled;
+  return _bigDecimalLong(BigInt.from(unscaled), scale, column);
+}
+
+/// As [_decimalLong], for an unscaled value of any size.
+int _bigDecimalLong(BigInt unscaled, int scale, String column) {
+  var value = unscaled;
+  if (scale > 0) {
+    final divisor = BigInt.from(10).pow(scale);
+    if (value % divisor != BigInt.zero) {
+      throw FormatException('Column $column holds a decimal with a fraction; '
+          'read it as Column.doubles instead');
+    }
+    value = value ~/ divisor;
+  } else if (scale < 0) {
+    value *= BigInt.from(10).pow(-scale);
+  }
+  if (!value.isValidInt) {
+    throw FormatException('Column $column holds a value past the range of '
+        'Column.longs');
+  }
+  return value.toInt();
+}
+
+/// The two's complement whole number in the [width] bytes at
+/// `bytes[at]`, most significant first when [bigEndian], else last.
+BigInt _bigWhole(Uint8List bytes, int at, int width,
+    {required bool bigEndian}) {
+  var value = BigInt.zero;
+  for (var i = 0; i < width; i++) {
+    final byte = bytes[bigEndian ? at + i : at + width - 1 - i];
+    value = (value << 8) | BigInt.from(byte);
+  }
+  final top = bytes[bigEndian ? at : at + width - 1];
+  return top >= 0x80 ? value - (BigInt.one << (8 * width)) : value;
+}
+
+/// The two's complement whole number in the [width] bytes at
+/// `bytes[at]`, as for [_bigWhole]: as an int when it fits, else `null`.
+int? _smallWhole(Uint8List bytes, int at, int width,
+    {required bool bigEndian}) {
+  if (width == 0) return 0;
+  final top = bytes[bigEndian ? at : at + width - 1];
+  final fill = top >= 0x80 ? 0xFF : 0;
+  // bytes past the low eight must only repeat the sign
+  for (var i = 8; i < width; i++) {
+    if (bytes[bigEndian ? at + width - 1 - i : at + i] != fill) return null;
+  }
+  var value = 0;
+  final low = width < 8 ? width : 8;
+  for (var i = low - 1; i >= 0; i--) {
+    value = (value << 8) | bytes[bigEndian ? at + width - 1 - i : at + i];
+  }
+  if (low < 8) value = value.toSigned(8 * low);
+  if (width > 8 && (value < 0) != (fill == 0xFF)) return null;
+  return value;
+}
+
+/// The half-precision float with [bits].
+double _halfFloat(int bits) {
+  final sign = bits & 0x8000 != 0 ? -1.0 : 1.0;
+  final exponent = (bits >> 10) & 0x1F;
+  final fraction = bits & 0x3FF;
+  if (exponent == 0) return sign * fraction * 5.960464477539063e-8; // 2^-24
+  if (exponent == 31) {
+    return fraction == 0 ? sign * double.infinity : double.nan;
+  }
+  return sign * (1024 + fraction) * _pow2(exponent - 25);
+}
+
+double _pow2(int power) =>
+    power >= 0 ? (1 << power).toDouble() : 1 / (1 << -power).toDouble();
