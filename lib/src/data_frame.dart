@@ -44,6 +44,7 @@ part 'sort.dart';
 part 'time.dart';
 part 'tracker.dart';
 part 'vectored_file.dart';
+part 'write_arrow.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
 ///

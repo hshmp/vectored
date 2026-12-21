@@ -558,8 +558,18 @@ more.values(city); // [rome, cairo]
 ```
 
 `DataFrame.fromParquet` and `DataFrame.fromArrow` read Parquet and Arrow
-files the same way, taking each column's type from the file. Parquet
-pages compressed with Snappy, GZIP, LZ4 or Zstandard are all read.
+files the same way, taking each column's type from the file, compressed
+or not. Fixed-point decimals are read when you ask for them: as doubles,
+rounded, or as longs, exactly.
+
+Hand a table to Arrow, Polars, DuckDB or pandas with `toArrow`, which
+writes the Arrow file format, mostly by copying Vectored's buffers as
+they are:
+
+```dart
+final arrow = weather.toArrow();
+DataFrame.fromArrow(arrow).values(city); // [oslo, lima]
+```
 
 Big files go faster on every core: start a pool once with
 `await WorkerPool.start(Platform.numberOfProcessors)` and pass it as
