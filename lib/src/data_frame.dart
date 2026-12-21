@@ -32,6 +32,7 @@ import 'schema.dart';
 import 'sort.dart';
 import 'tracker.dart';
 import 'vectored_file.dart';
+import 'watch.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
 ///
@@ -82,6 +83,9 @@ class DataFrame {
 
   // the latest time a [keepWithin] window has seen, in microseconds
   int? _newestMicros;
+
+  // the watches told of every change; see [watch]
+  ChangeHub? _hub;
 
   static int _nextSegmentId = 0;
 
@@ -460,7 +464,14 @@ class DataFrame {
     for (final builder in _builders) {
       builder.commit();
     }
-    _pendingLength++;
+    final hub = _hub;
+    if (hub != null) {
+      hub.rowsAdded(physicalLength - _deletedCounter, 1);
+      _pendingLength++;
+      hub.settle();
+    } else {
+      _pendingLength++;
+    }
     if (_pendingLength >= _chunkSize) flushPending();
   }
 
@@ -492,6 +503,32 @@ class DataFrame {
     edit(row, edits);
   }
 
+  /// Watches this table's changes, delivered on [FrameWatch.changes].
+  ///
+  /// Both choices are yours, as both have costs. [detail] says how much
+  /// each change reports: which columns and how many rows, or also each
+  /// step at its row position. [delivery] says how often: each change,
+  /// each turn of the event loop, at most once per interval, or only when
+  /// you flush.
+  ///
+  /// ```dart
+  /// final watch = frame.watch(
+  ///     detail: ChangeDetail.rows, delivery: Delivery.eachTurn);
+  /// watch.changes.listen((change) => print(change.steps));
+  /// ```
+  ///
+  /// Changes are rows added, removed (by deletes or a window) and edited,
+  /// and columns added and removed. [compact] changes no live row, so it
+  /// reports nothing. A table with a window applies it to the rows added
+  /// before each delivery, so a delivered change includes the rows that
+  /// left.
+  FrameWatch watch(
+          {required ChangeDetail detail, required Delivery delivery}) =>
+      (_hub ??= ChangeHub(() {
+        if (_window != null) flushPending();
+      }))
+          .watch(detail, delivery);
+
   /// Marks live row [index] as deleted.
   ///
   /// Row data stays in its chunk until [compact] is called.
@@ -501,13 +538,15 @@ class DataFrame {
     final prefix = _livePrefix!; // built by locationAt
     _deleteStored(_chunks[location.chunk], location.row);
     // one live row fewer from the next chunk on: adjust the counts in
-    // place rather than counting every chunk again on the next lookup
-    if (prefix.length == _chunks.length + 1) {
+    // place rather than counting every chunk again on the next lookup;
+    // already done when a watch wants row positions
+    if (_livePrefix == null && prefix.length == _chunks.length + 1) {
       for (var i = location.chunk + 1; i < prefix.length; i++) {
         prefix[i]--;
       }
       _livePrefix = prefix;
     }
+    _hub?.settle();
   }
 
   /// Keeps only the newest [rows] rows from now on: each time rows are
@@ -527,6 +566,7 @@ class DataFrame {
     _window = _LastRows(rows);
     flushPending();
     _enforceWindow(null);
+    _hub?.settle();
   }
 
   /// Keeps only rows whose [by] time lies within [span] of the latest
@@ -557,6 +597,7 @@ class DataFrame {
       _noteNewest(chunk, by);
     }
     _enforceWindow(null);
+    _hub?.settle();
   }
 
   /// Stops dropping rows for [keepLast] or [keepWithin]; rows already
@@ -685,6 +726,7 @@ class DataFrame {
         count++;
       }
     }
+    _hub?.settle();
     return count;
   }
 
@@ -700,9 +742,25 @@ class DataFrame {
   /// Marks stored [row] of [chunk] deleted and takes it out of everything
   /// kept current.
   void _deleteStored(FrameSegment chunk, int row) {
-    (_deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
+    final hub = _hub;
+    if (hub != null && hub.wantsRows) {
+      // the row's live position: live rows before its chunk, then live
+      // rows before it in the chunk; the counts shift in place after
+      final at = chunkPosition(chunk.id);
+      final prefix = _livePrefix ?? _buildLivePrefix();
+      final before = _deleted[chunk.id]?.countBelow(row) ?? 0;
+      hub.rowRemoved(prefix[at] + row - before);
+      (_deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
+      for (var i = at + 1; i < prefix.length; i++) {
+        prefix[i]--;
+      }
+      _livePrefix = prefix;
+    } else {
+      hub?.rowRemoved(-1);
+      (_deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
+      _livePrefix = null;
+    }
     _deletedCounter++;
-    _livePrefix = null;
     for (final live in _liveGroups) {
       live.onRowDeleted(chunk, row);
     }
@@ -794,6 +852,9 @@ class DataFrame {
     if (column.kind.isNumeric && _aggregateCaching && track) {
       trackDefaults(column);
     }
+    _hub
+      ?..columnAdded(column)
+      ..settle();
     return column;
   }
 
@@ -817,6 +878,9 @@ class DataFrame {
     _indexes.removeWhere((index) => index.source.uses(column.name));
     _liveGroups.removeWhere((live) => live.uses(column.name));
     _rangeTotals.removeWhere((ranges) => ranges.uses(column.name));
+    _hub
+      ?..columnRemoved(column)
+      ..settle();
   }
 
   // tracking
@@ -1930,6 +1994,7 @@ extension DataFrameInternals on DataFrame {
       for (var i = 0; i < _builders.length; i++) {
         _builders[i].load(values[i], start, end);
       }
+      _hub?.rowsAdded(physicalLength - _deletedCounter, end - start);
       _pendingLength = end - start;
       flushPending();
     }
@@ -1947,11 +2012,29 @@ extension DataFrameInternals on DataFrame {
     }
     _pendingLength = 0;
     _enforceWindow(chunk);
+    _hub?.settle();
   }
+
+  /// Tells any watches that [chunk]'s live rows arrived, at the end; call
+  /// after its deletes are set.
+  void noteArrived(FrameSegment chunk) {
+    final hub = _hub;
+    if (hub == null) return;
+    final live = chunk.length - (_deleted[chunk.id]?.count ?? 0);
+    if (live > 0) hub.rowsAdded(physicalLength - _deletedCounter - live, live);
+  }
+
+  /// Tells any watches that live row [at] had [columns] edited.
+  void noteEdited(int at, Set<Column<Object?>> columns) => _hub
+    ?..rowEdited(at, columns)
+    ..settle();
 
   /// Applies any window after [chunk] arrived and everything kept current
   /// has taken it in.
-  void afterChunkArrived(FrameSegment chunk) => _enforceWindow(chunk);
+  void afterChunkArrived(FrameSegment chunk) {
+    _enforceWindow(chunk);
+    _hub?.settle();
+  }
 
   void addChunk(Map<String, Series<Object?>> series) {
     final segment = FrameSegment(SeriesChunk(series), newSegmentId());

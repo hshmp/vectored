@@ -541,6 +541,7 @@ final class _VctrReader {
         }
       }
       added.add(chunk);
+      frame.noteArrived(chunk);
       arrived += chunk.length - (live?.count ?? 0);
     }
     for (final chunk in added) {

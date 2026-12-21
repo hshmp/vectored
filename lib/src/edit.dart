@@ -103,5 +103,6 @@ extension FrameEdits on DataFrame {
     for (final ranges in _frameRanges(replacements.keys)) {
       ranges.onChunkChanged(chunk);
     }
+    noteEdited(index, {...declared.values});
   }
 }

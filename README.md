@@ -686,6 +686,44 @@ latest.sum(load); // 9.0
 `keepAll` removes the window. Rows leave as with `deleteRow`, so every
 kept result follows, and chunks whose rows have all left are let go.
 
+## Watching changes
+
+A table tells you what changed, so a screen or a cache updates only what
+moved instead of reading everything again. You choose how much each change
+says and how often it arrives; neither is decided for you.
+
+- `ChangeDetail.columns`: rows added and removed, and which columns were
+  edited, added or removed.
+- `ChangeDetail.rows`: all of that plus each step at its row position,
+  enough to update a list row by row.
+- Delivery `eachChange`, `eachTurn` of the event loop, `every(duration)` at
+  most, or `manual` when you call `flush`.
+
+```dart
+final ticker = Column.strings('ticker');
+final quote = Column.doubles('quote');
+final quotes = DataFrame([ticker, quote]);
+
+final watch = quotes.watch(detail: ChangeDetail.rows, delivery: Delivery.manual);
+final seen = <FrameChange>[];
+watch.changes.listen(seen.add);
+
+quotes.add((row) => row..set(ticker, 'ACME')..set(quote, 10.5));
+quotes.add((row) => row..set(ticker, 'INIT')..set(quote, 3.2));
+quotes.set(quote, 0, 11.0);
+quotes.deleteRow(1);
+
+watch.flush();
+await Future<void>(() {});
+seen.single.steps;     // [RowsAdded(0, 2), RowEdited(0, {quote}), RowsRemoved(1, 1)]
+seen.single.isCurrent; // true
+```
+
+Steps give positions as they were at each step, so applying them in order
+keeps a copy exact. `isCurrent` says the table has not moved on since, so
+reading just the touched rows gives their latest values. Windows, deletes,
+edits and rows streamed in from files all report the same way.
+
 ## Medians and quantiles
 
 The median is the middle value, and the average of the two middle values

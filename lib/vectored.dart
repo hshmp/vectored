@@ -81,6 +81,16 @@ export 'src/running_quantile.dart' show RunningMedian, RunningQuantile;
 export 'src/running_top.dart';
 export 'src/vector.dart';
 export 'src/vector_frame.dart';
+export 'src/watch.dart'
+    show
+        ChangeDetail,
+        Delivery,
+        FrameChange,
+        FrameWatch,
+        RowEdited,
+        RowStep,
+        RowsAdded,
+        RowsRemoved;
 export 'src/sliding_window.dart';
 export 'src/console_table.dart';
 

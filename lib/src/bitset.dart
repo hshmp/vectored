@@ -167,6 +167,18 @@ final class Bitset {
     }
   }
 
+  /// The number of set flags before [index].
+  int countBelow(int index) {
+    final whole = index >> 5;
+    var total = 0;
+    for (var i = 0; i < whole; i++) {
+      total += _popCount(_words[i]);
+    }
+    final bits = index & 31;
+    if (bits != 0) total += _popCount(_words[whole] & ((1 << bits) - 1));
+    return total;
+  }
+
   /// Returns the index of the [n]th cleared flag, counting from zero.
   ///
   /// Skips whole words by popcount, so it costs one step per 32 flags.

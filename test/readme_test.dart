@@ -70,7 +70,7 @@ String _buildProgram(List<String> blocks) {
   return [
     ...imports,
     '',
-    'void main() {',
+    'Future<void> main() async {',
     body.toString(),
     '}',
     '',
