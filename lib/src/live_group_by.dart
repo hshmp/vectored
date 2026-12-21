@@ -200,6 +200,8 @@ sealed class _LiveAgg {
       final Derived<Object?, Object?> derived => _LiveDerived(derived, [
           for (final part in derived.parts) _livePart(part, source),
         ]),
+      _MedianAggregation() =>
+        _LiveMedian(source, whole: _isWhole(source._kind)),
       final other => throw ArgumentError.value(
           other, 'aggregation', 'Build aggregations from Monoid or Derived'),
     };

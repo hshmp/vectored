@@ -16,6 +16,7 @@ import 'long_tensor.dart';
 import 'mirror_segment_tree.dart';
 import 'parallel/native.dart' as native;
 import 'parallel/pool.dart';
+import 'running_median.dart';
 import 'series.dart';
 import 'simd_ops.dart';
 import 'text_series.dart';
@@ -29,6 +30,7 @@ part 'derived.dart';
 part 'edit.dart';
 part 'expr.dart';
 part 'live_group_by.dart';
+part 'median.dart';
 part 'monoid.dart';
 part 'parallel_group.dart';
 part 'parallel_join.dart';
@@ -757,6 +759,7 @@ class DataFrame {
       final Derived<Object?, Object?> derived => derived.compute([
           for (final monoid in derived.parts) _foldMonoid(source, monoid),
         ]),
+      _MedianAggregation() => _foldMedian(source),
       final other => throw ArgumentError.value(
           other, 'aggregation', 'Build aggregations from Monoid or Derived'),
     };
@@ -782,8 +785,20 @@ class DataFrame {
     return monoid.result(state);
   }
 
-  /// The (source, monoid) pairs [target] is kept current by.
-  List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoidsOf(
+  /// The median of [source]: the tracker's when one is current, else by
+  /// selection over the live rows.
+  double? _foldMedian(Expr<Object?> source) {
+    final tracker = _aggregateCaching ? (_tracking[source]?[_median]) : null;
+    if (tracker != null) {
+      if (!tracker.warm) tracker.warmUp(this, source);
+      return tracker.result(_median, this, source) as double?;
+    }
+    return _scanMedian(this, source);
+  }
+
+  /// The (source, aggregation) pairs [target] is kept current by: monoids,
+  /// and medians.
+  List<(Expr<Object?>, Aggregation<Object?, Object?>)> _monoidsOf(
       Trackable target) {
     switch (target) {
       case Expr<Object?>():
@@ -806,12 +821,14 @@ class DataFrame {
     }
   }
 
-  /// The monoids an aggregation is made of.
-  static List<Monoid<Object?, Object?, Object?>> _partsOf(
+  /// What an aggregation is tracked as: its monoids, or itself for a
+  /// median.
+  static List<Aggregation<Object?, Object?>> _partsOf(
           Aggregation<Object?, Object?> aggregation) =>
       switch (aggregation) {
         Monoid<Object?, Object?, Object?>() => [aggregation],
         Derived<Object?, Object?>() => aggregation.parts,
+        _MedianAggregation() => [aggregation],
         _ => throw ArgumentError.value(aggregation, 'aggregation',
             'Build aggregations from Monoid or Derived'),
       };
@@ -1170,6 +1187,16 @@ class DataFrame {
   double? mean(Expr<num?> source) {
     final values = count(source);
     return values == 0 ? null : sum(source) / values;
+  }
+
+  /// Returns the median of [source]: its middle value, or the mean of the
+  /// two middle values when there is an even number of them; `null` when
+  /// empty. Instant when `source.median()` is tracked, otherwise found
+  /// without sorting.
+  double? median(Expr<num?> source) {
+    source._validate(_schema);
+    _flushPending();
+    return _foldMedian(source);
   }
 
   /// Returns the smallest live value of [source], or `null` when empty.

@@ -258,6 +258,7 @@ final class _AggPart {
                 for (final part in derived.parts) _partAccumulator(part, source)
               ],
             ),
+          _MedianAggregation() => _MedianAccumulator(whole: _isWhole(kind)),
           final other => throw ArgumentError.value(other, 'aggregation',
               'Build aggregations from Monoid or Derived'),
         },

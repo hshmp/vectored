@@ -752,6 +752,17 @@ extension NumberAggregations on Expr<num?> {
   Agg<double?> standardDeviation({String? as}) => Agg._single(
       _AggPart.over(this, Derived.standardDeviation, null),
       Column.doubles(as ?? '${name}_sd').nullable);
+
+  /// The middle value, or the mean of the two middle values when there is
+  /// an even number of them; `null` when there are none. NaN sorts after
+  /// every other number.
+  ///
+  /// Found without sorting each time it is asked. Tracked with
+  /// [DataFrame.track], it is kept in two heaps instead: every add, delete
+  /// and edit costs about `log n`, and reading it costs nothing.
+  Agg<double?> median({String? as}) => Agg._single(
+      _AggPart(this, _median, null),
+      Column.doubles(as ?? '${name}_median').nullable);
 }
 
 /// Aggregations for expressions of any type.

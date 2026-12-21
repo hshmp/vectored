@@ -48,6 +48,13 @@ final class RangeTotals<T> {
           for (final monoid in derived.parts) {
             monoids.add((source, monoid));
           }
+        case _MedianAggregation():
+          // halves of a range share no partial result a median could use
+          throw ArgumentError.value(
+              agg,
+              'agg',
+              'Medians cannot be kept over ranges; use DataFrame.median on '
+                  'a filter');
         case final other:
           throw ArgumentError.value(other, 'aggregation',
               'Build aggregations from Monoid or Derived');

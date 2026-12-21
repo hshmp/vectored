@@ -6,7 +6,8 @@ part of 'data_frame.dart';
 /// result is first read, which counts the live rows once. From then on it
 /// is warm, and every edit keeps it current.
 final class _ColumnTracking {
-  final Map<Monoid<Object?, Object?, Object?>, _Tracker> _byMonoid;
+  // monoids, and medians, which follow edits in their own way
+  final Map<Aggregation<Object?, Object?>, _Tracker> _byMonoid;
 
   _ColumnTracking() : _byMonoid = {};
 
@@ -39,10 +40,10 @@ final class _ColumnTracking {
   bool hasDefaults(ColumnKind kind) =>
       numericDefaults(kind).every(_byMonoid.containsKey);
 
-  _Tracker? operator [](Monoid<Object?, Object?, Object?> monoid) =>
+  _Tracker? operator [](Aggregation<Object?, Object?> monoid) =>
       _byMonoid[monoid];
 
-  bool contains(Monoid<Object?, Object?, Object?> monoid) =>
+  bool contains(Aggregation<Object?, Object?> monoid) =>
       _byMonoid.containsKey(monoid);
 
   /// Each tracker once; min and max share one.
@@ -53,17 +54,19 @@ final class _ColumnTracking {
 
   /// Starts tracking [monoid] on a column of [kind]. Nothing is counted
   /// until the result is first read.
-  void add(Monoid<Object?, Object?, Object?> monoid, ColumnKind kind,
+  void add(Aggregation<Object?, Object?> monoid, ColumnKind kind,
       DataFrame frame, Expr<Object?> source) {
     if (_byMonoid.containsKey(monoid)) return;
     _byMonoid[monoid] = _trackerFor(monoid, kind);
   }
 
-  void remove(Monoid<Object?, Object?, Object?> monoid) =>
-      _byMonoid.remove(monoid);
+  void remove(Aggregation<Object?, Object?> monoid) => _byMonoid.remove(monoid);
 
-  _Tracker _trackerFor(
-      Monoid<Object?, Object?, Object?> monoid, ColumnKind kind) {
+  _Tracker _trackerFor(Aggregation<Object?, Object?> monoid, ColumnKind kind) {
+    if (monoid is _MedianAggregation) {
+      return _MedianTracker(whole: _isWhole(kind));
+    }
+    monoid as Monoid<Object?, Object?, Object?>;
     if (monoid is _Builtin) {
       final kernel = (monoid as _Builtin).kernel;
       if ((kernel == _Kernel.min || kernel == _Kernel.max) && kind.isNumeric) {
@@ -178,7 +181,7 @@ sealed class _Tracker {
       Expr<Object?> source);
 
   /// The current answer for [monoid].
-  Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
+  Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
       Expr<Object?> source);
 
   /// The same result, for a frame holding the same rows.
@@ -286,7 +289,7 @@ final class _GroupTracker extends _Tracker {
   }
 
   @override
-  Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
+  Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
           Expr<Object?> source) =>
       this.monoid.result(state);
 
@@ -387,7 +390,7 @@ final class _ChunkTracker extends _Tracker {
   }
 
   @override
-  Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
+  Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
       Expr<Object?> source) {
     if (stale || _partials.length != frame._chunks.length) {
       _partials.clear();
@@ -541,7 +544,7 @@ final class _ExtremeTracker extends _Tracker {
   void chunksChanged() => _ranges = null;
 
   @override
-  Object? result(Monoid<Object?, Object?, Object?> monoid, DataFrame frame,
+  Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
       Expr<Object?> source) {
     if (!_valid) {
       var ranges = _ranges;

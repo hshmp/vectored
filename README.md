@@ -653,3 +653,36 @@ method its laws allow: sums subtract what leaves, minimums and maximums
 keep a short queue of candidates, and anything else uses two stacks.
 Pass `steady: true` when no single step may be slow, as with live
 telemetry, and every step takes a few combines at most.
+
+## Medians
+
+The median is the middle value, and the average of the two middle values
+when the count is even. Ask for it once and Vectored finds it without
+sorting the column; track it and it stays correct on every edit:
+
+```dart
+final delay = Column.doubles('delay');
+final queue = DataFrame.of([delay.of([4.0, 1.0, 9.0, 7.0])]);
+
+queue.median(delay); // 5.5
+
+queue.track(delay.median()); // kept up to date from now on
+queue.add((row) => row.set(delay, 2.0));
+queue.median(delay); // 4.0
+
+final perTeam = staff.groupBy([team]).agg([salary.median()]);
+perTeam.rowAt(0); // {team: web, salary_median: 70.0}
+```
+
+A tracked median keeps every value in two heaps, so it costs memory the
+size of the column; it is only kept for the medians you track. For a
+stream, `RunningMedian` adds and removes values one at a time:
+
+```dart
+final recent = RunningMedian();
+for (final ms in [120, 340, 95, 80]) {
+  recent.add(ms);
+}
+recent.remove(340);
+recent.median; // 95.0
+```
