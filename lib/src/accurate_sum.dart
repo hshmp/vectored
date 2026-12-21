@@ -1,4 +1,6 @@
-part of 'data_frame.dart';
+import 'derived.dart';
+import 'monoid.dart';
+import 'schema.dart';
 
 // Accurate decimal sums.
 //
@@ -13,7 +15,7 @@ part of 'data_frame.dart';
 /// The rounding error dropped when `sum + value` rounded to [total],
 /// exactly: Knuth's TwoSum, which needs no branch, so loops stay fast.
 @pragma('vm:prefer-inline')
-double _lostAdding(double sum, double value, double total) {
+double lostAdding(double sum, double value, double total) {
   final virtual = total - sum;
   return (sum - (total - virtual)) + (value - virtual);
 }
@@ -21,7 +23,7 @@ double _lostAdding(double sum, double value, double total) {
 /// A total with its dropped [error] added back; an overflowed total, whose
 /// error is no longer a number, stays as it is.
 @pragma('vm:prefer-inline')
-double _withError(double sum, double error) =>
+double withError(double sum, double error) =>
     error.isFinite ? sum + error : sum;
 
 /// A decimal total and the rounding error its additions dropped, added
@@ -29,16 +31,16 @@ double _withError(double sum, double error) =>
 typedef DecimalTotal = ({double sum, double error});
 
 /// [a] and [b] added, keeping both errors and the one their addition drops.
-DecimalTotal _addDecimals(DecimalTotal a, DecimalTotal b) {
+DecimalTotal addDecimals(DecimalTotal a, DecimalTotal b) {
   final total = a.sum + b.sum;
   return (
     sum: total,
-    error: a.error + b.error + _lostAdding(a.sum, b.sum, total),
+    error: a.error + b.error + lostAdding(a.sum, b.sum, total),
   );
 }
 
 /// Whether values of [kind] are summed as whole numbers.
-bool _sumsWhole(ColumnKind kind) =>
+bool sumsWhole(ColumnKind kind) =>
     kind != ColumnKind.floats && kind != ColumnKind.doubles;
 
 // typed versions of formulas built from the plain sums, one per type, so
@@ -49,9 +51,9 @@ final Expando<Derived<Object?, Object?>> _decimalDerived = Expando();
 /// [aggregation] as it applies to values of [kind]: [Monoids.sum] and
 /// [Monoids.sumOfSquares] become their whole or decimal versions, also
 /// inside a [Derived] formula; anything else stays as it is.
-Aggregation<Object?, Object?> _typedFor(
+Aggregation<Object?, Object?> typedFor(
     Aggregation<Object?, Object?> aggregation, ColumnKind kind) {
-  final whole = _sumsWhole(kind);
+  final whole = sumsWhole(kind);
   if (identical(aggregation, Monoids.sum)) {
     return whole ? Monoids.wholeSum : Monoids.decimalSum;
   }
@@ -61,7 +63,7 @@ Aggregation<Object?, Object?> _typedFor(
   if (aggregation is! Derived<Object?, Object?>) return aggregation;
   final parts = [
     for (final part in aggregation.parts)
-      _typedFor(part, kind) as Monoid<Object?, Object?, Object?>,
+      typedFor(part, kind) as Monoid<Object?, Object?, Object?>,
   ];
   var changed = false;
   for (var i = 0; i < parts.length; i++) {

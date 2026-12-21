@@ -1,52 +1,36 @@
 import 'dart:collection';
-import 'dart:convert';
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'bitset.dart';
 import 'double_tensor.dart';
 import 'float_tensor.dart';
-import 'io/decompress.dart';
-import 'io/file_access.dart';
-import 'io/gzip.dart';
-import 'io/map_file.dart';
-import 'io/read_tuning.dart';
 import 'int_tensor.dart';
 import 'long_tensor.dart';
-import 'mirror_segment_tree.dart';
-import 'parallel/native.dart' as native;
 import 'parallel/pool.dart';
-import 'running_median.dart';
 import 'series.dart';
-import 'simd_ops.dart';
 import 'text_series.dart';
-
-part 'accurate_sum.dart';
-part 'condition.dart';
-part 'group_by.dart';
-part 'index.dart';
-part 'join.dart';
-part 'derived.dart';
-part 'edit.dart';
-part 'expr.dart';
-part 'live_group_by.dart';
-part 'median.dart';
-part 'monoid.dart';
-part 'parallel_group.dart';
-part 'parallel_join.dart';
-part 'parallel_work.dart';
-part 'range_totals.dart';
-part 'read_arrow.dart';
-part 'read_csv.dart';
-part 'read_json.dart';
-part 'read_parquet.dart';
-part 'read_support.dart';
-part 'schema.dart';
-part 'sort.dart';
-part 'time.dart';
-part 'tracker.dart';
-part 'vectored_file.dart';
-part 'write_arrow.dart';
+import 'accurate_sum.dart';
+import 'condition.dart';
+import 'group_by.dart';
+import 'index.dart';
+import 'join.dart';
+import 'derived.dart';
+import 'edit.dart';
+import 'expr.dart';
+import 'live_group_by.dart';
+import 'median.dart';
+import 'monoid.dart';
+import 'parallel_join.dart';
+import 'parallel_work.dart';
+import 'range_totals.dart';
+import 'read_arrow.dart';
+import 'read_csv.dart';
+import 'read_json.dart';
+import 'read_parquet.dart';
+import 'schema.dart';
+import 'sort.dart';
+import 'tracker.dart';
+import 'vectored_file.dart';
 
 /// A mutable, strongly typed table of [Column]s stored in chunks.
 ///
@@ -56,57 +40,57 @@ part 'write_arrow.dart';
 /// chunks without copying values.
 class DataFrame {
   Schema _schema;
-  final int _chunkSize;
-  final List<_FrameSegment> _chunks;
-  List<_ColumnBuilder> _builders;
+  final int chunkSize;
+  final List<FrameSegment> chunks;
+  List<ColumnBuilder> builders;
   int _pendingLength = 0;
 
   // deleted rows per segment id; absent when a segment has none
-  final Map<int, Bitset> _deleted;
-  int _deletedCount;
+  final Map<int, Bitset> deleted;
+  int deletedCounter;
 
   // monoids kept current per column or expression; see [track]
-  final Map<Expr<Object?>, _ColumnTracking> _tracking;
-  final bool _aggregateCaching;
+  final Map<Expr<Object?>, ColumnTracking> tracking;
+  final bool aggregateCaching;
 
-  final List<SortedIndex<Object?>> _indexes = [];
+  final List<SortedIndex<Object?>> indexes = [];
 
   // set for tables opened from a .vctr file, so saving appends changes
-  _VctrOrigin? _vctrOrigin;
-  final List<LiveGroupBy> _liveGroups = [];
-  final List<RangeTotals<Object?>> _rangeTotals = [];
+  VctrOrigin? vctrOrigin;
+  final List<LiveGroupBy> liveGroups = [];
+  final List<RangeTotals<Object?>> rangeTotals = [];
 
   // bumped when chunks are rebuilt, so indexes know to start over
-  int _layout = 0;
-  Map<int, _FrameSegment>? _segmentsById;
+  int layout = 0;
+  Map<int, FrameSegment>? _segmentsById;
   Map<int, int>? _positionsById;
 
   // rows stored in chunks, excluding the pending buffer
-  int _storedRows;
+  int storedRows;
 
   // live rows before each chunk; rebuilt lazily after edits
-  Int32List? _livePrefix;
+  Int32List? livePrefix;
 
   RowBuilder? _rowBuilder;
 
   // the cores this table may use; see [DataFrame.of]
-  WorkerPool? _workers;
+  WorkerPool? workers;
 
   static int _nextSegmentId = 0;
 
-  DataFrame._(
+  DataFrame.internal(
     this._schema,
-    this._chunkSize,
-    this._chunks,
-    this._deleted,
-    this._tracking,
-    this._aggregateCaching,
-  )   : _builders = [
-          for (final column in _schema) _ColumnBuilder.of(column, _chunkSize),
+    this.chunkSize,
+    this.chunks,
+    this.deleted,
+    this.tracking,
+    this.aggregateCaching,
+  )   : builders = [
+          for (final column in _schema) ColumnBuilder.of(column, chunkSize),
         ],
-        _deletedCount =
-            _deleted.values.fold(0, (total, rows) => total + rows.count),
-        _storedRows = _chunks.fold(0, (total, chunk) => total + chunk.length);
+        deletedCounter =
+            deleted.values.fold(0, (total, rows) => total + rows.count),
+        storedRows = chunks.fold(0, (total, chunk) => total + chunk.length);
 
   /// Creates an empty frame with the given typed [columns].
   ///
@@ -129,8 +113,8 @@ class DataFrame {
     Iterable<Column<num?>>? tracked,
     WorkerPool? workers,
   }) {
-    _validateChunkSize(chunkSize);
-    final schema = Schema._(columns);
+    validateChunkSize(chunkSize);
+    final schema = Schema.internal(columns);
     final defaults = <Column<Object?>>{};
     if (tracked == null) {
       defaults.addAll([
@@ -139,13 +123,13 @@ class DataFrame {
       ]);
     } else {
       for (final column in tracked) {
-        defaults.add(schema._columns[schema._indexOf(column)]);
+        defaults.add(schema.columns[schema.indexOf(column)]);
       }
     }
-    final frame = DataFrame._(schema, chunkSize, [], {}, {}, true)
-      .._workers = workers;
+    final frame = DataFrame.internal(schema, chunkSize, [], {}, {}, true)
+      ..workers = workers;
     for (final column in defaults) {
-      frame._trackDefaults(column);
+      frame.trackDefaults(column);
     }
     return frame;
   }
@@ -174,7 +158,7 @@ class DataFrame {
     if (lengths.length > 1) {
       throw ArgumentError('All columns must have the same length');
     }
-    frame._load([for (final entry in data) entry.values]);
+    frame.load([for (final entry in data) entry.values]);
     return frame;
   }
 
@@ -187,8 +171,8 @@ class DataFrame {
     Map<Column<Object?>, Series<Object?>> series, {
     int chunkSize = 1024,
   }) {
-    _validateChunkSize(chunkSize);
-    final schema = Schema._(series.keys.toList());
+    validateChunkSize(chunkSize);
+    final schema = Schema.internal(series.keys.toList());
     final lengths = {for (final values in series.values) values.length};
     if (lengths.length > 1) {
       throw ArgumentError('All series must have the same length');
@@ -203,8 +187,8 @@ class DataFrame {
             column.name, 'series', 'Column $column does not allow null');
       }
     }
-    final frame = DataFrame._(schema, chunkSize, [], {}, {}, false);
-    frame._addChunk({
+    final frame = DataFrame.internal(schema, chunkSize, [], {}, {}, false);
+    frame.addChunk({
       for (final MapEntry(key: column, value: values) in series.entries)
         column.name: values,
     });
@@ -241,8 +225,8 @@ class DataFrame {
     Iterable<Column<num?>>? tracked,
     WorkerPool? workers,
   }) {
-    _validateChunkSize(chunkSize);
-    return _readCsv(bytes, columns,
+    validateChunkSize(chunkSize);
+    return readCsv(bytes, columns,
         separator: separator,
         header: header,
         missing: missing,
@@ -274,8 +258,8 @@ class DataFrame {
     Iterable<Column<num?>>? tracked,
     WorkerPool? workers,
   }) {
-    _validateChunkSize(chunkSize);
-    return _readJson(bytes, columns,
+    validateChunkSize(chunkSize);
+    return readJson(bytes, columns,
         chunkSize: chunkSize, tracked: tracked, workers: workers);
   }
 
@@ -308,8 +292,8 @@ class DataFrame {
     Iterable<Column<num?>>? tracked,
     WorkerPool? workers,
   }) {
-    _validateChunkSize(chunkSize);
-    return _readArrow(bytes,
+    validateChunkSize(chunkSize);
+    return readArrow(bytes,
         columns: columns,
         chunkSize: chunkSize,
         tracked: tracked,
@@ -338,8 +322,8 @@ class DataFrame {
     Iterable<Column<num?>>? tracked,
     WorkerPool? workers,
   }) {
-    _validateChunkSize(chunkSize);
-    return _readParquet(bytes,
+    validateChunkSize(chunkSize);
+    return readParquet(bytes,
         columns: columns,
         chunkSize: chunkSize,
         tracked: tracked,
@@ -362,42 +346,42 @@ class DataFrame {
     bool verify = false,
     WorkerPool? workers,
   }) =>
-      _readVctr(bytes, verify: verify, workers: workers);
+      readVctr(bytes, verify: verify, workers: workers);
 
   /// The typed columns of this frame.
   Schema get schema => _schema;
 
   /// The number of rows that have not been deleted.
-  int get length => physicalLength - _deletedCount;
+  int get length => physicalLength - deletedCounter;
 
   /// The number of stored rows, including rows marked for deletion.
-  int get physicalLength => _storedRows + _pendingLength;
+  int get physicalLength => storedRows + _pendingLength;
 
   /// The number of stored chunks, including a pending append buffer.
-  int get physicalChunkCount => _chunks.length + (_pendingLength == 0 ? 0 : 1);
+  int get physicalChunkCount => chunks.length + (_pendingLength == 0 ? 0 : 1);
 
   // reading
 
   /// Returns the values of [column] over the live rows.
   DataFrameColumn<T> column<T>(Column<T> column) {
-    _schema._indexOf(column);
+    _schema.indexOf(column);
     return DataFrameColumn._(this, column);
   }
 
   /// Returns the value of [column] in live row [row].
   T get<T>(Column<T> column, int row) {
-    _schema._indexOf(column);
-    _flushPending();
-    final location = _locationAt(row);
-    return _chunks[location.chunk].columns[column.name]!.valueAt(location.row)
+    _schema.indexOf(column);
+    flushPending();
+    final location = locationAt(row);
+    return chunks[location.chunk].columns[column.name]!.valueAt(location.row)
         as T;
   }
 
   /// Returns live row [index] as a map from column name to value.
   Map<String, Object?> rowAt(int index) {
-    _flushPending();
-    final location = _locationAt(index);
-    final chunk = _chunks[location.chunk];
+    flushPending();
+    final location = locationAt(index);
+    final chunk = chunks[location.chunk];
     return Map.unmodifiable({
       for (final column in _schema)
         column.name: chunk.columns[column.name]!.valueAt(location.row),
@@ -411,12 +395,12 @@ class DataFrame {
   /// frame.values(price * qty); // [10.0, 4.0, 30.0]
   /// ```
   List<T> values<T>(Expr<T> source) {
-    source._validate(_schema);
-    _flushPending();
+    source.validate(_schema);
+    flushPending();
     final out = <T>[];
-    for (final chunk in _chunks) {
-      final series = source._series(chunk);
-      final deleted = _deleted[chunk.id];
+    for (final chunk in chunks) {
+      final series = source.series(chunk);
+      final deleted = this.deleted[chunk.id];
       for (var row = 0; row < series.length; row++) {
         if (deleted != null && deleted[row]) continue;
         out.add(series.valueAt(row) as T);
@@ -427,11 +411,11 @@ class DataFrame {
 
   /// Returns [column]'s live values as one contiguous typed series.
   Series<Object?> toSeries(Column<Object?> column) {
-    _schema._indexOf(column);
-    _flushPending();
+    _schema.indexOf(column);
+    flushPending();
     final pieces = <_Piece>[];
-    for (final chunk in _chunks) {
-      final deleted = _deleted[chunk.id];
+    for (final chunk in chunks) {
+      final deleted = this.deleted[chunk.id];
       pieces.add(_Piece(chunk,
           deleted == null ? _allRows(chunk.length) : (~deleted).toIndices()));
     }
@@ -451,22 +435,22 @@ class DataFrame {
   ///   ..set(name, 'ada'));
   /// ```
   void add(void Function(RowBuilder row) fill) {
-    final row = _rowBuilder ??= RowBuilder._(this);
-    final generation = ++row._generation;
+    final row = _rowBuilder ??= RowBuilder.internal(this);
+    final generation = ++row.generation;
     fill(row);
-    for (var i = 0; i < _builders.length; i++) {
-      if (row._stamps[i] == generation) continue;
-      final column = _builders[i].column;
+    for (var i = 0; i < builders.length; i++) {
+      if (row.stamps[i] == generation) continue;
+      final column = builders[i].column;
       if (!column.isNullable) {
         throw ArgumentError('Missing value for column $column');
       }
-      _builders[i].stageNull();
+      builders[i].stageNull();
     }
-    for (final builder in _builders) {
+    for (final builder in builders) {
       builder.commit();
     }
     _pendingLength++;
-    if (_pendingLength >= _chunkSize) _flushPending();
+    if (_pendingLength >= chunkSize) flushPending();
   }
 
   /// Changes the value of [column] in live row [row] to [value].
@@ -480,7 +464,7 @@ class DataFrame {
   /// people.set(age, 0, 37);
   /// ```
   void set<T>(Column<T> column, int row, T value) =>
-      _edit(row, {_schema._indexOf(column): value});
+      edit(row, {_schema.indexOf(column): value});
 
   /// Changes several cells of live row [row] at once: only the columns
   /// [fill] sets change. Every value is checked before any changes, so a
@@ -493,17 +477,17 @@ class DataFrame {
   /// ```
   void update(int row, void Function(RowBuilder row) fill) {
     final edits = <int, Object?>{};
-    fill(RowBuilder._(this).._edits = edits);
-    _edit(row, edits);
+    fill(RowBuilder.internal(this)..edits = edits);
+    edit(row, edits);
   }
 
   /// Marks live row [index] as deleted.
   ///
   /// Row data stays in its chunk until [compact] is called.
   void deleteRow(int index) {
-    _flushPending();
-    final location = _locationAt(index);
-    _deleteStored(_chunks[location.chunk], location.row);
+    flushPending();
+    final location = locationAt(index);
+    _deleteStored(chunks[location.chunk], location.row);
   }
 
   /// Marks every live row matching [where] as deleted, in one pass, and
@@ -514,14 +498,14 @@ class DataFrame {
   /// observations.deleteWhere(seen.lt(cutoff)); // a sliding window
   /// ```
   int deleteWhere(Condition where) {
-    _flushPending();
+    flushPending();
     final condition = _prepare(where);
-    final selections = _selections(condition);
+    final selections = this.selections(condition);
     var count = 0;
-    for (var i = 0; i < _chunks.length; i++) {
-      final chunk = _chunks[i];
+    for (var i = 0; i < chunks.length; i++) {
+      final chunk = chunks[i];
       final selected = selections[i];
-      final deleted = _deleted[chunk.id];
+      final deleted = this.deleted[chunk.id];
       for (final row in selected.toIndices()) {
         if (deleted != null && deleted[row]) continue;
         _deleteStored(chunk, row);
@@ -533,28 +517,29 @@ class DataFrame {
 
   /// The number of rows deleted but still stored, until [compact] drops
   /// them.
-  int get deletedCount => _deletedCount;
+  int get deletedCount => deletedCounter;
 
   /// The share of stored rows that are deleted, from 0 to 1: a guide to
   /// when [compact] is worth its cost.
   double get deadRatio =>
-      physicalLength == 0 ? 0 : _deletedCount / physicalLength;
+      physicalLength == 0 ? 0 : deletedCounter / physicalLength;
 
   /// Marks stored [row] of [chunk] deleted and takes it out of everything
   /// kept current.
-  void _deleteStored(_FrameSegment chunk, int row) {
-    (_deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
-    _deletedCount++;
-    _livePrefix = null;
-    for (final live in _liveGroups) {
-      live._onRowDeleted(chunk, row);
+  void _deleteStored(FrameSegment chunk, int row) {
+    (deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
+    deletedCounter++;
+    livePrefix = null;
+    for (final live in liveGroups) {
+      live.onRowDeleted(chunk, row);
     }
-    for (final ranges in _rangeTotals) {
-      ranges._onChunkChanged(chunk);
+    for (final ranges in rangeTotals) {
+      ranges.onChunkChanged(chunk);
     }
-    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+    for (final MapEntry(key: source, value: tracking)
+        in this.tracking.entries) {
       if (!tracking.anyWarm) continue;
-      final value = source._valueAt(chunk, row);
+      final value = source.valueAt(chunk, row);
       if (value != null) tracking.removeValue(value, chunk, this, source);
     }
   }
@@ -564,7 +549,7 @@ class DataFrame {
   /// A numeric column keeps running totals unless [track] is false.
   /// Returns the handle so it can be used straight away.
   Column<T> addColumn<T>(Column<T> column, T fill, {bool track = true}) {
-    _flushPending();
+    flushPending();
     return _addColumn(
         column, (segment) => List<Object?>.filled(segment.length, fill), track);
   }
@@ -582,27 +567,28 @@ class DataFrame {
   /// ```
   Column<T> addColumnFrom<T>(Column<T> column, Expr<T> source,
       {bool track = true}) {
-    source._validate(_schema);
+    source.validate(_schema);
     final fits = switch (column.kind) {
-      ColumnKind.ints || ColumnKind.longs => _isWhole(source._kind),
+      ColumnKind.ints || ColumnKind.longs => isWhole(source.resultKind),
       ColumnKind.floats ||
       ColumnKind.doubles =>
-        source._kind == ColumnKind.floats || source._kind == ColumnKind.doubles,
+        source.resultKind == ColumnKind.floats ||
+            source.resultKind == ColumnKind.doubles,
       ColumnKind.strings ||
       ColumnKind.bools ||
       ColumnKind.bytes ||
       ColumnKind.dateTimes ||
       ColumnKind.dates ||
       ColumnKind.durations =>
-        source._kind == column.kind,
+        source.resultKind == column.kind,
     };
     if (!fits) {
       throw ArgumentError.value('$source', 'source',
-          'Values of kind ${source._kind.label} do not fit column $column');
+          'Values of kind ${source.resultKind.label} do not fit column $column');
     }
-    _flushPending();
+    flushPending();
     return _addColumn(column, (segment) {
-      final series = source._series(segment);
+      final series = source.series(segment);
       return [
         for (var row = 0; row < series.length; row++) series.valueAt(row)
       ];
@@ -610,55 +596,55 @@ class DataFrame {
   }
 
   Column<T> _addColumn<T>(Column<T> column,
-      List<Object?> Function(_FrameSegment segment) valuesOf, bool track) {
-    final schema = Schema._([..._schema, column]);
+      List<Object?> Function(FrameSegment segment) valuesOf, bool track) {
+    final schema = Schema.internal([..._schema, column]);
     final built = <Series<Object?>>[];
     // build every chunk first, so a value that does not fit changes nothing
-    for (final segment in _chunks) {
-      final builder = _ColumnBuilder.of(column, segment.length);
+    for (final segment in chunks) {
+      final builder = ColumnBuilder.of(column, segment.length);
       builder.load(valuesOf(segment), 0, segment.length);
       built.add(builder.build());
     }
-    for (var i = 0; i < _chunks.length; i++) {
-      final segment = _chunks[i];
+    for (var i = 0; i < chunks.length; i++) {
+      final segment = chunks[i];
       final series = built[i];
       // new chunk map; other frames may share the old one
-      _chunks[i] = _FrameSegment(
-        _SeriesChunk({...segment.columns, column.name: series}),
+      chunks[i] = FrameSegment(
+        SeriesChunk({...segment.columns, column.name: series}),
         segment.id,
       );
     }
     _schema = schema;
-    _builders = [..._builders, _ColumnBuilder.of(column, _chunkSize)];
+    builders = [...builders, ColumnBuilder.of(column, chunkSize)];
     _rowBuilder = null;
     _segmentsById = null;
     _positionsById = null;
-    if (column.kind.isNumeric && _aggregateCaching && track) {
-      _trackDefaults(column);
+    if (column.kind.isNumeric && aggregateCaching && track) {
+      trackDefaults(column);
     }
     return column;
   }
 
   /// Removes [column] from every row.
   void removeColumn(Column<Object?> column) {
-    final index = _schema._indexOf(column);
-    _flushPending();
-    _schema = Schema._([..._schema]..removeAt(index));
-    for (var i = 0; i < _chunks.length; i++) {
-      final segment = _chunks[i];
-      _chunks[i] = _FrameSegment(
-        _SeriesChunk({...segment.columns}..remove(column.name)),
+    final index = _schema.indexOf(column);
+    flushPending();
+    _schema = Schema.internal([..._schema]..removeAt(index));
+    for (var i = 0; i < chunks.length; i++) {
+      final segment = chunks[i];
+      chunks[i] = FrameSegment(
+        SeriesChunk({...segment.columns}..remove(column.name)),
         segment.id,
       );
     }
-    _builders = [..._builders]..removeAt(index);
+    builders = [...builders]..removeAt(index);
     _rowBuilder = null;
     _segmentsById = null;
     _positionsById = null;
-    _tracking.removeWhere((source, _) => source._uses(column.name));
-    _indexes.removeWhere((index) => index.source._uses(column.name));
-    _liveGroups.removeWhere((live) => live._uses(column.name));
-    _rangeTotals.removeWhere((ranges) => ranges._uses(column.name));
+    tracking.removeWhere((source, _) => source.uses(column.name));
+    indexes.removeWhere((index) => index.source.uses(column.name));
+    liveGroups.removeWhere((live) => live.uses(column.name));
+    rangeTotals.removeWhere((ranges) => ranges.uses(column.name));
   }
 
   // tracking
@@ -684,14 +670,14 @@ class DataFrame {
   /// frame.track(sumOfSquares.over(price)); // your own monoid
   /// ```
   void track(Trackable target) {
-    if (!_aggregateCaching) {
+    if (!aggregateCaching) {
       throw StateError('Frames over shared series cannot track totals');
     }
     final monoids = _monoidsOf(target);
-    _flushPending();
+    flushPending();
     for (final (source, monoid) in monoids) {
-      final tracking = _tracking[source] ??= _ColumnTracking();
-      tracking.add(monoid, source._kind, this, source);
+      final tracking = this.tracking[source] ??= ColumnTracking();
+      tracking.add(monoid, source.resultKind, this, source);
     }
   }
 
@@ -704,14 +690,14 @@ class DataFrame {
   void untrack(Trackable target) {
     switch (target) {
       case Expr<Object?>():
-        target._validate(_schema);
-        _tracking.remove(target);
+        target.validate(_schema);
+        tracking.remove(target);
       case Agg<Object?>():
         for (final (source, monoid) in _monoidsOf(target)) {
-          final tracking = _tracking[source];
+          final tracking = this.tracking[source];
           if (tracking == null) continue;
           tracking.remove(monoid);
-          if (tracking.isEmpty) _tracking.remove(source);
+          if (tracking.isEmpty) this.tracking.remove(source);
         }
     }
   }
@@ -721,11 +707,11 @@ class DataFrame {
   bool isTracked(Trackable target) {
     switch (target) {
       case Expr<Object?>():
-        target._validate(_schema);
-        return _tracking[target]?.hasDefaults(target._kind) ?? false;
+        target.validate(_schema);
+        return tracking[target]?.hasDefaults(target.resultKind) ?? false;
       case Agg<Object?>():
         return _monoidsOf(target)
-            .every((entry) => _tracking[entry.$1]?.contains(entry.$2) ?? false);
+            .every((entry) => tracking[entry.$1]?.contains(entry.$2) ?? false);
     }
   }
 
@@ -739,18 +725,18 @@ class DataFrame {
   /// frame.compute((price * qty).sum() / qty.sum());
   /// ```
   T compute<T>(Agg<T> agg) {
-    for (final part in agg._parts) {
-      part.source?._validate(_schema);
+    for (final part in agg.parts) {
+      part.source?.validate(_schema);
     }
-    _flushPending();
-    final known = <_AggPart, Object?>{};
-    return agg._finish([
-      for (final part in agg._parts)
+    flushPending();
+    final known = <AggPart, Object?>{};
+    return agg.finish([
+      for (final part in agg.parts)
         known.putIfAbsent(part, () => _computePart(part)),
     ]);
   }
 
-  Object? _computePart(_AggPart part) {
+  Object? _computePart(AggPart part) {
     final source = part.source;
     if (source == null) return length;
     return switch (part.aggregation) {
@@ -759,7 +745,7 @@ class DataFrame {
       final Derived<Object?, Object?> derived => derived.compute([
           for (final monoid in derived.parts) _foldMonoid(source, monoid),
         ]),
-      _MedianAggregation() => _foldMedian(source),
+      MedianAggregation() => _foldMedian(source),
       final other => throw ArgumentError.value(
           other, 'aggregation', 'Build aggregations from Monoid or Derived'),
     };
@@ -769,7 +755,7 @@ class DataFrame {
   /// current, otherwise a scan of this monoid alone.
   Object? _foldMonoid(
       Expr<Object?> source, Monoid<Object?, Object?, Object?> monoid) {
-    final tracking = _aggregateCaching ? _tracking[source] : null;
+    final tracking = aggregateCaching ? this.tracking[source] : null;
     final tracker = tracking == null ? null : tracking[monoid];
     if (tracker != null) {
       // the first read counts the rows; later edits keep the result current
@@ -777,9 +763,8 @@ class DataFrame {
       if (!tracker.broken) return tracker.result(monoid, this, source);
     }
     var state = monoid.identity;
-    for (final chunk in _chunks) {
-      final part =
-          _foldSeries(monoid, source._series(chunk), _deleted[chunk.id]);
+    for (final chunk in chunks) {
+      final part = foldSeries(monoid, source.series(chunk), deleted[chunk.id]);
       state = monoid.combine(state, part);
     }
     return monoid.result(state);
@@ -788,12 +773,13 @@ class DataFrame {
   /// The median of [source]: the tracker's when one is current, else by
   /// selection over the live rows.
   double? _foldMedian(Expr<Object?> source) {
-    final tracker = _aggregateCaching ? (_tracking[source]?[_median]) : null;
+    final tracker =
+        aggregateCaching ? (tracking[source]?[medianAggregation]) : null;
     if (tracker != null) {
       if (!tracker.warm) tracker.warmUp(this, source);
-      return tracker.result(_median, this, source) as double?;
+      return tracker.result(medianAggregation, this, source) as double?;
     }
-    return _scanMedian(this, source);
+    return scanMedian(this, source);
   }
 
   /// The (source, aggregation) pairs [target] is kept current by: monoids,
@@ -802,21 +788,22 @@ class DataFrame {
       Trackable target) {
     switch (target) {
       case Expr<Object?>():
-        target._validate(_schema);
-        if (!target._kind.isNumeric) {
+        target.validate(_schema);
+        if (!target.resultKind.isNumeric) {
           throw ArgumentError.value('$target', 'target',
               'Only numeric columns have default totals; track an Agg');
         }
         return [
-          for (final monoid in _ColumnTracking.numericDefaults(target._kind))
+          for (final monoid
+              in ColumnTracking.numericDefaults(target.resultKind))
             (target, monoid),
         ];
       case Agg<Object?>():
         return [
-          for (final part in target._parts)
+          for (final part in target.parts)
             if (part.source case final source?)
               for (final monoid in _partsOf(part.aggregation))
-                (source.._validate(_schema), monoid),
+                (source..validate(_schema), monoid),
         ];
     }
   }
@@ -828,15 +815,15 @@ class DataFrame {
       switch (aggregation) {
         Monoid<Object?, Object?, Object?>() => [aggregation],
         Derived<Object?, Object?>() => aggregation.parts,
-        _MedianAggregation() => [aggregation],
+        MedianAggregation() => [aggregation],
         _ => throw ArgumentError.value(aggregation, 'aggregation',
             'Build aggregations from Monoid or Derived'),
       };
 
-  void _trackDefaults(Expr<Object?> source) {
-    final tracking = _tracking[source] ??= _ColumnTracking();
-    for (final monoid in _ColumnTracking.numericDefaults(source._kind)) {
-      tracking.add(monoid, source._kind, this, source);
+  void trackDefaults(Expr<Object?> source) {
+    final tracking = this.tracking[source] ??= ColumnTracking();
+    for (final monoid in ColumnTracking.numericDefaults(source.resultKind)) {
+      tracking.add(monoid, source.resultKind, this, source);
     }
   }
 
@@ -852,9 +839,9 @@ class DataFrame {
   /// ```
   DataFrame sort(List<SortKey> keys) {
     final rows = _sortRows(keys);
-    final columns = [for (final key in keys) _SortColumn.of(key, rows)];
-    final order = _sortedOrder(columns, rows.length);
-    return _parallelSorted(rows, order) ??
+    final columns = [for (final key in keys) SortColumn.of(key, rows)];
+    final order = sortedOrder(columns, rows.length);
+    return parallelSorted(rows, order) ??
         _gatherFrame(rows, order, sameRows: true);
   }
 
@@ -869,12 +856,12 @@ class DataFrame {
   DataFrame top(int count, List<SortKey> keys) {
     RangeError.checkNotNegative(count, 'count');
     final rows = _sortRows(keys);
-    final columns = [for (final key in keys) _SortColumn.of(key, rows)];
+    final columns = [for (final key in keys) SortColumn.of(key, rows)];
     // one number key without nulls: heap straight on the raw keys
     if (columns case [final only] when !only.isText && only.nulls == null) {
-      return _gatherFrame(rows, _topByKeys(only.keys, count), sameRows: false);
+      return _gatherFrame(rows, topByKeys(only.keys, count), sameRows: false);
     }
-    final order = _topRows(rows.length, count, (a, b) {
+    final order = topRows(rows.length, count, (a, b) {
       for (final column in columns) {
         final result = column.compare(a, b);
         if (result != 0) return result;
@@ -888,111 +875,111 @@ class DataFrame {
   /// as `price * qty`, kept current as rows are added and deleted. Asking
   /// again for the same source returns the same index.
   SortedIndex<T> index<T>(Expr<T> source) {
-    source._validate(_schema);
-    if (!_aggregateCaching) {
+    source.validate(_schema);
+    if (!aggregateCaching) {
       throw StateError('Frames over shared series cannot keep indexes');
     }
-    for (final index in _indexes) {
+    for (final index in indexes) {
       if (index.source == source) return index as SortedIndex<T>;
     }
-    final index = SortedIndex<T>._(this, source);
-    _indexes.add(index);
+    final index = SortedIndex<T>.internal(this, source);
+    indexes.add(index);
     return index;
   }
 
   /// Stops maintaining the index over [source].
   void dropIndex(Expr<Object?> source) {
-    source._validate(_schema);
-    _indexes.removeWhere((index) => index.source == source);
+    source.validate(_schema);
+    indexes.removeWhere((index) => index.source == source);
   }
 
-  _RowSet _sortRows(List<SortKey> keys) {
+  RowSet _sortRows(List<SortKey> keys) {
     if (keys.isEmpty) throw ArgumentError('Sort by at least one column');
     for (final key in keys) {
-      key.source._validate(_schema);
+      key.source.validate(_schema);
     }
-    return _RowSet.live(this);
+    return RowSet.live(this);
   }
 
   /// Copies [rows] into a new frame in [order].
   ///
   /// When [sameRows], the result holds exactly this frame's live rows, so
   /// running totals are copied rather than recounted.
-  DataFrame _gatherFrame(_RowSet rows, Int32List order,
+  DataFrame _gatherFrame(RowSet rows, Int32List order,
       {required bool sameRows}) {
-    final chunks = <_FrameSegment>[];
+    final chunks = <FrameSegment>[];
     // source arrays are looked up once per column, not once per chunk
     final gatherers = {
       for (final column in _schema)
-        column.name: _Gatherer.of(column, [
+        column.name: Gatherer.of(column, [
           for (final chunk in rows.chunks) chunk.columns[column.name]!,
         ]),
     };
-    for (var start = 0; start < order.length; start += _chunkSize) {
+    for (var start = 0; start < order.length; start += chunkSize) {
       final end =
-          start + _chunkSize < order.length ? start + _chunkSize : order.length;
+          start + chunkSize < order.length ? start + chunkSize : order.length;
       final sourceOf = Int32List(end - start);
       final rowOf = Int32List(end - start);
       for (var i = start; i < end; i++) {
         sourceOf[i - start] = rows.chunkOf[order[i]];
         rowOf[i - start] = rows.rowOf[order[i]];
       }
-      chunks.add(_FrameSegment(
-        _SeriesChunk({
+      chunks.add(FrameSegment(
+        SeriesChunk({
           for (final column in _schema)
             column.name: gatherers[column.name]!.build(sourceOf, rowOf),
         }),
-        _newSegmentId(),
+        newSegmentId(),
       ));
     }
-    if (!sameRows) return _fromSelectedChunks(chunks);
-    return DataFrame._(
+    if (!sameRows) return fromSelectedChunks(chunks);
+    return DataFrame.internal(
       _schema,
-      _chunkSize,
+      chunkSize,
       chunks,
       {},
       {
-        for (final MapEntry(:key, :value) in _tracking.entries)
+        for (final MapEntry(:key, :value) in tracking.entries)
           key: value.copy(),
       },
-      _aggregateCaching,
-    ).._workers = _workers;
+      aggregateCaching,
+    )..workers = workers;
   }
 
   /// A new frame of the first [count] picks: its row `i` is row
   /// `rowOf[i]` of this frame's chunk `chunkOf[i]`.
-  DataFrame _gatherPicked(Int32List chunkOf, Int32List rowOf, int count) {
+  DataFrame gatherPicked(Int32List chunkOf, Int32List rowOf, int count) {
     // source arrays are looked up once per column, not once per chunk
     final gatherers = {
       for (final column in _schema)
-        column.name: _Gatherer.of(column, [
-          for (final chunk in _chunks) chunk.columns[column.name]!,
+        column.name: Gatherer.of(column, [
+          for (final chunk in this.chunks) chunk.columns[column.name]!,
         ]),
     };
-    final chunks = <_FrameSegment>[];
-    for (var start = 0; start < count; start += _chunkSize) {
-      final end = start + _chunkSize < count ? start + _chunkSize : count;
+    final chunks = <FrameSegment>[];
+    for (var start = 0; start < count; start += chunkSize) {
+      final end = start + chunkSize < count ? start + chunkSize : count;
       final sources = Int32List.sublistView(chunkOf, start, end);
       final rows = Int32List.sublistView(rowOf, start, end);
-      chunks.add(_FrameSegment(
-        _SeriesChunk({
+      chunks.add(FrameSegment(
+        SeriesChunk({
           for (final column in _schema)
             column.name: gatherers[column.name]!.build(sources, rows),
         }),
-        _newSegmentId(),
+        newSegmentId(),
       ));
     }
-    return _fromSelectedChunks(chunks);
+    return fromSelectedChunks(chunks);
   }
 
   /// Where the chunk with segment [id] sits among this frame's chunks.
-  int _chunkPosition(int id) => (_positionsById ??= {
-        for (var i = 0; i < _chunks.length; i++) _chunks[i].id: i,
+  int chunkPosition(int id) => (_positionsById ??= {
+        for (var i = 0; i < chunks.length; i++) chunks[i].id: i,
       })[id]!;
 
   /// Returns the chunk with segment [id].
-  _FrameSegment _segment(int id) =>
-      (_segmentsById ??= {for (final chunk in _chunks) chunk.id: chunk})[id]!;
+  FrameSegment segment(int id) =>
+      (_segmentsById ??= {for (final chunk in chunks) chunk.id: chunk})[id]!;
 
   // querying
 
@@ -1006,11 +993,11 @@ class DataFrame {
     final condition = _prepare(where);
     final output = Bitset(length);
     var logicalRow = 0;
-    final selections = _selections(condition);
-    for (var i = 0; i < _chunks.length; i++) {
-      final chunk = _chunks[i];
+    final selections = this.selections(condition);
+    for (var i = 0; i < chunks.length; i++) {
+      final chunk = chunks[i];
       final selected = selections[i];
-      final deleted = _deleted[chunk.id];
+      final deleted = this.deleted[chunk.id];
       if (deleted == null) {
         output.orAt(logicalRow, selected);
         logicalRow += chunk.length;
@@ -1033,23 +1020,23 @@ class DataFrame {
   /// ```
   DataFrame filter(Condition where) {
     final condition = _prepare(where);
-    final selectedChunks = <_FrameSegment>[];
-    final selections = _selections(condition);
-    if (_activePool != null) {
+    final selectedChunks = <FrameSegment>[];
+    final selections = this.selections(condition);
+    if (activePool != null) {
       final live = [
-        for (var i = 0; i < _chunks.length; i++)
-          _liveRows(selections[i], _chunks[i]),
+        for (var i = 0; i < chunks.length; i++)
+          _liveRows(selections[i], chunks[i]),
       ];
-      if (_parallelFilter(live) case final frame?) return frame;
+      if (parallelFilter(live) case final frame?) return frame;
     }
-    for (var i = 0; i < _chunks.length; i++) {
+    for (var i = 0; i < chunks.length; i++) {
       _appendSelectedChunk(
-        _chunks[i],
-        _liveRows(selections[i], _chunks[i]).toIndices(),
+        chunks[i],
+        _liveRows(selections[i], chunks[i]).toIndices(),
         selectedChunks,
       );
     }
-    return _fromSelectedChunks(selectedChunks);
+    return fromSelectedChunks(selectedChunks);
   }
 
   /// Returns a lightweight view of the rows selected by [where].
@@ -1058,15 +1045,15 @@ class DataFrame {
   /// faster than [filter] when you only need to read or total the results.
   DataFrameView view(Condition where) {
     final condition = _prepare(where);
-    final rows = <_RowPointer>[];
-    final selections = _selections(condition);
-    for (var i = 0; i < _chunks.length; i++) {
-      final chunk = _chunks[i];
+    final rows = <RowPointer>[];
+    final selections = this.selections(condition);
+    for (var i = 0; i < chunks.length; i++) {
+      final chunk = chunks[i];
       for (final row in _liveRows(selections[i], chunk).toIndices()) {
-        rows.add(_RowPointer(chunk, row));
+        rows.add(RowPointer(chunk, row));
       }
     }
-    return DataFrameView._(this, _schema, rows);
+    return DataFrameView.internal(this, _schema, rows);
   }
 
   /// [agg] over any range of live rows, kept current as rows are added,
@@ -1083,11 +1070,11 @@ class DataFrame {
   /// peaks.buckets(800);     // one peak per pixel column of a chart
   /// ```
   RangeTotals<T> ranges<T>(Agg<T> agg) {
-    for (final part in agg._parts) {
-      part.source?._validate(_schema);
+    for (final part in agg.parts) {
+      part.source?.validate(_schema);
     }
-    final ranges = RangeTotals<T>._(this, agg);
-    _rangeTotals.add(ranges);
+    final ranges = RangeTotals<T>.internal(this, agg);
+    rangeTotals.add(ranges);
     return ranges;
   }
 
@@ -1105,47 +1092,47 @@ class DataFrame {
       throw ArgumentError.value(keys, 'keys', 'Group by at least one column');
     }
     for (final key in keys) {
-      key._validate(_schema);
+      key.validate(_schema);
     }
-    return GroupBy._(this, List.unmodifiable(keys));
+    return GroupBy.internal(this, List.unmodifiable(keys));
   }
 
   Condition _prepare(Condition condition) {
-    _flushPending();
-    condition._validate(_schema);
+    flushPending();
+    condition.validate(_schema);
     return condition;
   }
 
   /// Returns the live rows of [chunk] among [selected].
-  Bitset _liveRows(Bitset selected, _FrameSegment chunk) {
-    final deleted = _deleted[chunk.id];
+  Bitset _liveRows(Bitset selected, FrameSegment chunk) {
+    final deleted = this.deleted[chunk.id];
     return deleted == null ? selected : selected.andNot(deleted);
   }
 
   void _appendSelectedChunk(
-    _FrameSegment source,
+    FrameSegment source,
     List<int> selectedRows,
-    List<_FrameSegment> output,
+    List<FrameSegment> output,
   ) {
     if (selectedRows.isEmpty) return;
-    for (var start = 0; start < selectedRows.length; start += _chunkSize) {
-      final end = (start + _chunkSize).clamp(0, selectedRows.length).toInt();
+    for (var start = 0; start < selectedRows.length; start += chunkSize) {
+      final end = (start + chunkSize).clamp(0, selectedRows.length).toInt();
       final indices = selectedRows.sublist(start, end);
-      output.add(_FrameSegment(
-        _SeriesChunk({
+      output.add(FrameSegment(
+        SeriesChunk({
           for (final column in _schema)
             column.name: _takeSeries(source.columns[column.name]!, indices),
         }),
-        _newSegmentId(),
+        newSegmentId(),
       ));
     }
   }
 
   /// Wraps already-typed [chunks] in a new frame with this frame's schema.
   /// The new frame tracks the same monoids, counted from its own rows.
-  DataFrame _fromSelectedChunks(List<_FrameSegment> chunks) {
+  DataFrame fromSelectedChunks(List<FrameSegment> chunks) {
     final tracking = {
-      for (final MapEntry(:key, :value) in _tracking.entries)
+      for (final MapEntry(:key, :value) in this.tracking.entries)
         key: value.fresh(),
     };
     for (final MapEntry(key: source, value: columnTracking)
@@ -1154,8 +1141,8 @@ class DataFrame {
         columnTracking.addChunk(chunk, source, null);
       }
     }
-    return DataFrame._(_schema, _chunkSize, chunks, {}, tracking, true)
-      .._workers = _workers;
+    return DataFrame.internal(_schema, chunkSize, chunks, {}, tracking, true)
+      ..workers = workers;
   }
 
   static Series<Object?> _takeSeries(
@@ -1178,7 +1165,8 @@ class DataFrame {
   /// Instant when tracked, otherwise a typed scan. [source] can be a column
   /// or an expression such as `price * qty`.
   num sum(Expr<num?> source) =>
-      _value(source, _ColumnTracking.numericDefaults(source._kind)[1]) as num;
+      _value(source, ColumnTracking.numericDefaults(source.resultKind)[1])
+          as num;
 
   /// Returns the number of live rows where [source] holds a value.
   int count(Expr<Object?> source) => _value(source, Monoids.count) as int;
@@ -1194,8 +1182,8 @@ class DataFrame {
   /// empty. Instant when `source.median()` is tracked, otherwise found
   /// without sorting.
   double? median(Expr<num?> source) {
-    source._validate(_schema);
-    _flushPending();
+    source.validate(_schema);
+    flushPending();
     return _foldMedian(source);
   }
 
@@ -1208,8 +1196,8 @@ class DataFrame {
       _value(source, Monoids.max<num>()) as T?;
 
   Object? _value(Expr<Object?> source, Monoid<Object?, Object?, Object?> m) {
-    source._validate(_schema);
-    _flushPending();
+    source.validate(_schema);
+    flushPending();
     return _foldMonoid(source, m);
   }
 
@@ -1243,9 +1231,9 @@ class DataFrame {
       List<Expr<Object?>>? otherOn,
       Keep keep = Keep.everyLeftRow,
       Map<Column<Object?>, String> rename = const {}}) {
-    _flushPending();
-    other._flushPending();
-    return _join(other, on, otherOn ?? on, keep, rename);
+    flushPending();
+    other.flushPending();
+    return joinRows(other, on, otherOn ?? on, keep, rename);
   }
 
   /// Combines this frame and [other] by linking their chunks.
@@ -1253,33 +1241,33 @@ class DataFrame {
   /// Both frames must declare the same columns. Nothing is copied, and later
   /// edits to either frame stay local to it.
   DataFrame concat(DataFrame other) {
-    _flushPending();
-    other._flushPending();
-    if (!_schema._sameColumns(other._schema)) {
+    flushPending();
+    other.flushPending();
+    if (!_schema.sameColumns(other._schema)) {
       throw ArgumentError(
           'Frames must have the same columns: $_schema vs ${other._schema}');
     }
     final (leftChunks, leftDeletes) = _copySegmentsForConcat(this);
     final (rightChunks, rightDeletes) = _copySegmentsForConcat(other);
     // monoids tracked on both sides, joined left then right
-    final aggregateCaching = _aggregateCaching && other._aggregateCaching;
-    final tracking = <Expr<Object?>, _ColumnTracking>{};
+    final aggregateCaching = this.aggregateCaching && other.aggregateCaching;
+    final tracking = <Expr<Object?>, ColumnTracking>{};
     if (aggregateCaching) {
-      for (final MapEntry(key: source, value: left) in _tracking.entries) {
-        final right = other._tracking[source];
+      for (final MapEntry(key: source, value: left) in this.tracking.entries) {
+        final right = other.tracking[source];
         if (right == null) continue;
         final merged = left.merge(right);
         if (!merged.isEmpty) tracking[source] = merged;
       }
     }
-    return DataFrame._(
+    return DataFrame.internal(
       _schema,
-      _chunkSize,
+      chunkSize,
       [...leftChunks, ...rightChunks],
       {...leftDeletes, ...rightDeletes},
       tracking,
       aggregateCaching,
-    ).._workers = _workers;
+    )..workers = workers;
   }
 
   /// Drops deleted rows and merges small chunks to free memory.
@@ -1289,26 +1277,26 @@ class DataFrame {
   /// straight between typed arrays. Values never change, so running totals
   /// carry over untouched.
   void compact() {
-    _flushPending();
-    final output = <_FrameSegment>[];
+    flushPending();
+    final output = <FrameSegment>[];
     final pieces = <_Piece>[];
     var pendingRows = 0;
 
     void emit() {
       if (pieces.isEmpty) return;
-      output.add(_FrameSegment(
-        _SeriesChunk({
+      output.add(FrameSegment(
+        SeriesChunk({
           for (final column in _schema) column.name: _gather(column, pieces),
         }),
-        _newSegmentId(),
+        newSegmentId(),
       ));
       pieces.clear();
       pendingRows = 0;
     }
 
-    for (final chunk in _chunks) {
-      final deleted = _deleted[chunk.id];
-      if (deleted == null && chunk.length * 2 >= _chunkSize) {
+    for (final chunk in chunks) {
+      final deleted = this.deleted[chunk.id];
+      if (deleted == null && chunk.length * 2 >= chunkSize) {
         emit();
         output.add(chunk);
         continue;
@@ -1316,34 +1304,34 @@ class DataFrame {
       var rows =
           deleted == null ? _allRows(chunk.length) : (~deleted).toIndices();
       while (rows.isNotEmpty) {
-        final room = _chunkSize - pendingRows;
+        final room = chunkSize - pendingRows;
         final taken = rows.length <= room ? rows : rows.sublist(0, room);
         pieces.add(_Piece(chunk, taken));
         pendingRows += taken.length;
         rows = rows.length <= room ? const [] : rows.sublist(room);
-        if (pendingRows == _chunkSize) emit();
+        if (pendingRows == chunkSize) emit();
       }
     }
     emit();
 
-    _chunks
+    chunks
       ..clear()
       ..addAll(output);
-    _storedRows = output.fold(0, (total, chunk) => total + chunk.length);
-    _deleted.clear();
-    _deletedCount = 0;
-    _livePrefix = null;
+    storedRows = output.fold(0, (total, chunk) => total + chunk.length);
+    deleted.clear();
+    deletedCounter = 0;
+    livePrefix = null;
     _segmentsById = null;
     _positionsById = null;
-    _layout++;
-    for (final tracking in _tracking.values) {
+    layout++;
+    for (final tracking in this.tracking.values) {
       tracking.chunksChanged();
     }
   }
 
   /// Copies the [pieces] rows of [column] into one typed series.
   static Series<Object?> _gather(Column<Object?> column, List<_Piece> pieces) =>
-      _retag(column.kind, _gatherStored(column, pieces));
+      retag(column.kind, _gatherStored(column, pieces));
 
   static Series<Object?> _gatherStored(
       Column<Object?> column, List<_Piece> pieces) {
@@ -1351,7 +1339,7 @@ class DataFrame {
     final total = pieces.fold(0, (count, piece) => count + piece.rows.length);
     final nulls = _gatherNulls(name, pieces, total);
     var at = 0;
-    switch (_storageKind(column.kind)) {
+    switch (storageKind(column.kind)) {
       case ColumnKind.dateTimes || ColumnKind.dates || ColumnKind.durations:
         throw StateError('Not a storage kind');
       case ColumnKind.ints:
@@ -1401,7 +1389,7 @@ class DataFrame {
       case ColumnKind.strings:
         final text = TextSeries.gather(name, [
           for (final piece in pieces)
-            (_packedOf(piece.series(name)), piece.rows),
+            (packedOf(piece.series(name)), piece.rows),
         ]);
         return StringSeries.fromText(name, text, nulls: nulls);
       case ColumnKind.bytes:
@@ -1448,71 +1436,72 @@ class DataFrame {
 
   /// Writes column-ordered [values] through the typed builders, chunk by
   /// chunk.
-  void _load(List<List<Object?>> values) {
+  void load(List<List<Object?>> values) {
     final rowCount = values.isEmpty ? 0 : values.first.length;
-    for (var start = 0; start < rowCount; start += _chunkSize) {
-      final end = (start + _chunkSize).clamp(0, rowCount).toInt();
-      for (var i = 0; i < _builders.length; i++) {
-        _builders[i].load(values[i], start, end);
+    for (var start = 0; start < rowCount; start += chunkSize) {
+      final end = (start + chunkSize).clamp(0, rowCount).toInt();
+      for (var i = 0; i < builders.length; i++) {
+        builders[i].load(values[i], start, end);
       }
       _pendingLength = end - start;
-      _flushPending();
+      flushPending();
     }
   }
 
-  void _flushPending() {
+  void flushPending() {
     if (_pendingLength == 0) return;
     final series = <String, Series<Object?>>{
-      for (final builder in _builders) builder.column.name: builder.build(),
+      for (final builder in builders) builder.column.name: builder.build(),
     };
-    _addChunk(series);
-    final chunk = _chunks.last;
-    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+    addChunk(series);
+    final chunk = chunks.last;
+    for (final MapEntry(key: source, value: tracking)
+        in this.tracking.entries) {
       tracking.addChunk(chunk, source, null);
     }
     _pendingLength = 0;
   }
 
-  void _addChunk(Map<String, Series<Object?>> series) {
-    final segment = _FrameSegment(_SeriesChunk(series), _newSegmentId());
-    _chunks.add(segment);
-    _storedRows += segment.length;
-    _livePrefix = null;
+  void addChunk(Map<String, Series<Object?>> series) {
+    final segment = FrameSegment(SeriesChunk(series), newSegmentId());
+    chunks.add(segment);
+    storedRows += segment.length;
+    livePrefix = null;
     _segmentsById = null;
     _positionsById = null;
-    for (final index in _indexes) {
-      index._onChunkAdded(segment);
+    for (final index in indexes) {
+      index.onChunkAdded(segment);
     }
-    for (final live in _liveGroups) {
-      live._onChunkAdded(segment);
+    for (final live in liveGroups) {
+      live.onChunkAdded(segment);
     }
-    for (final ranges in _rangeTotals) {
-      ranges._onChunkAdded(segment);
+    for (final ranges in rangeTotals) {
+      ranges.onChunkAdded(segment);
     }
   }
 
   /// Returns the live rows before each chunk, with the total at the end.
   Int32List _buildLivePrefix() {
-    final prefix = Int32List(_chunks.length + 1);
-    for (var i = 0; i < _chunks.length; i++) {
-      final chunk = _chunks[i];
+    final prefix = Int32List(chunks.length + 1);
+    for (var i = 0; i < chunks.length; i++) {
+      final chunk = chunks[i];
       prefix[i + 1] =
-          prefix[i] + chunk.length - (_deleted[chunk.id]?.count ?? 0);
+          prefix[i] + chunk.length - (deleted[chunk.id]?.count ?? 0);
     }
-    return _livePrefix = prefix;
+    return livePrefix = prefix;
   }
 
   /// Finds the chunk and physical row of live row [index].
   ///
   /// Binary-searches the per-chunk live counts, then skips deleted rows
   /// 32 at a time inside the chunk.
-  ({int chunk, int row}) _locationAt(int index) {
+  ({int chunk, int row}) locationAt(int index) {
     if (index < 0 || index >= length) {
       throw RangeError.index(index, this, 'index');
     }
-    final prefix = _livePrefix ?? _buildLivePrefix();
+    final prefix = livePrefix ?? _buildLivePrefix();
     var low = 0;
-    var high = _chunks.length - 1;
+    var high = chunks.length - 1;
     while (low < high) {
       final mid = (low + high + 1) >> 1;
       if (prefix[mid] <= index) {
@@ -1522,27 +1511,27 @@ class DataFrame {
       }
     }
     final local = index - prefix[low];
-    final deleted = _deleted[_chunks[low].id];
+    final deleted = this.deleted[chunks[low].id];
     return (chunk: low, row: deleted == null ? local : deleted.nthClear(local));
   }
 
-  static int _newSegmentId() => _nextSegmentId++;
+  static int newSegmentId() => _nextSegmentId++;
 
-  static (List<_FrameSegment>, Map<int, Bitset>) _copySegmentsForConcat(
+  static (List<FrameSegment>, Map<int, Bitset>) _copySegmentsForConcat(
       DataFrame frame) {
-    final newSegments = <_FrameSegment>[];
+    final newSegments = <FrameSegment>[];
     final deletes = <int, Bitset>{};
-    for (final segment in frame._chunks) {
-      final newId = _newSegmentId();
-      newSegments.add(_FrameSegment(segment.data, newId));
-      final deleted = frame._deleted[segment.id];
+    for (final segment in frame.chunks) {
+      final newId = newSegmentId();
+      newSegments.add(FrameSegment(segment.data, newId));
+      final deleted = frame.deleted[segment.id];
       if (deleted != null) deletes[newId] = deleted.copy();
     }
     return (newSegments, deletes);
   }
 
   /// Returns the sum of a numeric series' stored values; nulls hold zero.
-  static num _typedSum(Series<Object?> values) => switch (values) {
+  static num typedSum(Series<Object?> values) => switch (values) {
         IntSeries() => values.sum(),
         FloatSeries() => values.sum(),
         LongSeries() => values.sum(),
@@ -1567,7 +1556,7 @@ class DataFrame {
         ColumnKind.durations => series is DurationSeries,
       };
 
-  static void _validateChunkSize(int chunkSize) {
+  static void validateChunkSize(int chunkSize) {
     if (chunkSize <= 0) {
       throw ArgumentError.value(chunkSize, 'chunkSize', 'Must be positive');
     }
@@ -1576,7 +1565,7 @@ class DataFrame {
 
 /// Some rows of one chunk, in order; a unit of work for [DataFrame.compact].
 final class _Piece {
-  final _FrameSegment segment;
+  final FrameSegment segment;
   final List<int> rows;
 
   _Piece(this.segment, this.rows);
@@ -1599,14 +1588,14 @@ class DataFrameColumn<T> extends IterableBase<T> {
 
   @override
   Iterator<T> get iterator {
-    _frame._flushPending();
+    _frame.flushPending();
     return _ColumnIterator<T>(_frame, _column.name);
   }
 }
 
 /// Walks a column chunk by chunk, skipping deleted rows.
 final class _ColumnIterator<T> implements Iterator<T> {
-  final List<_FrameSegment> _chunks;
+  final List<FrameSegment> _chunks;
   final Map<int, Bitset> _deleted;
   final String _name;
   int _chunkIndex = -1;
@@ -1616,8 +1605,8 @@ final class _ColumnIterator<T> implements Iterator<T> {
   T? _current;
 
   _ColumnIterator(DataFrame frame, this._name)
-      : _chunks = frame._chunks,
-        _deleted = frame._deleted;
+      : _chunks = frame.chunks,
+        _deleted = frame.deleted;
 
   @override
   T get current => _current as T;
@@ -1645,31 +1634,31 @@ final class _ColumnIterator<T> implements Iterator<T> {
   }
 }
 
-final class _SeriesChunk {
+final class SeriesChunk {
   final Map<String, Series<Object?>> columns;
 
   // every column has the same length; hot loops read it once per row
   final int length;
 
-  _SeriesChunk(this.columns) : length = columns.values.first.length;
+  SeriesChunk(this.columns) : length = columns.values.first.length;
 }
 
-final class _FrameSegment {
+final class FrameSegment {
   // replaced, never changed, when a cell is edited; see [DataFrame.set]
-  _SeriesChunk data;
+  SeriesChunk data;
   final int id;
 
-  _FrameSegment(this.data, this.id);
+  FrameSegment(this.data, this.id);
 
   Map<String, Series<Object?>> get columns => data.columns;
   int get length => data.length;
 }
 
-final class _RowPointer {
-  final _FrameSegment segment;
+final class RowPointer {
+  final FrameSegment segment;
   final int row;
 
-  const _RowPointer(this.segment, this.row);
+  const RowPointer(this.segment, this.row);
 }
 
 /// A non-copying snapshot of selected [DataFrame] rows.
@@ -1679,9 +1668,9 @@ final class _RowPointer {
 class DataFrameView extends IterableBase<Map<String, Object?>> {
   final DataFrame _frame;
   final Schema _schema;
-  final List<_RowPointer> _rows;
+  final List<RowPointer> _rows;
 
-  DataFrameView._(this._frame, this._schema, List<_RowPointer> rows)
+  DataFrameView.internal(this._frame, this._schema, List<RowPointer> rows)
       : _rows = List.unmodifiable(rows);
 
   /// The typed columns of the selected rows.
@@ -1692,13 +1681,13 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
 
   /// Returns the values of [column] over the selected rows.
   DataFrameViewColumn<T> column<T>(Column<T> column) {
-    _schema._indexOf(column);
+    _schema.indexOf(column);
     return DataFrameViewColumn._(this, column);
   }
 
   /// Returns the value of [column] in selected row [row].
   T get<T>(Column<T> column, int row) {
-    _schema._indexOf(column);
+    _schema.indexOf(column);
     final pointer = _rows[row];
     return pointer.segment.columns[column.name]!.valueAt(pointer.row) as T;
   }
@@ -1722,8 +1711,8 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
   }
 
   (num, int) _numeric(Column<num?> column) {
-    _schema._indexOf(column);
-    final whole = _sumsWhole(column.kind);
+    _schema.indexOf(column);
+    final whole = sumsWhole(column.kind);
     var wholeTotal = 0;
     // decimals keep the rounding error each addition drops
     var sum = 0.0;
@@ -1739,28 +1728,28 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
       }
       final decimal = (value as num).toDouble();
       final total = sum + decimal;
-      error += _lostAdding(sum, decimal, total);
+      error += lostAdding(sum, decimal, total);
       sum = total;
     }
-    return (whole ? wholeTotal : _withError(sum, error), count);
+    return (whole ? wholeTotal : withError(sum, error), count);
   }
 
   /// Narrows this view to the rows also selected by [where].
   DataFrameView filter(Condition where) {
-    final condition = where.._validate(_frame._schema);
-    final selected = <_FrameSegment, Bitset>{};
-    return DataFrameView._(_frame, _schema, [
+    final condition = where..validate(_frame._schema);
+    final selected = <FrameSegment, Bitset>{};
+    return DataFrameView.internal(_frame, _schema, [
       for (final pointer in _rows)
         if (selected.putIfAbsent(pointer.segment,
-            () => condition._evaluate(pointer.segment))[pointer.row])
+            () => condition.evaluate(pointer.segment))[pointer.row])
           pointer,
     ]);
   }
 
   /// Copies the selected rows into an independent [DataFrame].
   DataFrame materialize() {
-    final chunks = <_FrameSegment>[];
-    _FrameSegment? segment;
+    final chunks = <FrameSegment>[];
+    FrameSegment? segment;
     var selectedRows = <int>[];
     for (final pointer in _rows) {
       if (segment != null &&
@@ -1775,7 +1764,7 @@ class DataFrameView extends IterableBase<Map<String, Object?>> {
     if (segment != null && selectedRows.isNotEmpty) {
       _frame._appendSelectedChunk(segment, selectedRows, chunks);
     }
-    return _frame._fromSelectedChunks(chunks);
+    return _frame.fromSelectedChunks(chunks);
   }
 
   @override

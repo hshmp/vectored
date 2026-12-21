@@ -1,4 +1,15 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'io/decompress.dart';
+import 'io/gzip.dart';
+import 'io/read_tuning.dart';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
+import 'expr.dart';
+import 'read_arrow.dart';
+import 'read_support.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 // Reading Apache Parquet files with flat columns, and structs as one
 // column per field inside them. Data pages of both
@@ -8,7 +19,7 @@ part of 'data_frame.dart';
 // Arrow writers embed tells durations apart from plain whole numbers.
 
 /// Reads Parquet [bytes]; see [DataFrame.fromParquet].
-DataFrame _readParquet(
+DataFrame readParquet(
   Uint8List bytes, {
   List<Column<Object?>>? columns,
   required int chunkSize,
@@ -34,7 +45,7 @@ DataFrame _readParquet(
   for (final field in fields) {
     field.column = field.columnOf(arrowTypes[field.name]);
   }
-  final plan = _plannedColumns(
+  final plan = plannedColumns(
     [for (final field in fields) (field.name, field.column, field.onRequest)],
     columns,
     'Parquet',
@@ -58,7 +69,7 @@ DataFrame _readParquet(
       bytes.length >= poolReadThreshold) {
     final parts = _readParquetPooled(bytes, fields, plan, groups, workers);
     if (parts != null) {
-      return _frameOfParts(parts,
+      return frameOfParts(parts,
           chunkSize: chunkSize, tracked: tracked, workers: workers);
     }
   }
@@ -68,7 +79,7 @@ DataFrame _readParquet(
   }
   final sinks = [
     for (final (_, column) in plan)
-      _ColumnSink.of(column)..reserve(_reservable(total, bytes))
+      ColumnSink.of(column)..reserve(_reservable(total, bytes))
   ];
   final scratch = _ParquetScratch();
   for (final group in groups) {
@@ -87,14 +98,14 @@ DataFrame _readParquet(
       }
     }
   }
-  return _frameOfSinks(sinks,
+  return frameOfSinks(sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
 }
 
 /// Every column of every row group decoded on [pool], one job each: per
 /// row group, a sink per planned column; `null` to read on one core
 /// instead when a job fails, so one core says what went wrong.
-List<List<_ColumnSink>>? _readParquetPooled(
+List<List<ColumnSink>>? _readParquetPooled(
     Uint8List bytes,
     List<_ParquetField> fields,
     List<(int, Column<Object?>)> plan,
@@ -105,7 +116,7 @@ List<List<_ColumnSink>>? _readParquetPooled(
       ? (native.ownedUint8(length, zeroed: false)..setAll(0, bytes))
       : bytes;
   final address = native.addressOf(shared)!;
-  final slots = plan.length * _exportSlots;
+  final slots = plan.length * exportSlots;
   final table = native.ownedInt64(groups.length * slots);
   final tableAt = native.addressOf(table)!;
   try {
@@ -117,7 +128,7 @@ List<List<_ColumnSink>>? _readParquetPooled(
             final chunk = (groups[g][1] as List<Object?>)[field.leaf]
                 as Map<int, Object?>;
             final meta = chunk[3] as Map<int, Object?>;
-            final sink = _ColumnSink.of(plan[p].$2)
+            final sink = ColumnSink.of(plan[p].$2)
               ..reserve(_reservable(groups[g][3] as int, bytes));
             // a copy in this isolate's memory: lists in native memory read
             // slower in the decoding loops than the copy costs
@@ -131,8 +142,8 @@ List<List<_ColumnSink>>? _readParquetPooled(
             _ParquetChunk(local, field, meta, sink, _ParquetScratch(),
                     base: start)
                 .read();
-            _exportSink(sink, native.viewInt64(tableAt, groups.length * slots),
-                g * slots + p * _exportSlots);
+            exportSink(sink, native.viewInt64(tableAt, groups.length * slots),
+                g * slots + p * exportSlots);
           },
     ], keepAlive: [
       shared,
@@ -145,7 +156,7 @@ List<List<_ColumnSink>>? _readParquetPooled(
     for (var g = 0; g < groups.length; g++)
       [
         for (var p = 0; p < plan.length; p++)
-          _adoptSink(plan[p].$2, table, g * slots + p * _exportSlots),
+          adoptSink(plan[p].$2, table, g * slots + p * exportSlots),
       ],
   ];
   for (var g = 0; g < groups.length; g++) {
@@ -169,7 +180,7 @@ int _reservable(int rows, Uint8List bytes) =>
 
 /// The Arrow fields of the schema an Arrow writer embedded in the
 /// key-value metadata [pairs], by name; empty when there is none.
-Map<String, _ArrowField> _embeddedArrowTypes(Object? pairs) {
+Map<String, ArrowField> _embeddedArrowTypes(Object? pairs) {
   if (pairs is! List<Object?>) return const {};
   for (final pair in pairs) {
     final entry = pair as Map<int, Object?>;
@@ -180,8 +191,7 @@ Map<String, _ArrowField> _embeddedArrowTypes(Object? pairs) {
     try {
       final schema = base64.decode(utf8.decode(value).trim());
       return {
-        for (final field
-            in _ArrowReader.leavesOf(_ArrowReader(schema).schema()))
+        for (final field in ArrowReader.leavesOf(ArrowReader(schema).schema()))
           field.path: field,
       };
     } on Object {
@@ -293,7 +303,7 @@ final class _ParquetField {
 
   /// The column this field reads into, or `null` when Vectored has no kind
   /// for it; sets how values convert.
-  Column<Object?>? columnOf(_ArrowField? arrow) {
+  Column<Object?>? columnOf(ArrowField? arrow) {
     if (nested || element[3] == 2) return null;
     final logical = this.logical;
     final converted = this.converted;
@@ -361,7 +371,7 @@ final class _ParquetField {
           column = Column.durations(name);
         } else if (converted == 8) {
           column = Column.durations(name);
-        } else if (arrow != null && arrow.type == _arrowDuration) {
+        } else if (arrow != null && arrow.type == arrowDuration) {
           final code = arrow.unit;
           if (code == 0) multiply = 1000000;
           if (code == 1) multiply = 1000;
@@ -386,9 +396,9 @@ final class _ParquetField {
             converted == 4 ||
             converted == 19 ||
             (arrow != null &&
-                (arrow.type == _arrowUtf8 ||
-                    arrow.type == _arrowLargeUtf8 ||
-                    arrow.type == _arrowUtf8View));
+                (arrow.type == arrowUtf8 ||
+                    arrow.type == arrowLargeUtf8 ||
+                    arrow.type == arrowUtf8View));
         // without a text annotation the bytes are kept as they are
         column = text ? Column.strings(name) : Column.bytes(name);
       case _parquetFixedBytes:
@@ -496,7 +506,7 @@ final class _ParquetChunk {
   final Uint8List bytes;
   final _ParquetField field;
   final Map<int, Object?> meta;
-  final _ColumnSink sink;
+  final ColumnSink sink;
   final _ParquetScratch scratch;
   // where `bytes[0]` is in the file: workers read their own copy of a
   // column chunk, which starts at its first page
@@ -719,33 +729,33 @@ final class _ParquetChunk {
               }
             }
             if (multiply != 1) value *= multiply;
-            if (divide != 1) value = _floorDivide(value, divide);
+            if (divide != 1) value = floorDivide(value, divide);
             whole[i] = value;
           }
         }
         switch (sink) {
-          case _IntSink():
+          case IntSink():
             sink.addWholes(whole, levels, count);
-          case _LongSink():
+          case LongSink():
             sink.addWholes(whole, levels, count);
-          case _FlagSink():
+          case FlagSink():
             sink.addWholes(whole, levels, count);
-          case _DoubleSink():
+          case DoubleSink():
             sink.addWholes(whole, levels, count);
           default:
             _fail('whole numbers cannot fill ${sink.column.kind.label}');
         }
       case _pageDecimals:
         switch (sink) {
-          case _DoubleSink():
+          case DoubleSink():
             sink.addDecimals(values.decimal, levels, count);
-          case _FloatSink():
+          case FloatSink():
             sink.addDecimals(values.decimal, levels, count);
           default:
             _fail('decimals cannot fill ${sink.column.kind.label}');
         }
       default:
-        (sink as _TextSink).addRanges(
+        (sink as TextSink).addRanges(
             values.source, values.starts, values.ends, levels, count);
     }
   }
@@ -760,23 +770,23 @@ final class _ParquetChunk {
       final decimal = values.decimals(count);
       for (var i = 0; i < count; i++) {
         final at = starts[i];
-        decimal[i] = _halfFloat(source[at] | (source[at + 1] << 8));
+        decimal[i] = halfFloat(source[at] | (source[at + 1] << 8));
       }
       return;
     }
     final scale = field.decimalScale!;
     final name = field.name;
-    final toDoubles = sink is _DoubleSink;
+    final toDoubles = sink is DoubleSink;
     if (values.kind == _pageWholes) {
       final whole = values.whole;
       if (toDoubles) {
         final decimal = values.decimals(count);
         for (var i = 0; i < count; i++) {
-          decimal[i] = _decimalDouble(whole[i], scale);
+          decimal[i] = decimalDouble(whole[i], scale);
         }
       } else {
         for (var i = 0; i < count; i++) {
-          whole[i] = _decimalLong(whole[i], scale, name);
+          whole[i] = decimalLong(whole[i], scale, name);
         }
       }
       return;
@@ -789,21 +799,21 @@ final class _ParquetChunk {
       final decimal = values.decimals(count);
       for (var i = 0; i < count; i++) {
         final width = ends[i] - starts[i];
-        final small = _smallWhole(source, starts[i], width, bigEndian: true);
+        final small = smallWhole(source, starts[i], width, bigEndian: true);
         decimal[i] = small != null
-            ? _decimalDouble(small, scale)
-            : _bigDecimalDouble(
-                _bigWhole(source, starts[i], width, bigEndian: true), scale);
+            ? decimalDouble(small, scale)
+            : bigDecimalDouble(
+                bigWhole(source, starts[i], width, bigEndian: true), scale);
       }
     } else {
       final whole = values.wholes(count);
       for (var i = 0; i < count; i++) {
         final width = ends[i] - starts[i];
-        final small = _smallWhole(source, starts[i], width, bigEndian: true);
+        final small = smallWhole(source, starts[i], width, bigEndian: true);
         whole[i] = small != null
-            ? _decimalLong(small, scale, name)
-            : _bigDecimalLong(
-                _bigWhole(source, starts[i], width, bigEndian: true),
+            ? decimalLong(small, scale, name)
+            : bigDecimalLong(
+                bigWhole(source, starts[i], width, bigEndian: true),
                 scale,
                 name);
       }
@@ -854,7 +864,7 @@ final class _ParquetChunk {
           final nanos = view.getInt64(at, Endian.little);
           final day = view.getInt32(at + 8, Endian.little);
           whole[i] = (day - 2440588) * Duration.microsecondsPerDay +
-              _floorDivide(nanos, 1000);
+              floorDivide(nanos, 1000);
         }
       case _parquetFloat:
         final decimal = out.decimals(count);

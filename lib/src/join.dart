@@ -1,4 +1,15 @@
-part of 'data_frame.dart';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'series.dart';
+import 'condition.dart';
+import 'group_by.dart';
+import 'expr.dart';
+import 'parallel_group.dart';
+import 'parallel_join.dart';
+import 'parallel_work.dart';
+import 'schema.dart';
+import 'sort.dart';
+import 'data_frame.dart';
 
 /// Which rows [DataFrame.join] keeps.
 enum Keep {
@@ -19,7 +30,7 @@ enum Keep {
 /// Ids at or above zero are keys; [deleted] marks deleted rows, which
 /// never appear, and [missing] marks live rows lacking a key, which never
 /// match.
-final class _ChunkIds {
+final class ChunkIds {
   static const int deleted = -1;
   static const int missing = -2;
 
@@ -28,16 +39,16 @@ final class _ChunkIds {
   /// Where [ids] lie back to back in native memory, or 0.
   final int native;
 
-  _ChunkIds(this.ids, [this.native = 0]);
+  ChunkIds(this.ids, [this.native = 0]);
 
-  factory _ChunkIds.of(
-      DataFrame frame, List<Expr<Object?>> keys, _GroupEncoder encoder) {
-    return _ChunkIds([
-      for (final chunk in frame._chunks)
+  factory ChunkIds.of(
+      DataFrame frame, List<Expr<Object?>> keys, GroupEncoder encoder) {
+    return ChunkIds([
+      for (final chunk in frame.chunks)
         () {
-          final deletedRows = frame._deleted[chunk.id];
+          final deletedRows = frame.deleted[chunk.id];
           // each key is read once, for both its ids and its missing rows
-          final series = [for (final key in keys) key._series(chunk)];
+          final series = [for (final key in keys) key.series(chunk)];
           final ids = encoder.encodeSeries(series, deletedRows);
           for (final values in series) {
             final nulls = values.nulls;
@@ -59,47 +70,47 @@ final class _ChunkIds {
 /// The arrays may run past [length]. Give [allocate] to place them, such
 /// as in a pool's scratch memory, which spares the page faults of fresh
 /// memory.
-final class _JoinPlan {
+final class JoinPlan {
   final Int32List leftSource;
   final Int32List leftRow;
   final Int32List rightSource;
   final Int32List rightRow;
   final int length;
 
-  _JoinPlan(int capacity, [Int32List Function(int)? allocate])
+  JoinPlan(int capacity, [Int32List Function(int)? allocate])
       : leftSource = (allocate ?? Int32List.new)(capacity),
         leftRow = (allocate ?? Int32List.new)(capacity),
         rightSource = (allocate ?? Int32List.new)(capacity),
         rightRow = (allocate ?? Int32List.new)(capacity),
         length = capacity;
 
-  _JoinPlan._(this.leftSource, this.leftRow, this.rightSource, this.rightRow,
+  JoinPlan._(this.leftSource, this.leftRow, this.rightSource, this.rightRow,
       this.length);
 
   /// The first [length] rows of this plan, sharing its arrays.
-  _JoinPlan trimmed(int length) =>
-      _JoinPlan._(leftSource, leftRow, rightSource, rightRow, length);
+  JoinPlan trimmed(int length) =>
+      JoinPlan._(leftSource, leftRow, rightSource, rightRow, length);
 }
 
 /// The live rows of one frame, numbered in order, with their key ids.
-final class _KeyedRows {
-  final _RowSet rows;
+final class KeyedRows {
+  final RowSet rows;
 
   // key id per live row; -1 where any key is missing
   final Int32List ids;
 
-  _KeyedRows(this.rows, this.ids);
+  KeyedRows(this.rows, this.ids);
 
   /// Encodes [frame]'s live rows through [encoder], reading keys by [keys].
-  factory _KeyedRows.of(
-      DataFrame frame, List<Expr<Object?>> keys, _GroupEncoder encoder) {
-    final rows = _RowSet.live(frame);
+  factory KeyedRows.of(
+      DataFrame frame, List<Expr<Object?>> keys, GroupEncoder encoder) {
+    final rows = RowSet.live(frame);
     final ids = Int32List(rows.length);
     var at = 0;
     for (final chunk in rows.chunks) {
-      final deleted = frame._deleted[chunk.id];
+      final deleted = frame.deleted[chunk.id];
       // each key is read once, for both its ids and its missing rows
-      final series = [for (final key in keys) key._series(chunk)];
+      final series = [for (final key in keys) key.series(chunk)];
       final chunkIds = encoder.encodeSeries(series, deleted);
       Bitset? missing;
       for (final values in series) {
@@ -117,12 +128,12 @@ final class _KeyedRows {
         ids[at++] = missing != null && missing[row] ? -1 : chunkIds[row];
       }
     }
-    return _KeyedRows(rows, ids);
+    return KeyedRows(rows, ids);
   }
 }
 
 /// Checks that [left] and [right] keys pair up, kind by kind.
-void _checkKeyPairs(List<Expr<Object?>> left, List<Expr<Object?>> right) {
+void checkKeyPairs(List<Expr<Object?>> left, List<Expr<Object?>> right) {
   if (left.isEmpty) {
     throw ArgumentError.value(left, 'on', 'Join on at least one key');
   }
@@ -131,10 +142,10 @@ void _checkKeyPairs(List<Expr<Object?>> left, List<Expr<Object?>> right) {
         'Give one key of the other table for each of ${left.length} keys');
   }
   for (var k = 0; k < left.length; k++) {
-    final a = left[k]._kind;
-    final b = right[k]._kind;
+    final a = left[k].resultKind;
+    final b = right[k].resultKind;
     // whole numbers of either size compare exactly
-    if (a == b || _isWhole(a) && _isWhole(b)) continue;
+    if (a == b || isWhole(a) && isWhole(b)) continue;
     final hint = a.isNumeric && b.isNumeric
         ? 'convert one side, for example with .toDouble()'
         : a == ColumnKind.dates || b == ColumnKind.dates
@@ -145,8 +156,8 @@ void _checkKeyPairs(List<Expr<Object?>> left, List<Expr<Object?>> right) {
   }
 }
 
-extension on DataFrame {
-  DataFrame _join(
+extension FrameJoins on DataFrame {
+  DataFrame joinRows(
       DataFrame other,
       List<Expr<Object?>> on,
       List<Expr<Object?>> otherOn,
@@ -154,14 +165,14 @@ extension on DataFrame {
       Map<Column<Object?>, String> rename) {
     // every check runs before any work, so a bad call changes nothing
     for (final key in on) {
-      key._validate(_schema);
+      key.validate(schema);
     }
     for (final key in otherOn) {
-      key._validate(other._schema);
+      key.validate(other.schema);
     }
-    _checkKeyPairs(on, otherOn);
+    checkKeyPairs(on, otherOn);
     for (final column in rename.keys) {
-      other._schema._indexOf(column);
+      other.schema.indexOf(column);
     }
 
     // the other table's key columns paired with ours appear once
@@ -188,20 +199,21 @@ extension on DataFrame {
     final mergedLeft = {for (final column in merged.values) column.name};
     final names = <String>{};
     final leftColumns = <Column<Object?>>[];
-    for (final column in _schema) {
+    for (final column in schema) {
       final key = mergedLeft.contains(column.name);
       final rightKey = key
-          ? other._schema[merged.entries
+          ? other.schema[merged.entries
               .firstWhere((entry) => entry.value.name == column.name)
               .key]!
           : null;
       final nullable = column.isNullable ||
           (key ? everyKey && rightKey!.isNullable : leftMayMiss);
-      leftColumns.add(Column<Object?>._(column.name, column.kind, nullable));
+      leftColumns
+          .add(Column<Object?>.internal(column.name, column.kind, nullable));
       names.add(column.name);
     }
     final rightColumns = <(Column<Object?>, Column<Object?>)>[];
-    for (final column in other._schema) {
+    for (final column in other.schema) {
       if (merged.containsKey(column.name)) continue;
       final name = rename[column] ?? column.name;
       if (!names.add(name)) {
@@ -213,19 +225,19 @@ extension on DataFrame {
       }
       rightColumns.add((
         column,
-        Column<Object?>._(name, column.kind, column.isNullable || rightMayMiss),
+        Column<Object?>.internal(
+            name, column.kind, column.isNullable || rightMayMiss),
       ));
     }
 
     // match every row through one set of key ids: the other table first,
     // so an id below [known] is a key it has
-    final encoder = _GroupEncoder(on);
-    final right = _ChunkIds.of(other, otherOn, encoder);
+    final encoder = GroupEncoder(on);
+    final right = ChunkIds.of(other, otherOn, encoder);
     final known = encoder.groupCount;
     // our keys only need looking up: a key the other table lacks can't match
     encoder.freeze();
-    final left =
-        _parallelLookup(on, encoder) ?? _ChunkIds.of(this, on, encoder);
+    final left = parallelLookup(on, encoder) ?? ChunkIds.of(this, on, encoder);
 
     // the other table's matches per key id, as (chunk, row), in row order
     final starts = Int32List(known + 1);
@@ -263,14 +275,13 @@ extension on DataFrame {
     }
     // a pooled table plans on its workers, or else into the pool's warm
     // scratch memory
-    final pool = _activePool;
+    final pool = activePool;
     final pooled =
-        _parallelPlan(left, right, starts, matchChunk, matchRow, known, keep);
+        parallelPlan(left, right, starts, matchChunk, matchRow, known, keep);
     // only when the workers didn't plan, so their plan's memory is kept
     final allocate = pool == null || pooled != null
         ? null
-        : (left.native != 0 ? _Scratch.continued(pool) : _Scratch.of(pool))
-            .int32;
+        : (left.native != 0 ? Scratch.continued(pool) : Scratch.of(pool)).int32;
     final plan = pooled ??
         (unique
             ? _planUnique(left, right, starts, matchChunk, matchRow, known,
@@ -284,11 +295,11 @@ extension on DataFrame {
   /// Gathers the planned rows into a new frame, chunk by chunk.
   DataFrame _joined(
       DataFrame other,
-      _JoinPlan plan,
+      JoinPlan plan,
       List<Column<Object?>> leftColumns,
       List<(Column<Object?>, Column<Object?>)> rightColumns,
       Map<String, Column<Object?>> merged) {
-    if (_parallelJoined(other, plan, leftColumns, rightColumns, merged)
+    if (parallelJoined(other, plan, leftColumns, rightColumns, merged)
         case final frame?) {
       return frame;
     }
@@ -296,16 +307,16 @@ extension on DataFrame {
       for (final MapEntry(:key, :value) in merged.entries) value.name: key
     };
     List<Series<Object?>> seriesOf(DataFrame frame, String name) =>
-        [for (final chunk in frame._chunks) chunk.columns[name]!];
+        [for (final chunk in frame.chunks) chunk.columns[name]!];
 
     // a merged key reads this table's chunks, then the other's
-    final gatherers = <String, (_Gatherer, bool)>{};
+    final gatherers = <String, (Gatherer, bool)>{};
     for (final column in leftColumns) {
       final rightName = rightKeyOf[column.name];
       gatherers[column.name] = rightName == null
-          ? (_Gatherer.of(column, seriesOf(this, column.name)), false)
+          ? (Gatherer.of(column, seriesOf(this, column.name)), false)
           : (
-              _Gatherer.of(column, [
+              Gatherer.of(column, [
                 ...seriesOf(this, column.name),
                 ...seriesOf(other, rightName),
               ]),
@@ -314,10 +325,10 @@ extension on DataFrame {
     }
     for (final (source, column) in rightColumns) {
       gatherers[column.name] =
-          (_Gatherer.of(column, seriesOf(other, source.name)), false);
+          (Gatherer.of(column, seriesOf(other, source.name)), false);
     }
     final rightSide = {for (final (_, column) in rightColumns) column.name};
-    final schema = Schema._([
+    final schema = Schema.internal([
       ...leftColumns,
       for (final (_, column) in rightColumns) column,
     ]);
@@ -334,7 +345,7 @@ extension on DataFrame {
       keySource =
           Int32List.fromList(Int32List.sublistView(leftSource, 0, total));
       keyRow = Int32List.fromList(Int32List.sublistView(leftRow, 0, total));
-      final leftChunks = _chunks.length;
+      final leftChunks = this.chunks.length;
       for (var i = 0; i < total; i++) {
         if (leftSource[i] >= 0 || rightSource[i] < 0) continue;
         keySource[i] = leftChunks + rightSource[i];
@@ -342,13 +353,13 @@ extension on DataFrame {
       }
     }
 
-    final chunks = <_FrameSegment>[];
-    for (var start = 0; start < total; start += _chunkSize) {
-      final end = start + _chunkSize < total ? start + _chunkSize : total;
+    final chunks = <FrameSegment>[];
+    for (var start = 0; start < total; start += chunkSize) {
+      final end = start + chunkSize < total ? start + chunkSize : total;
       Int32List slice(Int32List list) =>
           Int32List.sublistView(list, start, end);
-      chunks.add(_FrameSegment(
-        _SeriesChunk({
+      chunks.add(FrameSegment(
+        SeriesChunk({
           for (final column in schema)
             column.name: switch (gatherers[column.name]!) {
               (final gatherer, true) =>
@@ -359,13 +370,13 @@ extension on DataFrame {
                 gatherer.build(slice(leftSource), slice(leftRow)),
             },
         }),
-        DataFrame._newSegmentId(),
+        DataFrame.newSegmentId(),
       ));
     }
-    final frame = DataFrame._(schema, _chunkSize, chunks, {}, {}, true)
-      .._workers = _workers;
+    final frame = DataFrame.internal(schema, chunkSize, chunks, {}, {}, true)
+      ..workers = workers;
     for (final column in schema) {
-      if (column.kind.isNumeric) frame._trackDefaults(column);
+      if (column.kind.isNumeric) frame.trackDefaults(column);
     }
     return frame;
   }
@@ -374,9 +385,9 @@ extension on DataFrame {
 /// Plans a join where each key appears at most once in the other table:
 /// one pass into arrays sized for the largest result, then trimmed.
 @pragma('vm:unsafe:no-bounds-checks')
-_JoinPlan _planUnique(
-    _ChunkIds left,
-    _ChunkIds right,
+JoinPlan _planUnique(
+    ChunkIds left,
+    ChunkIds right,
     Int32List starts,
     Int32List matchChunk,
     Int32List matchRow,
@@ -392,7 +403,7 @@ _JoinPlan _planUnique(
     matchOf[id] = starts[id + 1] > starts[id] ? starts[id] : -1;
   }
   final seen = everyKey ? Bitset(known) : null;
-  final plan = _JoinPlan(capacity, allocate);
+  final plan = JoinPlan(capacity, allocate);
   final leftSource = plan.leftSource;
   final leftRow = plan.leftRow;
   final rightSource = plan.rightSource;
@@ -402,7 +413,7 @@ _JoinPlan _planUnique(
     final ids = left.ids[c];
     for (var row = 0; row < ids.length; row++) {
       final id = ids[row];
-      if (id == _ChunkIds.deleted) continue;
+      if (id == ChunkIds.deleted) continue;
       final match = id >= 0 && id < known ? matchOf[id] : -1;
       if (match < 0) {
         if (onlyMatches) continue;
@@ -423,7 +434,7 @@ _JoinPlan _planUnique(
       final ids = right.ids[c];
       for (var row = 0; row < ids.length; row++) {
         final id = ids[row];
-        if (id == _ChunkIds.deleted || id >= 0 && seen[id]) continue;
+        if (id == ChunkIds.deleted || id >= 0 && seen[id]) continue;
         leftSource[at] = -1;
         rightSource[at] = c;
         rightRow[at++] = row;
@@ -435,9 +446,9 @@ _JoinPlan _planUnique(
 
 /// Plans a join where keys may repeat in the other table: count the
 /// result first, then fill it.
-_JoinPlan _planMany(
-    _ChunkIds left,
-    _ChunkIds right,
+JoinPlan _planMany(
+    ChunkIds left,
+    ChunkIds right,
     Int32List starts,
     Int32List matchChunk,
     Int32List matchRow,
@@ -452,7 +463,7 @@ _JoinPlan _planMany(
   for (final ids in left.ids) {
     for (var row = 0; row < ids.length; row++) {
       final id = ids[row];
-      if (id == _ChunkIds.deleted) continue;
+      if (id == ChunkIds.deleted) continue;
       final matches = id >= 0 && id < known ? starts[id + 1] - starts[id] : 0;
       if (matches > 0) {
         total += matches;
@@ -465,19 +476,19 @@ _JoinPlan _planMany(
   if (seen != null) {
     for (final ids in right.ids) {
       for (final id in ids) {
-        if (id == _ChunkIds.missing || id >= 0 && !seen[id]) total++;
+        if (id == ChunkIds.missing || id >= 0 && !seen[id]) total++;
       }
     }
   }
 
   // where every output row comes from, as (chunk, row) on each side
-  final plan = _JoinPlan(total, allocate);
+  final plan = JoinPlan(total, allocate);
   var at = 0;
   for (var c = 0; c < left.ids.length; c++) {
     final ids = left.ids[c];
     for (var row = 0; row < ids.length; row++) {
       final id = ids[row];
-      if (id == _ChunkIds.deleted) continue;
+      if (id == ChunkIds.deleted) continue;
       final start = id >= 0 && id < known ? starts[id] : 0;
       final end = id >= 0 && id < known ? starts[id + 1] : 0;
       if (start == end) {
@@ -500,7 +511,7 @@ _JoinPlan _planMany(
       final ids = right.ids[c];
       for (var row = 0; row < ids.length; row++) {
         final id = ids[row];
-        if (id == _ChunkIds.deleted || id >= 0 && seen[id]) continue;
+        if (id == ChunkIds.deleted || id >= 0 && seen[id]) continue;
         plan.leftSource[at] = -1;
         plan.rightSource[at] = c;
         plan.rightRow[at++] = row;
@@ -524,199 +535,12 @@ extension Lookups<T> on Expr<T> {
   /// orders.filter(~customerId.foundIn(customers, id)); // has none
   /// ```
   Condition foundIn(DataFrame other, [Expr<Object?>? otherKey]) =>
-      _FoundCondition(this, other, otherKey ?? this);
-}
-
-final class _FoundCondition extends Condition {
-  final Expr<Object?> key;
-  final DataFrame other;
-  final Expr<Object?> otherKey;
-
-  late _GroupEncoder _encoder;
-  late Bitset _present;
-  int _known = 0;
-
-  // whole-number keys spanning a small range: one byte per value from
-  // [_low], set where the other table has it, in native memory where
-  // there is any, so workers can read it too
-  Uint8List? _dense;
-  int _low = 0;
-
-  _FoundCondition(this.key, this.other, this.otherKey);
-
-  @override
-  void _validate(Schema schema) {
-    key._validate(schema);
-    otherKey._validate(other._schema);
-    _checkKeyPairs([key], [otherKey]);
-    // read the other table afresh each time, so later edits are seen
-    _encoder = _GroupEncoder([key]);
-    final rows = _KeyedRows.of(other, [otherKey], _encoder);
-    _known = _encoder.groupCount;
-    _encoder.freeze();
-    _present = Bitset(_known);
-    for (final id in rows.ids) {
-      if (id >= 0) _present.set(id);
-    }
-    _dense = null;
-    _textTable = null;
-    _textKeys = null;
-    final kind = key._kind;
-    final whole = _encoder._encoders.single;
-    if ((kind == ColumnKind.ints || kind == ColumnKind.longs) &&
-        whole is _WholeKeyEncoder) {
-      _denseFrom(whole.values());
-    }
-  }
-
-  /// Fills [_dense] from the values of the present ids, when they span at
-  /// most a few bytes per value or the direct-lookup limit.
-  void _denseFrom(List<Object?> values) {
-    var low = 0;
-    var high = -1;
-    var count = 0;
-    for (var id = 0; id < _known; id++) {
-      final value = values[id];
-      if (value is! int || !_present[id]) continue;
-      if (count++ == 0) {
-        low = high = value;
-      } else if (value < low) {
-        low = value;
-      } else if (value > high) {
-        high = value;
-      }
-    }
-    final span = high - low + 1;
-    if (span > _WholeKeyEncoder._directLimit && span > 8 * count) return;
-    final size = span < 1 ? 1 : span;
-    final dense =
-        native.nativeAvailable ? native.ownedUint8(size) : Uint8List(size);
-    for (var id = 0; id < _known; id++) {
-      final value = values[id];
-      if (value is int && _present[id]) dense[value - low] = 1;
-    }
-    _dense = dense;
-    _low = low;
-  }
-
-  // text keys: the encoder's table and key bytes in native memory, made
-  // when workers first need them
-  Int32List? _textTable;
-  Uint8List? _textKeys;
-
-  @override
-  Condition? get _forWorkers {
-    final text = _encoder._encoders.single;
-    final column = key;
-    if (text is _TextKeyEncoder && column is Column<Object?>) {
-      if (!native.nativeAvailable) return null;
-      var table = _textTable;
-      if (table == null) {
-        table =
-            _textTable = native.ownedInt32(text.slotCount * 4, zeroed: false);
-        text.writeTable(table);
-      }
-      final arenaLength = text.arenaLength;
-      final keys = _textKeys ??= native
-          .ownedUint8(arenaLength < 1 ? 1 : arenaLength, zeroed: false)
-        ..setRange(0, arenaLength, text.arena);
-      return _TextFoundCondition(column, native.addressOf(table)!,
-          text.slotCount - 1, native.addressOf(keys)!, text.arenaLength);
-    }
-    final dense = _dense;
-    final address = dense == null ? null : native.addressOf(dense);
-    if (dense == null || address == null) return null;
-    return _DenseFoundCondition(key, _low, dense.length, address);
-  }
-
-  @override
-  Iterable<Column<Object?>> get _columns => key._columns;
-
-  // reads the other table, which stays with its own isolate
-  @override
-  bool get _portable => false;
-
-  @override
-  Bitset _evaluate(_FrameSegment chunk) {
-    if (_dense case final dense?) {
-      return _denseFound(key._series(chunk), dense, _low);
-    }
-    final ids = _encoder.encode(chunk, null);
-    final out = Bitset(chunk.length);
-    for (var row = 0; row < ids.length; row++) {
-      final id = ids[row];
-      if (id >= 0 && id < _known && _present[id]) out.set(row);
-    }
-    // the shared null id may be present; missing values never match
-    if (key._series(chunk).nulls case final nulls?) out.andNot(nulls);
-    return out;
-  }
-}
-
-/// [_FoundCondition] as a worker evaluates it: whole-number keys looked up
-/// in [span] bytes at [address], one per value from [low], set where the
-/// other table has the value.
-final class _DenseFoundCondition extends Condition {
-  final Expr<Object?> key;
-  final int low;
-  final int span;
-  final int address;
-
-  const _DenseFoundCondition(this.key, this.low, this.span, this.address);
-
-  @override
-  void _validate(Schema schema) {}
-
-  @override
-  Iterable<Column<Object?>> get _columns => key._columns;
-
-  @override
-  Bitset _evaluate(_FrameSegment chunk) =>
-      _denseFound(key._series(chunk), native.viewUint8(address, span), low);
-}
-
-/// [_FoundCondition] on a text column as a worker evaluates it: the other
-/// table's keys are those of the hash table at [table], [mask] + 1 slots
-/// as `native.lookupText` reads them, with key bytes at [arena].
-final class _TextFoundCondition extends Condition {
-  final Column<Object?> key;
-  final int table;
-  final int mask;
-  final int arena;
-  final int arenaLength;
-
-  const _TextFoundCondition(
-      this.key, this.table, this.mask, this.arena, this.arenaLength);
-
-  @override
-  void _validate(Schema schema) {}
-
-  @override
-  Iterable<Column<Object?>> get _columns => [key];
-
-  @override
-  Bitset _evaluate(_FrameSegment chunk) {
-    final series = key._series(chunk) as StringSeries;
-    final text = series.text;
-    final out = Bitset(series.length);
-    native.foundText(
-        native.addressOf(text.bytes)!,
-        native.addressOf(text.offsets)!,
-        series.length,
-        0,
-        table,
-        mask,
-        arena,
-        arenaLength,
-        out.words);
-    if (series.nulls case final nulls?) out.andNot(nulls);
-    return out;
-  }
+      FoundCondition(this, other, otherKey ?? this);
 }
 
 /// The rows of whole-number [series] whose value is set in [present],
 /// one byte per value from [low]; rows without a value never match.
-Bitset _denseFound(Series<Object?> series, Uint8List present, int low) {
+Bitset denseFound(Series<Object?> series, Uint8List present, int low) {
   final out = Bitset(series.length);
   switch (series) {
     case IntSeries(:final tensor):
@@ -746,20 +570,20 @@ void _denseWords(List<int> values, int offset, int length, Uint8List present,
 
 /// Gives every distinct key, or combination of keys, a dense id in
 /// first-seen order, shared across every chunk it encodes.
-abstract interface class _RowEncoder {
+abstract interface class RowEncoder {
   /// The number of ids handed out so far.
   int get groupCount;
 
   /// The id of every row of [chunk] read through [keys]; -1 for deleted
   /// rows.
   Int32List encodeWith(
-      List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted);
+      List<Expr<Object?>> keys, FrameSegment chunk, Bitset? deleted);
 }
 
 /// The encoder for [keys]: one key goes through its typed key encoder,
 /// several through one hash of the whole row.
-_RowEncoder _rowEncoder(List<Expr<Object?>> keys) =>
-    keys.length == 1 ? _GroupEncoder(keys) : _RowTable();
+RowEncoder _rowEncoder(List<Expr<Object?>> keys) =>
+    keys.length == 1 ? GroupEncoder(keys) : _RowTable();
 
 /// Ids for whole rows, found by tiered equality: each row is hashed with
 /// one typed pass per column, the hash picks a slot, and only rows whose
@@ -769,7 +593,7 @@ _RowEncoder _rowEncoder(List<Expr<Object?>> keys) =>
 /// Slots hold the top half of the hash beside the id, so most probes never
 /// leave the slot table. Every id keeps its row's number keys side by side,
 /// so comparing reads a few ints; only text compares bytes in place.
-final class _RowTable implements _RowEncoder {
+final class _RowTable implements RowEncoder {
   // the key series of every chunk encoded so far, read for text
   final List<List<Series<Object?>>> _chunks = [];
 
@@ -799,13 +623,13 @@ final class _RowTable implements _RowEncoder {
   @override
   @pragma('vm:unsafe:no-bounds-checks')
   Int32List encodeWith(
-      List<Expr<Object?>> keys, _FrameSegment chunk, Bitset? deleted) {
-    final series = [for (final key in keys) key._series(chunk)];
+      List<Expr<Object?>> keys, FrameSegment chunk, Bitset? deleted) {
+    final series = [for (final key in keys) key.series(chunk)];
     final c = _chunks.length;
     _chunks.add(series);
     final textAt = _textAt ??= [
       for (var k = 0; k < series.length; k++)
-        if (_isPacked(series[k])) k,
+        if (isPacked(series[k])) k,
     ];
     if (c == 0) {
       _width = series.length - textAt.length;
@@ -920,9 +744,9 @@ final class _RowTable implements _RowEncoder {
     final b = _chunks[_firstChunk[id]];
     final other = _firstRow[id];
     for (final k in textAt) {
-      final x = _packedOf(a[k]);
-      final y = _packedOf(b[k]);
-      if (_compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
+      final x = packedOf(a[k]);
+      final y = packedOf(b[k]);
+      if (compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
               y.offsets[other], y.offsets[other + 1]) !=
           0) {
         return false;
@@ -954,8 +778,8 @@ final class _RowTable implements _RowEncoder {
         bits[row * words + word] |= bit;
       }
     }
-    if (_isPacked(values)) continue;
-    final keys = _chunkKeys(values);
+    if (isPacked(values)) continue;
+    final keys = chunkKeysOf(values);
     if (nulls != null) {
       for (final row in nulls.toIndices()) {
         keys[row] = 0;
@@ -976,21 +800,21 @@ Int64List _rowHashes(List<Series<Object?>> series, int length,
   final hashes = Int64List(length);
   var number = 0;
   for (final values in series) {
-    if (_isPacked(values)) {
+    if (isPacked(values)) {
       // text hashes every byte, not just the sort-key prefix
-      final packed = _packedOf(values);
+      final packed = packedOf(values);
       final bytes = packed.bytes;
       final data =
           bytes.buffer.asByteData(bytes.offsetInBytes, bytes.lengthInBytes);
       final offsets = packed.offsets;
       for (var row = 0; row < length; row++) {
-        hashes[row] = _mixHash(hashes[row],
-            _hashText(bytes, data, offsets[row], offsets[row + 1]));
+        hashes[row] = _mixHash(
+            hashes[row], hashText(bytes, data, offsets[row], offsets[row + 1]));
       }
     } else {
       // numbers and flags as order keys: equal values, -0.0 and 0.0, and
       // every NaN share one key
-      final keys = numbers?[number++] ?? _chunkKeys(values);
+      final keys = numbers?[number++] ?? chunkKeysOf(values);
       for (var row = 0; row < length; row++) {
         hashes[row] = _mixHash(hashes[row], keys[row]);
       }
@@ -1024,14 +848,14 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
 /// its new ids are all found.
 @pragma('vm:unsafe:no-bounds-checks')
 (Int32List, Int32List) _firstRowsById(
-    DataFrame frame, List<Expr<Object?>> keys, _RowEncoder encoder) {
+    DataFrame frame, List<Expr<Object?>> keys, RowEncoder encoder) {
   var chunkOf = Int32List(1024);
   var rowOf = Int32List(1024);
-  final chunks = frame._chunks;
+  final chunks = frame.chunks;
   for (var c = 0; c < chunks.length; c++) {
     final chunk = chunks[c];
     var next = encoder.groupCount;
-    final ids = encoder.encodeWith(keys, chunk, frame._deleted[chunk.id]);
+    final ids = encoder.encodeWith(keys, chunk, frame.deleted[chunk.id]);
     final last = encoder.groupCount;
     if (last > chunkOf.length) {
       var size = chunkOf.length * 2;
@@ -1060,7 +884,7 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
 @pragma('vm:unsafe:no-bounds-checks')
 (Int32List, Int32List, int) _distinctRows(
     DataFrame frame, List<Expr<Object?>> keys) {
-  final chunks = frame._chunks;
+  final chunks = frame.chunks;
   final starts = Int32List(chunks.length + 1);
   for (var c = 0; c < chunks.length; c++) {
     starts[c + 1] = starts[c] + chunks[c].length;
@@ -1070,12 +894,12 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
 
   // every chunk's row hashes, number keys and missing bits
   final series = [
-    for (final chunk in chunks) [for (final key in keys) key._series(chunk)]
+    for (final chunk in chunks) [for (final key in keys) key.series(chunk)]
   ];
   final textAt = [
     if (chunks.isNotEmpty)
       for (var k = 0; k < keys.length; k++)
-        if (_isPacked(series.first[k])) k,
+        if (isPacked(series.first[k])) k,
   ];
   final width = keys.length - textAt.length;
   final rowParts = [
@@ -1092,7 +916,7 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
   final shift = 64 - bits;
   final bounds = Int32List(parts + 1);
   for (var c = 0; c < chunks.length; c++) {
-    final deleted = frame._deleted[chunks[c].id];
+    final deleted = frame.deleted[chunks[c].id];
     final hashes = rowParts[c].$1;
     for (var row = 0; row < hashes.length; row++) {
       if (deleted != null && deleted[row]) continue;
@@ -1111,7 +935,7 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
   final orderNulls = anyNulls ? Int64List(live * words) : null;
   final fill = Int32List.fromList(bounds);
   for (var c = 0; c < chunks.length; c++) {
-    final deleted = frame._deleted[chunks[c].id];
+    final deleted = frame.deleted[chunks[c].id];
     final (hashes, numbers, nulls) = rowParts[c];
     final start = starts[c];
     for (var row = 0; row < hashes.length; row++) {
@@ -1159,9 +983,9 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
     final (c, row) = locate(g);
     final (d, first) = locate(other);
     for (final k in textAt) {
-      final x = _packedOf(series[c][k]);
-      final y = _packedOf(series[d][k]);
-      if (_compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
+      final x = packedOf(series[c][k]);
+      final y = packedOf(series[d][k]);
+      if (compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
               y.offsets[first], y.offsets[first + 1]) !=
           0) {
         return false;
@@ -1238,11 +1062,11 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
   return (chunkOf, rowOf, kept);
 }
 
-extension on DataFrame {
+extension _FrameSetChecks on DataFrame {
   void _checkSameColumns(DataFrame other) {
-    if (!_schema._sameColumns(other._schema)) {
+    if (!schema.sameColumns(other.schema)) {
       throw ArgumentError(
-          'Tables must have the same columns: $_schema vs ${other._schema}');
+          'Tables must have the same columns: $schema vs ${other.schema}');
     }
   }
 
@@ -1251,20 +1075,20 @@ extension on DataFrame {
   /// copies here. Keeps the matched rows if [shared], the rest if not.
   DataFrame _comparedRows(DataFrame other, {required bool shared}) {
     _checkSameColumns(other);
-    _flushPending();
-    other._flushPending();
-    final keys = [..._schema];
+    flushPending();
+    other.flushPending();
+    final keys = [...schema];
     final encoder = _rowEncoder(keys);
     // every live row's id, chunk by chunk; -1 for deleted rows
     final idsOf = [
-      for (final chunk in _chunks)
-        encoder.encodeWith(keys, chunk, _deleted[chunk.id]),
+      for (final chunk in chunks)
+        encoder.encodeWith(keys, chunk, deleted[chunk.id]),
     ];
     final known = encoder.groupCount;
     // how many copies of each row [other] has
     final copies = Int32List(known);
-    for (final chunk in other._chunks) {
-      final ids = encoder.encodeWith(keys, chunk, other._deleted[chunk.id]);
+    for (final chunk in other.chunks) {
+      final ids = encoder.encodeWith(keys, chunk, other.deleted[chunk.id]);
       for (final id in ids) {
         if (id >= 0 && id < known) copies[id]++;
       }
@@ -1285,7 +1109,7 @@ extension on DataFrame {
         rowOf[kept++] = row;
       }
     }
-    return _gatherPicked(chunkOf, rowOf, kept);
+    return gatherPicked(chunkOf, rowOf, kept);
   }
 }
 
@@ -1307,26 +1131,26 @@ extension SetLogic on DataFrame {
   /// expressions are equal: `distinct(on: [email])` keeps the first row
   /// for each email.
   DataFrame distinct({List<Expr<Object?>>? on}) {
-    final keys = on ?? [..._schema];
+    final keys = on ?? [...schema];
     if (keys.isEmpty) {
       throw ArgumentError.value(keys, 'on', 'Compare at least one column');
     }
     for (final key in keys) {
-      key._validate(_schema);
+      key.validate(schema);
     }
-    _flushPending();
+    flushPending();
     if (keys.length == 1) {
-      if (_parallelFirstRows(keys.single) case (final chunkOf, final rowOf)) {
-        return _gatherPicked(chunkOf, rowOf, chunkOf.length);
+      if (parallelFirstRows(keys.single) case (final chunkOf, final rowOf)) {
+        return gatherPicked(chunkOf, rowOf, chunkOf.length);
       }
     }
     if (keys.length > 1) {
       final (chunkOf, rowOf, count) = _distinctRows(this, keys);
-      return _gatherPicked(chunkOf, rowOf, count);
+      return gatherPicked(chunkOf, rowOf, count);
     }
     final encoder = _rowEncoder(keys);
     final (chunkOf, rowOf) = _firstRowsById(this, keys, encoder);
-    return _gatherPicked(chunkOf, rowOf, encoder.groupCount);
+    return gatherPicked(chunkOf, rowOf, encoder.groupCount);
   }
 
   /// Every row of this table, then the copies of [other]'s rows this

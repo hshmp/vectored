@@ -1,4 +1,11 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'io/decompress.dart';
+import 'parallel/pool.dart';
+import 'expr.dart';
+import 'read_support.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 // Reading Apache Arrow IPC data, the file format (Feather v2) and the
 // stream format, uncompressed or with LZ4 or Zstandard batches. Columns
@@ -7,29 +14,29 @@ part of 'data_frame.dart';
 // inside it, named `struct.field`. Metadata is FlatBuffers, read in place.
 
 /// Reads Arrow IPC [bytes]; see [DataFrame.fromArrow].
-DataFrame _readArrow(
+DataFrame readArrow(
   Uint8List bytes, {
   List<Column<Object?>>? columns,
   required int chunkSize,
   Iterable<Column<num?>>? tracked,
   WorkerPool? workers,
 }) {
-  final reader = _ArrowReader(bytes);
+  final reader = ArrowReader(bytes);
   final fields = reader.schema();
   // struct fields read as one column per field inside them
-  final leaves = _ArrowReader.leavesOf(fields);
-  final plan = _plannedColumns(
+  final leaves = ArrowReader.leavesOf(fields);
+  final plan = plannedColumns(
     [for (final leaf in leaves) (leaf.path, leaf.column, leaf.onRequest)],
     columns,
     'Arrow',
   );
-  final sinks = [for (final (_, column) in plan) _ColumnSink.of(column)];
-  final sinkOf = <_ArrowField, _ColumnSink>{
+  final sinks = [for (final (_, column) in plan) ColumnSink.of(column)];
+  final sinkOf = <ArrowField, ColumnSink>{
     for (var i = 0; i < plan.length; i++) leaves[plan[i].$1]: sinks[i],
   };
   reader.readBatches(fields, sinkOf);
   if (sinks.isEmpty) throw const FormatException('No columns to read');
-  return _frameOfSinks(sinks,
+  return frameOfSinks(sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
 }
 
@@ -38,7 +45,7 @@ DataFrame _readArrow(
 /// kind) and the kinds it is read as only when asked, such as decimals
 /// as doubles: all of them, or [requested] with each kind checked.
 /// Returns each read field's position with its column.
-List<(int, Column<Object?>)> _plannedColumns(
+List<(int, Column<Object?>)> plannedColumns(
   List<(String, Column<Object?>?, Set<ColumnKind>)> fields,
   List<Column<Object?>>? requested,
   String format,
@@ -96,10 +103,10 @@ bool _widens(ColumnKind from, ColumnKind to) =>
     (from == ColumnKind.ints && to == ColumnKind.doubles);
 
 /// FlatBuffers tables read in place, little-endian.
-final class _Flat {
+final class Flat {
   final ByteData data;
 
-  _Flat(Uint8List bytes)
+  Flat(Uint8List bytes)
       : data = bytes.buffer.asByteData(bytes.offsetInBytes, bytes.length);
 
   int u8(int at) => data.getUint8(at);
@@ -172,14 +179,14 @@ final class _Flat {
 }
 
 /// An Arrow field: its name, type, and the column it reads into.
-final class _ArrowField {
+final class ArrowField {
   final String name;
   final bool nullable;
   final int type; // the Type union tag
   final int typeTable;
   final int dictionaryId; // -1 when not dictionary-encoded
   final int indexWidth; // bits of dictionary indices
-  final List<_ArrowField> children;
+  final List<ArrowField> children;
   final int unionMode;
   // the time unit of timestamps, times and durations: 0 seconds,
   // 1 milliseconds, 2 microseconds, 3 nanoseconds
@@ -195,44 +202,44 @@ final class _ArrowField {
   /// Whether this is a struct, read as a column per field inside it.
   bool get isStruct => type == _arrowStruct && dictionaryId < 0;
 
-  _ArrowField(this.name, this.nullable, this.type, this.typeTable,
+  ArrowField(this.name, this.nullable, this.type, this.typeTable,
       this.dictionaryId, this.indexWidth, this.children, this.unionMode);
 }
 
 // Arrow Type union tags
 const int _arrowNull = 1;
-const int _arrowInt = 2;
-const int _arrowFloat = 3;
-const int _arrowBinary = 4;
-const int _arrowUtf8 = 5;
-const int _arrowBool = 6;
+const int arrowInt = 2;
+const int arrowFloat = 3;
+const int arrowBinary = 4;
+const int arrowUtf8 = 5;
+const int arrowBool = 6;
 const int _arrowDecimal = 7;
-const int _arrowDate = 8;
+const int arrowDate = 8;
 const int _arrowTime = 9;
-const int _arrowTimestamp = 10;
+const int arrowTimestamp = 10;
 const int _arrowStruct = 13;
 const int _arrowUnion = 14;
 const int _arrowFixedBinary = 15;
 const int _arrowFixedList = 16;
-const int _arrowDuration = 18;
+const int arrowDuration = 18;
 const int _arrowLargeBinary = 19;
-const int _arrowLargeUtf8 = 20;
+const int arrowLargeUtf8 = 20;
 const int _arrowRunEnd = 22;
 const int _arrowBinaryView = 23;
-const int _arrowUtf8View = 24;
+const int arrowUtf8View = 24;
 const int _arrowListView = 25;
 const int _arrowLargeListView = 26;
 
-final class _ArrowReader {
+final class ArrowReader {
   final Uint8List bytes;
-  final _Flat flat;
+  final Flat flat;
   final bool isFile;
 
   // per dictionary id: its values
-  final Map<int, _ColumnSink> _dictionaries = {};
+  final Map<int, ColumnSink> _dictionaries = {};
 
-  _ArrowReader(this.bytes)
-      : flat = _Flat(bytes),
+  ArrowReader(this.bytes)
+      : flat = Flat(bytes),
         isFile = bytes.length >= 12 &&
             _isMagic(bytes, 0) &&
             _isMagic(bytes, bytes.length - 6);
@@ -273,7 +280,7 @@ final class _ArrowReader {
   int get _streamStart => isFile ? 8 : 0;
 
   /// The fields of the schema.
-  List<_ArrowField> schema() {
+  List<ArrowField> schema() {
     int schemaTable;
     if (isFile) {
       final footerLength = flat.i32(bytes.length - 10);
@@ -290,7 +297,7 @@ final class _ArrowReader {
       _fail('Big-endian Arrow data is not supported');
     }
     final fields = _fieldsOf(schemaTable, 1);
-    void type(_ArrowField field) {
+    void type(ArrowField field) {
       if (!field.isStruct) {
         field.column = _columnOf(field);
         if (field.insideNullable) field.column = field.column?.nullable;
@@ -309,12 +316,12 @@ final class _ArrowReader {
 
   /// The columns [fields] read into, in schema order: each field, or for a
   /// struct, the fields inside it.
-  static List<_ArrowField> leavesOf(List<_ArrowField> fields) => [
+  static List<ArrowField> leavesOf(List<ArrowField> fields) => [
         for (final field in fields)
           if (field.isStruct) ...leavesOf(field.children) else field,
       ];
 
-  List<_ArrowField> _fieldsOf(int table, int id) {
+  List<ArrowField> _fieldsOf(int table, int id) {
     final (start, count) = flat.vectorOf(table, id);
     return [
       for (var i = 0; i < count; i++)
@@ -322,7 +329,7 @@ final class _ArrowReader {
     ];
   }
 
-  _ArrowField _field(int table) {
+  ArrowField _field(int table) {
     final dictionary = flat.tableOf(table, 4);
     var indexWidth = 32;
     if (dictionary != 0) {
@@ -332,10 +339,10 @@ final class _ArrowReader {
     final type = flat.uint8Of(table, 2, 0);
     final typeTable = flat.tableOf(table, 3);
     final unit =
-        type == _arrowTimestamp || type == _arrowDuration || type == _arrowTime
-            ? flat.int16Of(typeTable, 0, type == _arrowTimestamp ? 0 : 1)
+        type == arrowTimestamp || type == arrowDuration || type == _arrowTime
+            ? flat.int16Of(typeTable, 0, type == arrowTimestamp ? 0 : 1)
             : 1;
-    return _ArrowField(
+    return ArrowField(
       flat.stringOf(table, 0) ?? '',
       flat.boolOf(table, 1, false),
       type,
@@ -349,32 +356,32 @@ final class _ArrowReader {
 
   /// The column [field] reads into, or `null` when Vectored has no kind
   /// for its values.
-  Column<Object?>? _columnOf(_ArrowField field) {
+  Column<Object?>? _columnOf(ArrowField field) {
     final t = field.typeTable;
     Column<Object?>? column = switch (field.type) {
-      _arrowInt => switch ((flat.int32Of(t, 0, 0), flat.boolOf(t, 1, false))) {
+      arrowInt => switch ((flat.int32Of(t, 0, 0), flat.boolOf(t, 1, false))) {
           (8 || 16 || 32, true) || (8 || 16, false) => Column.ints(field.name),
           (64, true) || (32 || 64, false) => Column.longs(field.name),
           _ => null,
         },
-      _arrowFloat => switch (flat.int16Of(t, 0, 0)) {
+      arrowFloat => switch (flat.int16Of(t, 0, 0)) {
           0 || 1 => Column.floats(field.name),
           2 => Column.doubles(field.name),
           _ => null,
         },
-      _arrowUtf8 ||
-      _arrowLargeUtf8 ||
-      _arrowUtf8View =>
+      arrowUtf8 ||
+      arrowLargeUtf8 ||
+      arrowUtf8View =>
         Column.strings(field.name),
-      _arrowBinary ||
+      arrowBinary ||
       _arrowLargeBinary ||
       _arrowBinaryView ||
       _arrowFixedBinary =>
         Column.bytes(field.name),
-      _arrowBool => Column.bools(field.name),
-      _arrowDate => Column.dates(field.name),
-      _arrowTimestamp => Column.dateTimes(field.name),
-      _arrowDuration || _arrowTime => Column.durations(field.name),
+      arrowBool => Column.bools(field.name),
+      arrowDate => Column.dates(field.name),
+      arrowTimestamp => Column.dateTimes(field.name),
+      arrowDuration || _arrowTime => Column.durations(field.name),
       _ => null,
     };
     if (field.type == _arrowDecimal && field.dictionaryId < 0) {
@@ -388,7 +395,7 @@ final class _ArrowReader {
 
   /// Reads every record batch, filling the sink of each field read.
   void readBatches(
-      List<_ArrowField> fields, Map<_ArrowField, _ColumnSink> sinkOf) {
+      List<ArrowField> fields, Map<ArrowField, ColumnSink> sinkOf) {
     if (isFile) {
       final footerLength = flat.i32(bytes.length - 10);
       final footer = flat.root(bytes.length - 10 - footerLength);
@@ -412,8 +419,8 @@ final class _ArrowReader {
     }
   }
 
-  void _apply((int, int, int, int, int) message, List<_ArrowField> fields,
-      Map<_ArrowField, _ColumnSink> sinkOf) {
+  void _apply((int, int, int, int, int) message, List<ArrowField> fields,
+      Map<ArrowField, ColumnSink> sinkOf) {
     final (type, header, body, _, _) = message;
     if (type == 2) {
       _dictionary(header, body, fields);
@@ -423,12 +430,12 @@ final class _ArrowReader {
   }
 
   /// Reads a dictionary batch: the text values of one dictionary.
-  void _dictionary(int header, int body, List<_ArrowField> fields) {
+  void _dictionary(int header, int body, List<ArrowField> fields) {
     final id = flat.int64Of(header, 0, 0);
     final data = flat.tableOf(header, 1);
     final isDelta = flat.boolOf(header, 2, false);
-    _ArrowField? owner;
-    void find(List<_ArrowField> list) {
+    ArrowField? owner;
+    void find(List<ArrowField> list) {
       for (final field in list) {
         if (field.dictionaryId == id) owner ??= field;
         find(field.children);
@@ -443,15 +450,15 @@ final class _ArrowReader {
     // the dictionary holds values of the field's own type; a delta adds
     // to the values before it
     final old = isDelta ? _dictionaries[id] : null;
-    final sink = old ?? _ColumnSink.of(column.nullable);
-    final valueField = _ArrowField(field.name, true, field.type,
-        field.typeTable, -1, 32, field.children, field.unionMode);
+    final sink = old ?? ColumnSink.of(column.nullable);
+    final valueField = ArrowField(field.name, true, field.type, field.typeTable,
+        -1, 32, field.children, field.unionMode);
     batch.read(valueField, sink);
     _dictionaries[id] = sink;
   }
 
-  void _batch(int header, int body, List<_ArrowField> fields,
-      Map<_ArrowField, _ColumnSink> sinkOf) {
+  void _batch(int header, int body, List<ArrowField> fields,
+      Map<ArrowField, ColumnSink> sinkOf) {
     final batch = _Batch(this, header, body);
     for (final field in fields) {
       _visit(batch, field, sinkOf, null);
@@ -460,8 +467,8 @@ final class _ArrowReader {
 
   /// Reads or skips [field]; [above] marks with 1 the rows where a struct
   /// around it is missing, which are missing here too.
-  void _visit(_Batch batch, _ArrowField field,
-      Map<_ArrowField, _ColumnSink> sinkOf, Uint8List? above) {
+  void _visit(_Batch batch, ArrowField field,
+      Map<ArrowField, ColumnSink> sinkOf, Uint8List? above) {
     if (field.isStruct) {
       final (count, nullCount) = batch._node();
       final (validity, validityLength) = batch._buffer();
@@ -501,8 +508,8 @@ final class _ArrowReader {
 
 /// One record batch being read field by field, in schema order.
 final class _Batch {
-  final _ArrowReader reader;
-  final _Flat flat; // the metadata
+  final ArrowReader reader;
+  final Flat flat; // the metadata
   final int length;
   final int nodes;
   final int variadic; // counts of variadic buffers, per view field
@@ -510,7 +517,7 @@ final class _Batch {
   // the bytes the buffers are in, the file's own unless the batch was
   // compressed, with where each buffer starts and how long it is
   final Uint8List source;
-  final _Flat values;
+  final Flat values;
   final Int64List starts;
   final Int64List lengths;
   int node = 0;
@@ -520,7 +527,7 @@ final class _Batch {
   _Batch._(this.reader, this.flat, this.length, this.nodes, this.variadic,
       this.variadicCount, this.source, this.values, this.starts, this.lengths);
 
-  factory _Batch(_ArrowReader reader, int header, int body) {
+  factory _Batch(ArrowReader reader, int header, int body) {
     final flat = reader.flat;
     final (nodes, _) = flat.vectorOf(header, 1);
     final (buffers, count) = flat.vectorOf(header, 2);
@@ -547,7 +554,7 @@ final class _Batch {
     if (compression != 0) {
       source = _decompressed(
           reader.bytes, flat.uint8Of(compression, 0, 0), starts, lengths);
-      values = _Flat(source);
+      values = Flat(source);
     }
     return _Batch._(reader, flat, flat.int64Of(header, 0, 0), nodes, variadic,
         variadicCount, source, values, starts, lengths);
@@ -633,19 +640,19 @@ final class _Batch {
       view < variadicCount ? flat.i64(variadic + 8 * view++) : 0;
 
   /// Steps over [field] and its children.
-  void skip(_ArrowField field) {
+  void skip(ArrowField field) {
     node++;
-    buffer += switch (field.dictionaryId >= 0 ? _arrowInt : field.type) {
+    buffer += switch (field.dictionaryId >= 0 ? arrowInt : field.type) {
       _arrowNull || _arrowRunEnd => 0,
       _arrowStruct || _arrowFixedList => 1,
-      _arrowBinary ||
-      _arrowUtf8 ||
+      arrowBinary ||
+      arrowUtf8 ||
       _arrowLargeBinary ||
-      _arrowLargeUtf8 ||
+      arrowLargeUtf8 ||
       _arrowListView ||
       _arrowLargeListView =>
         3,
-      _arrowBinaryView || _arrowUtf8View => 2 + _variadicBuffers(),
+      _arrowBinaryView || arrowUtf8View => 2 + _variadicBuffers(),
       _arrowUnion => field.unionMode == 1 ? 2 : 1,
       _ => 2,
     };
@@ -657,7 +664,7 @@ final class _Batch {
   }
 
   /// Reads [field] into [sink].
-  void read(_ArrowField field, _ColumnSink sink) {
+  void read(ArrowField field, ColumnSink sink) {
     final (count, nullCount) = _node();
     final (validity, validityLength) = _buffer();
     bool missing(int row) =>
@@ -695,17 +702,17 @@ final class _Batch {
     }
 
     // stored as the column stores them: copy whole buffers
-    final bits = field.type == _arrowInt ? flat.int32Of(t, 0, 0) : 0;
-    final signed = field.type == _arrowInt && flat.boolOf(t, 1, false);
+    final bits = field.type == arrowInt ? flat.int32Of(t, 0, 0) : 0;
+    final signed = field.type == arrowInt && flat.boolOf(t, 1, false);
     final validityAt = nullCount > 0 && validityLength > 0 ? validity : -1;
     final direct = switch ((field.type, sink)) {
-      (_arrowInt, _IntSink()) => bits == 32 && signed,
-      (_arrowInt, _LongSink()) => bits == 64 && signed,
-      (_arrowFloat, _FloatSink()) => flat.int16Of(t, 0, 0) == 1,
-      (_arrowFloat, _DoubleSink()) => flat.int16Of(t, 0, 0) == 2,
-      (_arrowDate, _IntSink()) => flat.int16Of(t, 0, 1) == 0,
-      (_arrowTimestamp, _LongSink()) => flat.int16Of(t, 0, 0) == 2,
-      (_arrowDuration, _LongSink()) => flat.int16Of(t, 0, 1) == 2,
+      (arrowInt, IntSink()) => bits == 32 && signed,
+      (arrowInt, LongSink()) => bits == 64 && signed,
+      (arrowFloat, FloatSink()) => flat.int16Of(t, 0, 0) == 1,
+      (arrowFloat, DoubleSink()) => flat.int16Of(t, 0, 0) == 2,
+      (arrowDate, IntSink()) => flat.int16Of(t, 0, 1) == 0,
+      (arrowTimestamp, LongSink()) => flat.int16Of(t, 0, 0) == 2,
+      (arrowDuration, LongSink()) => flat.int16Of(t, 0, 1) == 2,
       _ => false,
     };
     if (direct) {
@@ -713,13 +720,13 @@ final class _Batch {
       sink.copyStored(source, data, count, validityAt);
       return;
     }
-    if (field.type == _arrowBool && sink is _FlagSink) {
+    if (field.type == arrowBool && sink is FlagSink) {
       final (data, _) = _buffer();
       sink.copyBits(source, data, count, validityAt);
       return;
     }
-    if ((field.type == _arrowUtf8View || field.type == _arrowBinaryView) &&
-        sink is _TextSink) {
+    if ((field.type == arrowUtf8View || field.type == _arrowBinaryView) &&
+        sink is TextSink) {
       final (views, _) = _buffer();
       final buffers = [
         for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
@@ -727,8 +734,8 @@ final class _Batch {
       sink.copyViews(source, views, buffers, count, validityAt);
       return;
     }
-    if ((field.type == _arrowUtf8 || field.type == _arrowBinary) &&
-        sink is _TextSink) {
+    if ((field.type == arrowUtf8 || field.type == arrowBinary) &&
+        sink is TextSink) {
       final (offsets, offsetsLength) = _buffer();
       final (data, dataLength) = _buffer();
       if (offsetsLength < (count + 1) * 4) {
@@ -739,7 +746,7 @@ final class _Batch {
     }
 
     switch (field.type) {
-      case _arrowInt:
+      case arrowInt:
         final (data, _) = _buffer();
         final bits = flat.int32Of(t, 0, 0);
         final signed = flat.boolOf(t, 1, false);
@@ -763,7 +770,7 @@ final class _Batch {
           }
           _addWhole(sink, value);
         }
-      case _arrowFloat:
+      case arrowFloat:
         final (data, _) = _buffer();
         final precision = flat.int16Of(t, 0, 0);
         for (var row = 0; row < count; row++) {
@@ -772,19 +779,19 @@ final class _Batch {
             continue;
           }
           final value = switch (precision) {
-            0 => _halfFloat(values.u16(data + row * 2)),
+            0 => halfFloat(values.u16(data + row * 2)),
             1 => values.data.getFloat32(data + row * 4, Endian.little),
             _ => values.data.getFloat64(data + row * 8, Endian.little),
           };
-          if (sink is _DoubleSink) {
+          if (sink is DoubleSink) {
             sink.add(value);
           } else {
-            (sink as _FloatSink).add(value);
+            (sink as FloatSink).add(value);
           }
         }
-      case _arrowBool:
+      case arrowBool:
         final (data, _) = _buffer();
-        final flags = sink as _FlagSink;
+        final flags = sink as FlagSink;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
@@ -792,12 +799,12 @@ final class _Batch {
           }
           flags.add(values.u8(data + (row >> 3)) & (1 << (row & 7)) != 0);
         }
-      case _arrowUtf8 || _arrowLargeUtf8 || _arrowBinary || _arrowLargeBinary:
+      case arrowUtf8 || arrowLargeUtf8 || arrowBinary || _arrowLargeBinary:
         final (offsets, _) = _buffer();
         final (data, dataLength) = _buffer();
         final large =
-            field.type == _arrowLargeUtf8 || field.type == _arrowLargeBinary;
-        final text = sink as _TextSink;
+            field.type == arrowLargeUtf8 || field.type == _arrowLargeBinary;
+        final text = sink as TextSink;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
@@ -821,7 +828,7 @@ final class _Batch {
         if (width < 0 || width > 0 && count > dataLength ~/ width) {
           throw FormatException('Column ${field.name} has too few bytes');
         }
-        final out = sink as _TextSink;
+        final out = sink as TextSink;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
@@ -829,12 +836,12 @@ final class _Batch {
           }
           out.addBytes(source, data + row * width, data + row * width + width);
         }
-      case _arrowUtf8View || _arrowBinaryView:
+      case arrowUtf8View || _arrowBinaryView:
         final (views, _) = _buffer();
         final dataBuffers = [
           for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
         ];
-        final text = sink as _TextSink;
+        final text = sink as TextSink;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
@@ -851,7 +858,7 @@ final class _Batch {
           }
           text.addBytes(source, start, start + size);
         }
-      case _arrowDate:
+      case arrowDate:
         final (data, _) = _buffer();
         final days = flat.int16Of(t, 0, 1) == 0;
         for (var row = 0; row < count; row++) {
@@ -859,15 +866,15 @@ final class _Batch {
             sink.addNull();
             continue;
           }
-          (sink as _IntSink).add(days
+          (sink as IntSink).add(days
               ? values.i32(data + row * 4)
-              : _floorDivide(values.i64(data + row * 8), 86400000));
+              : floorDivide(values.i64(data + row * 8), 86400000));
         }
-      case _arrowTimestamp || _arrowDuration || _arrowTime:
+      case arrowTimestamp || arrowDuration || _arrowTime:
         final (data, _) = _buffer();
         // seconds, milliseconds, microseconds or nanoseconds; times of
         // day and durations count milliseconds unless they say otherwise
-        final unit = flat.int16Of(t, 0, field.type == _arrowTimestamp ? 0 : 1);
+        final unit = flat.int16Of(t, 0, field.type == arrowTimestamp ? 0 : 1);
         final wide = field.type != _arrowTime || flat.int32Of(t, 1, 32) == 64;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
@@ -876,11 +883,11 @@ final class _Batch {
           }
           final raw =
               wide ? values.i64(data + row * 8) : values.i32(data + row * 4);
-          (sink as _LongSink).add(switch (unit) {
+          (sink as LongSink).add(switch (unit) {
             0 => raw * 1000000,
             1 => raw * 1000,
             2 => raw,
-            _ => _floorDivide(raw, 1000),
+            _ => floorDivide(raw, 1000),
           });
         }
       case _arrowDecimal:
@@ -893,19 +900,19 @@ final class _Batch {
             continue;
           }
           final at = data + row * width;
-          final small = _smallWhole(source, at, width, bigEndian: false);
+          final small = smallWhole(source, at, width, bigEndian: false);
           final big = small == null
-              ? _bigWhole(source, at, width, bigEndian: false)
+              ? bigWhole(source, at, width, bigEndian: false)
               : null;
           switch (sink) {
-            case _DoubleSink():
+            case DoubleSink():
               sink.add(small != null
-                  ? _decimalDouble(small, scale)
-                  : _bigDecimalDouble(big!, scale));
-            case _LongSink():
+                  ? decimalDouble(small, scale)
+                  : bigDecimalDouble(big!, scale));
+            case LongSink():
               sink.add(small != null
-                  ? _decimalLong(small, scale, field.name)
-                  : _bigDecimalLong(big!, scale, field.name));
+                  ? decimalLong(small, scale, field.name)
+                  : bigDecimalLong(big!, scale, field.name));
             default:
               throw StateError('Decimals fill doubles or longs');
           }
@@ -916,13 +923,13 @@ final class _Batch {
     }
   }
 
-  static void _addWhole(_ColumnSink sink, int value) {
+  static void _addWhole(ColumnSink sink, int value) {
     switch (sink) {
-      case _IntSink():
+      case IntSink():
         sink.add(value);
-      case _LongSink():
+      case LongSink():
         sink.add(value);
-      case _DoubleSink():
+      case DoubleSink():
         sink.add(value.toDouble());
       default:
         throw StateError('Not a number column');
@@ -930,4 +937,4 @@ final class _Batch {
   }
 }
 
-int _floorDivide(int a, int b) => (a - a % b) ~/ b;
+int floorDivide(int a, int b) => (a - a % b) ~/ b;

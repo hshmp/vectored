@@ -1,4 +1,13 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'io/read_tuning.dart';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
+import 'expr.dart';
+import 'read_support.dart';
+import 'schema.dart';
+import 'time.dart';
+import 'data_frame.dart';
 
 // Reading CSV straight from bytes into typed columns.
 //
@@ -18,7 +27,7 @@ const int _escapedField = 2; // holds doubled quotes
 
 /// Reads CSV [bytes] into a frame of [columns]; see [DataFrame.fromCsv].
 @pragma('vm:unsafe:no-bounds-checks')
-DataFrame _readCsv(
+DataFrame readCsv(
   Uint8List bytes,
   List<Column<Object?>> columns, {
   required String separator,
@@ -29,7 +38,7 @@ DataFrame _readCsv(
   WorkerPool? workers,
 }) {
   if (columns.isEmpty) throw ArgumentError('Read at least one column');
-  _refuseBytes(columns, 'CSV');
+  refuseBytes(columns, 'CSV');
   final separatorUnits = separator.codeUnits;
   if (separatorUnits.length != 1 ||
       separatorUnits.single > 0x7F ||
@@ -45,7 +54,7 @@ DataFrame _readCsv(
     ..[_newlineByte] = 1
     ..[_returnByte] = 1;
 
-  final sinks = [for (final column in columns) _ColumnSink.of(column)];
+  final sinks = [for (final column in columns) ColumnSink.of(column)];
   final parser = _CsvValues(sinks, [for (final m in missing) utf8.encode(m)]);
   final length = bytes.length;
   var pos = 0;
@@ -101,12 +110,12 @@ DataFrame _readCsv(
               needed,
               workers);
   if (input != null) {
-    return _frameOfParts(input,
+    return frameOfParts(input,
         chunkSize: chunkSize, tracked: tracked, workers: workers);
   }
   _parseCsvRecords(
       bytes, pos, length, sep, stops, parser, wanted, needed, record);
-  return _frameOfSinks(sinks,
+  return frameOfSinks(sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
 }
 
@@ -218,7 +227,7 @@ int _csvRecordStart(Uint8List bytes, int at, bool inQuotes) {
 /// worker, in order; `null` to parse on one core instead, when a worker
 /// fails or the split falls between records wrongly, as stray quotes in
 /// unquoted fields can make it.
-List<List<_ColumnSink>>? _readCsvPooled(
+List<List<ColumnSink>>? _readCsvPooled(
     Uint8List bytes,
     int start,
     int sep,
@@ -268,7 +277,7 @@ List<List<_ColumnSink>>? _readCsvPooled(
   }
 
   // each worker parses the records starting in its slice
-  final slots = 2 + columns.length * _exportSlots;
+  final slots = 2 + columns.length * exportSlots;
   final table = native.ownedInt64(parts * slots);
   final tableAt = native.addressOf(table)!;
   try {
@@ -282,7 +291,7 @@ List<List<_ColumnSink>>? _readCsvPooled(
           final to = i == parts - 1
               ? length
               : _csvRecordStart(view, bounds[i + 1], inQuotes[i + 1]);
-          final sinks = [for (final column in columns) _ColumnSink.of(column)];
+          final sinks = [for (final column in columns) ColumnSink.of(column)];
           final parser = _CsvValues(sinks, missing);
           final (stop, records) = _parseCsvRecords(
               view, from, to, sep, stops, parser, wanted, needed, 0);
@@ -290,7 +299,7 @@ List<List<_ColumnSink>>? _readCsvPooled(
           out[i * slots] = from;
           out[i * slots + 1] = stop;
           for (var c = 0; c < sinks.length; c++) {
-            _exportSink(sinks[c], out, i * slots + 2 + c * _exportSlots);
+            exportSink(sinks[c], out, i * slots + 2 + c * exportSlots);
           }
         },
     ], keepAlive: [
@@ -304,7 +313,7 @@ List<List<_ColumnSink>>? _readCsvPooled(
     for (var i = 0; i < parts; i++)
       [
         for (var c = 0; c < columns.length; c++)
-          _adoptSink(columns[c], table, i * slots + 2 + c * _exportSlots),
+          adoptSink(columns[c], table, i * slots + 2 + c * exportSlots),
       ],
   ];
   // every slice must start where the one before stopped
@@ -359,7 +368,7 @@ List<List<_ColumnSink>>? _readCsvPooled(
 
 /// Parses field bytes into the columns' sinks.
 final class _CsvValues {
-  final List<_ColumnSink> sinks;
+  final List<ColumnSink> sinks;
   final List<ColumnKind> kinds;
   final List<Uint8List> missing;
   Uint8List _scratch = Uint8List(256);
@@ -422,21 +431,21 @@ final class _CsvValues {
       }
       switch (kind) {
         case ColumnKind.strings:
-          (sink as _TextSink).addBytes(source, start, end);
+          (sink as TextSink).addBytes(source, start, end);
         case ColumnKind.ints:
-          (sink as _IntSink).add(_parseWhole(source, start, end));
+          (sink as IntSink).add(parseWhole(source, start, end));
         case ColumnKind.longs || ColumnKind.durations:
-          (sink as _LongSink).add(_parseWhole(source, start, end));
+          (sink as LongSink).add(parseWhole(source, start, end));
         case ColumnKind.doubles:
-          (sink as _DoubleSink).add(_parseDecimal(source, start, end));
+          (sink as DoubleSink).add(parseDecimal(source, start, end));
         case ColumnKind.floats:
-          (sink as _FloatSink).add(_parseDecimal(source, start, end));
+          (sink as FloatSink).add(parseDecimal(source, start, end));
         case ColumnKind.bools:
-          (sink as _FlagSink).add(_parseFlag(source, start, end));
+          (sink as FlagSink).add(_parseFlag(source, start, end));
         case ColumnKind.dates:
-          (sink as _IntSink).add(_parseDate(source, start, end));
+          (sink as IntSink).add(parseDate(source, start, end));
         case ColumnKind.dateTimes:
-          (sink as _LongSink).add(_parseDateTime(source, start, end));
+          (sink as LongSink).add(parseDateTime(source, start, end));
         case ColumnKind.bytes:
           throw StateError('CSV columns are never bytes');
       }
@@ -450,7 +459,7 @@ final class _CsvValues {
 // parsing values from bytes; each throws a FormatException showing the
 // text. Spaces and tabs around a value are ignored.
 
-String _shown(Uint8List bytes, int start, int end) =>
+String shown(Uint8List bytes, int start, int end) =>
     '"${utf8.decode(bytes.sublist(start, end), allowMalformed: true)}"';
 
 @pragma('vm:prefer-inline')
@@ -458,7 +467,7 @@ bool _isBlank(int byte) => byte == 0x20 || byte == 0x09;
 
 /// A whole number, optionally signed.
 @pragma('vm:unsafe:no-bounds-checks')
-int _parseWhole(Uint8List bytes, int start, int end) {
+int parseWhole(Uint8List bytes, int start, int end) {
   var from = start;
   var to = end;
   while (from < to && _isBlank(bytes[from])) {
@@ -486,7 +495,7 @@ int _parseWhole(Uint8List bytes, int start, int end) {
     final value = int.tryParse(String.fromCharCodes(bytes, from, to));
     if (value != null) return value;
   }
-  throw FormatException('${_shown(bytes, start, end)} is not a whole number');
+  throw FormatException('${shown(bytes, start, end)} is not a whole number');
 }
 
 const _exactPowers = [
@@ -498,7 +507,7 @@ const _exactPowers = [
 /// numbers, Eisel–Lemire for up to 18 significant digits, and
 /// [double.parse] for the rest, and for `NaN` or `inf`.
 @pragma('vm:unsafe:no-bounds-checks')
-double _parseDecimal(Uint8List bytes, int start, int end) {
+double parseDecimal(Uint8List bytes, int start, int end) {
   var from = start;
   var to = end;
   while (from < to && _isBlank(bytes[from])) {
@@ -587,7 +596,7 @@ double _parseDecimal(Uint8List bytes, int start, int end) {
         _ => null,
       };
   if (value == null) {
-    throw FormatException('${_shown(bytes, start, end)} is not a number');
+    throw FormatException('${shown(bytes, start, end)} is not a number');
   }
   return value;
 }
@@ -621,7 +630,7 @@ bool _parseFlag(Uint8List bytes, int start, int end) {
       bytes[from + 4] | 0x20 == 0x65) {
     return false;
   }
-  throw FormatException('${_shown(bytes, start, end)} is not true or false');
+  throw FormatException('${shown(bytes, start, end)} is not true or false');
 }
 
 /// [digits] decimal digits at [at], or -1 when they are not all digits.
@@ -654,14 +663,14 @@ int _dateAt(Uint8List bytes, int at, int end) {
       month < 1 ||
       month > 12 ||
       day < 1 ||
-      day > _daysInMonth(year, month)) {
+      day > daysInMonth(year, month)) {
     return _notADate;
   }
   // dates often come in order: reuse the start of the last month seen
   final yearMonth = year * 16 + month;
   if (yearMonth != _lastYearMonth) {
     _lastYearMonth = yearMonth;
-    _lastMonthStart = _daysFromCivil(year, month, 1);
+    _lastMonthStart = daysFromCivil(year, month, 1);
   }
   return _lastMonthStart + day - 1;
 }
@@ -670,7 +679,7 @@ int _lastYearMonth = -1;
 int _lastMonthStart = 0;
 
 /// An ISO 8601 date, `2024-03-01`, as days since 1970.
-int _parseDate(Uint8List bytes, int start, int end) {
+int parseDate(Uint8List bytes, int start, int end) {
   var from = start;
   var to = end;
   while (from < to && _isBlank(bytes[from])) {
@@ -682,7 +691,7 @@ int _parseDate(Uint8List bytes, int start, int end) {
   final days = to - from == 10 ? _dateAt(bytes, from, to) : _notADate;
   if (days == _notADate) {
     throw FormatException(
-        '${_shown(bytes, start, end)} is not a date like 2024-03-01');
+        '${shown(bytes, start, end)} is not a date like 2024-03-01');
   }
   return days;
 }
@@ -690,7 +699,7 @@ int _parseDate(Uint8List bytes, int start, int end) {
 /// An ISO 8601 date and time as microseconds since 1970 UTC. A time
 /// without an offset is taken as UTC; a date alone is its midnight.
 @pragma('vm:unsafe:no-bounds-checks')
-int _parseDateTime(Uint8List bytes, int start, int end) {
+int parseDateTime(Uint8List bytes, int start, int end) {
   var from = start;
   var to = end;
   while (from < to && _isBlank(bytes[from])) {
@@ -700,7 +709,7 @@ int _parseDateTime(Uint8List bytes, int start, int end) {
     to--;
   }
   Never fail() => throw FormatException(
-      '${_shown(bytes, start, end)} is not a date and time like '
+      '${shown(bytes, start, end)} is not a date and time like '
       '2024-03-01T12:30:00Z');
   final days = _dateAt(bytes, from, to);
   if (days == _notADate) fail();

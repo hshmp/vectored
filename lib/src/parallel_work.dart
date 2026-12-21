@@ -1,4 +1,18 @@
-part of 'data_frame.dart';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'double_tensor.dart';
+import 'float_tensor.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
+import 'series.dart';
+import 'text_series.dart';
+import 'condition.dart';
+import 'expr.dart';
+import 'parallel_group.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 // Multi-core work for tables given a [WorkerPool].
 //
@@ -11,11 +25,11 @@ part of 'data_frame.dart';
 
 /// Rows below which a table stays on one core: handing work out costs
 /// more than it saves.
-const int _parallelRows = 1 << 16;
+const int parallelRows = 1 << 16;
 
 /// Where one column of a chunk lives in native memory, so a worker can
 /// read it without a copy; plain numbers, so it can be sent.
-final class _ColumnView {
+final class ColumnView {
   final String name;
   final ColumnKind kind;
   final int length;
@@ -30,7 +44,7 @@ final class _ColumnView {
   // missing-value flags, or 0 when every row has a value
   final int nulls;
 
-  const _ColumnView(this.name, this.kind, this.length, this.data,
+  const ColumnView(this.name, this.kind, this.length, this.data,
       {this.byteLength = 0, this.offsets = 0, this.nulls = 0});
 
   /// This column as an ordinary series over the native memory.
@@ -39,7 +53,7 @@ final class _ColumnView {
     final missing = nulls == 0
         ? null
         : Bitset.wrap(length, native.viewUint32(nulls, words));
-    final Series<Object?> stored = switch (_storageKind(kind)) {
+    final Series<Object?> stored = switch (storageKind(kind)) {
       ColumnKind.ints => IntSeries(
           name, IntTensor.wrap(native.viewInt32(data, length)),
           nulls: missing),
@@ -60,24 +74,24 @@ final class _ColumnView {
           name,
           TextSeries.fromBytes(
               name,
-              _Scratch._marked(native.viewUint8(data, byteLength), data),
-              _Scratch._marked(native.viewInt32(offsets, length + 1), offsets)),
+              Scratch.marked(native.viewUint8(data, byteLength), data),
+              Scratch.marked(native.viewInt32(offsets, length + 1), offsets)),
           nulls: missing),
       _ => throw StateError('No native form for ${kind.label}'),
     };
-    return _retag(kind, stored);
+    return retag(kind, stored);
   }
 }
 
 /// A chunk as a worker sees it: some of its columns, in native memory.
-final class _ChunkView {
+final class ChunkView {
   final int length;
-  final List<_ColumnView> columns;
+  final List<ColumnView> columns;
 
-  const _ChunkView(this.length, this.columns);
+  const ChunkView(this.length, this.columns);
 
-  _FrameSegment toSegment() => _FrameSegment(
-      _SeriesChunk(
+  FrameSegment toSegment() => FrameSegment(
+      SeriesChunk(
           {for (final column in columns) column.name: column.toSeries()}),
       -1);
 }
@@ -85,7 +99,7 @@ final class _ChunkView {
 /// [series] with its values in native memory, and where they are; the
 /// same series when they are there already, or `null` when its kind has
 /// no native form.
-(Series<Object?>, _ColumnView)? _toNative(
+(Series<Object?>, ColumnView)? _toNative(
     Series<Object?> series, ColumnKind kind) {
   final name = series.name;
   final length = series.length;
@@ -102,7 +116,7 @@ final class _ChunkView {
     nulls = address;
   }
 
-  (Series<Object?>, _ColumnView) numbers<L extends TypedData>(
+  (Series<Object?>, ColumnView) numbers<L extends TypedData>(
       L buffer,
       int offset,
       L Function(int) own,
@@ -114,15 +128,15 @@ final class _ChunkView {
       (values as List).setRange(0, length, buffer as List, offset);
       address = native.addressOf(values)!;
     } else if (identical(missing, series.nulls)) {
-      return (series, _ColumnView(name, kind, length, address, nulls: nulls));
+      return (series, ColumnView(name, kind, length, address, nulls: nulls));
     }
     return (
-      _retag(kind, wrap(values, missing)),
-      _ColumnView(name, kind, length, address, nulls: nulls),
+      retag(kind, wrap(values, missing)),
+      ColumnView(name, kind, length, address, nulls: nulls),
     );
   }
 
-  switch (_untag(series)) {
+  switch (untag(series)) {
     case IntSeries(:final tensor):
       return numbers<Int32List>(tensor.buffer, tensor.offset, native.ownedInt32,
           (v, m) => IntSeries(name, IntTensor.wrap(v), nulls: m));
@@ -151,10 +165,10 @@ final class _ChunkView {
       }
       return (
         BoolSeries(name, flags, nulls: missing),
-        _ColumnView(name, kind, length, address, nulls: nulls),
+        ColumnView(name, kind, length, address, nulls: nulls),
       );
     case StringSeries() || BytesSeries():
-      final text = _packedOf(series);
+      final text = packedOf(series);
       var bytes = text.bytes;
       var offsets = text.offsets;
       var bytesAt = native.addressOf(bytes);
@@ -166,12 +180,12 @@ final class _ChunkView {
         offsetsAt = native.addressOf(offsets)!;
       }
       return (
-        _retag(
+        retag(
             kind,
             StringSeries.fromText(
                 name, TextSeries.fromBytes(name, bytes, offsets),
                 nulls: missing)),
-        _ColumnView(name, kind, length, bytesAt,
+        ColumnView(name, kind, length, bytesAt,
             byteLength: bytes.length, offsets: offsetsAt, nulls: nulls),
       );
     default:
@@ -181,37 +195,37 @@ final class _ChunkView {
 
 // describing a table to workers
 
-/// Fields per column of each chunk in a [_Sources] table: length, values,
-/// byte length, offsets and missing-value flags, as in [_ColumnView].
-const int _fields = 5;
+/// Fields per column of each chunk in a [Sources] table: length, values,
+/// byte length, offsets and missing-value flags, as in [ColumnView].
+const int fields = 5;
 
 /// Where some columns of every chunk live in native memory, as one table
 /// of numbers there, so a job carries a single address instead of an
 /// object per chunk; sendable.
-final class _Sources {
+final class Sources {
   final int address;
   final int length;
   final List<String> names;
   final List<ColumnKind> kinds;
 
-  const _Sources(this.address, this.length, this.names, this.kinds);
+  const Sources(this.address, this.length, this.names, this.kinds);
 
   /// The field table, in a worker.
   Int64List view() => native.viewInt64(address, length);
 
   /// Chunk [chunk]'s columns, read from [table].
-  _ChunkView chunk(Int64List table, int chunk) {
-    final base = chunk * names.length * _fields;
-    return _ChunkView(table[base], [
+  ChunkView chunk(Int64List table, int chunk) {
+    final base = chunk * names.length * fields;
+    return ChunkView(table[base], [
       for (var c = 0; c < names.length; c++)
-        _ColumnView(
+        ColumnView(
           names[c],
           kinds[c],
-          table[base + c * _fields],
-          table[base + c * _fields + 1],
-          byteLength: table[base + c * _fields + 2],
-          offsets: table[base + c * _fields + 3],
-          nulls: table[base + c * _fields + 4],
+          table[base + c * fields],
+          table[base + c * fields + 1],
+          byteLength: table[base + c * fields + 2],
+          offsets: table[base + c * fields + 3],
+          nulls: table[base + c * fields + 4],
         ),
     ]);
   }
@@ -220,34 +234,34 @@ final class _Sources {
 /// Evaluates [condition] on chunks [from] to [to] of [sources] in a
 /// worker, writing each chunk's selected rows as flag words into [out],
 /// starting at [starts].
-void Function() _maskJob(Condition condition, _Sources sources, int from,
-        int to, int out, int outLength, Int32List starts) =>
+void Function() _maskJob(Condition condition, Sources sources, int from, int to,
+        int out, int outLength, Int32List starts) =>
     () {
       final table = sources.view();
       final words = native.viewUint32(out, outLength);
       for (var i = from; i < to; i++) {
         final chunk = sources.chunk(table, i).toSegment();
-        words.setAll(starts[i], condition._evaluate(chunk).words);
+        words.setAll(starts[i], condition.evaluate(chunk).words);
       }
     };
 
-extension on DataFrame {
+extension FramePools on DataFrame {
   /// The pool to use for this table now, or `null` to stay on one core.
-  WorkerPool? get _activePool {
-    final pool = _workers;
+  WorkerPool? get activePool {
+    final pool = workers;
     if (pool == null || pool.isClosed || !native.nativeAvailable) return null;
-    if (_storedRows < _parallelRows || _chunks.length < 2) return null;
+    if (storedRows < parallelRows || chunks.length < 2) return null;
     return pool;
   }
 
   /// Every chunk's [columns] in native memory, moving them there on first
   /// use, and the field table that says where; `null` when one of them
   /// can't move. Pass the table to [WorkerPool.runAndWait] as keepAlive.
-  (_Sources, Int64List)? _nativeSources(List<Column<Object?>> columns) {
-    final table = native.ownedInt64(_chunks.length * columns.length * _fields,
+  (Sources, Int64List)? nativeSources(List<Column<Object?>> columns) {
+    final table = native.ownedInt64(chunks.length * columns.length * fields,
         zeroed: false);
     var at = 0;
-    for (final chunk in _chunks) {
+    for (final chunk in chunks) {
       final data = chunk.columns;
       Map<String, Series<Object?>>? moved;
       for (final column in columns) {
@@ -267,17 +281,17 @@ extension on DataFrame {
         table[at++] = view.nulls;
       }
       // like an edit: this table switches to the native copy
-      if (moved != null) chunk.data = _SeriesChunk(moved);
+      if (moved != null) chunk.data = SeriesChunk(moved);
     }
-    final sources = _Sources(native.addressOf(table)!, table.length,
+    final sources = Sources(native.addressOf(table)!, table.length,
         [for (final c in columns) c.name], [for (final c in columns) c.kind]);
     return (sources, table);
   }
 
   /// Runs of whole chunks, [perWorker] per worker so uneven chunks even
   /// out.
-  List<(int, int)> _batches(WorkerPool pool, {int perWorker = 4}) {
-    final count = _chunks.length;
+  List<(int, int)> batches(WorkerPool pool, {int perWorker = 4}) {
+    final count = chunks.length;
     final wanted = pool.size * perWorker;
     final parts = count < wanted ? count : wanted;
     return [
@@ -288,39 +302,39 @@ extension on DataFrame {
 
   /// The rows [condition] selects in each chunk, before deletes; on the
   /// pool when this table has one and it pays.
-  List<Bitset> _selections(Condition condition) {
-    final pool = _activePool;
-    final sendable = pool == null ? null : condition._forWorkers;
+  List<Bitset> selections(Condition condition) {
+    final pool = activePool;
+    final sendable = pool == null ? null : condition.forWorkers;
     if (pool != null && sendable != null) {
-      final names = {for (final c in condition._columns) c.name};
+      final names = {for (final c in condition.columns) c.name};
       final columns = [
-        for (final column in _schema)
+        for (final column in schema)
           if (names.contains(column.name)) column,
       ];
-      if (_nativeSources(columns) case (final sources, final table)) {
+      if (nativeSources(columns) case (final sources, final table)) {
         // the condition holds any native memory its stand-in reads
         return _parallelSelections(pool, sendable, sources, table, condition);
       }
     }
     // chunks whose tracked ranges rule every row out are never read
     return [
-      for (final chunk in _chunks)
-        condition._matchesNone(this, chunk)
+      for (final chunk in chunks)
+        condition.matchesNone(this, chunk)
             ? Bitset(chunk.length)
-            : condition._evaluate(chunk),
+            : condition.evaluate(chunk),
     ];
   }
 
   List<Bitset> _parallelSelections(WorkerPool pool, Condition condition,
-      _Sources sources, Int64List table, Condition owner) {
-    final starts = Int32List(_chunks.length + 1);
-    for (var i = 0; i < _chunks.length; i++) {
-      starts[i + 1] = starts[i] + ((_chunks[i].length + 31) >> 5);
+      Sources sources, Int64List table, Condition owner) {
+    final starts = Int32List(chunks.length + 1);
+    for (var i = 0; i < chunks.length; i++) {
+      starts[i + 1] = starts[i] + ((chunks[i].length + 31) >> 5);
     }
-    final out = native.ownedUint32(starts[_chunks.length], zeroed: false);
+    final out = native.ownedUint32(starts[chunks.length], zeroed: false);
     final address = native.addressOf(out)!;
     pool.runAndWait([
-      for (final (from, to) in _batches(pool))
+      for (final (from, to) in batches(pool))
         _maskJob(condition, sources, from, to, address, out.length, starts),
     ], keepAlive: [
       table,
@@ -329,8 +343,8 @@ extension on DataFrame {
     ]);
     // each chunk's flags view the shared words instead of copying them
     return [
-      for (var i = 0; i < _chunks.length; i++)
-        Bitset.wrap(_chunks[i].length,
+      for (var i = 0; i < chunks.length; i++)
+        Bitset.wrap(chunks[i].length,
             Uint32List.sublistView(out, starts[i], starts[i + 1])),
     ];
   }
@@ -347,7 +361,7 @@ extension on DataFrame {
 /// How a column is copied: by value width, as flag bits, or as text.
 enum _Copy { four, eight, bits, text }
 
-_Copy _copyOf(ColumnKind kind) => switch (_storageKind(kind)) {
+_Copy _copyOf(ColumnKind kind) => switch (storageKind(kind)) {
       ColumnKind.ints || ColumnKind.floats => _Copy.four,
       ColumnKind.longs || ColumnKind.doubles => _Copy.eight,
       ColumnKind.bools => _Copy.bits,
@@ -361,7 +375,7 @@ _Copy _copyOf(ColumnKind kind) => switch (_storageKind(kind)) {
 /// output flag word, then per text column its byte count and first
 /// output byte.
 final class _CopyPlan {
-  final _Sources sources;
+  final Sources sources;
   final int chunks;
   final int plan;
   final int planLength;
@@ -421,7 +435,7 @@ void Function() _textBytesJob(_CopyPlan job, int from, int to) => () {
         var t = 0;
         for (var c = 0; c < columns; c++) {
           if (job.copies[c] != _Copy.text) continue;
-          final offsets = table[(i * columns + c) * _fields + 3];
+          final offsets = table[(i * columns + c) * fields + 3];
           plan[job.countsAt(t++) + i] = native.textBytes(offsets, rows, count);
         }
       }
@@ -443,7 +457,7 @@ void Function() _copyJob(_CopyPlan job, int from, int to) => () {
         final word = plan[job.wordsAt + i];
         var t = 0;
         for (var c = 0; c < columns; c++) {
-          final at = (i * columns + c) * _fields;
+          final at = (i * columns + c) * fields;
           final data = table[at + 1];
           final target = targets[c * 3];
           switch (job.copies[c]) {
@@ -474,7 +488,7 @@ void Function() _copyJob(_CopyPlan job, int from, int to) => () {
 
 /// A view of [length] values of native [list] from [start], that
 /// [native.addressOf] finds, so later pooled work reads it in place.
-L _slice<L extends TypedData>(L list, int start, int length) {
+L slice<L extends TypedData>(L list, int start, int length) {
   final end = start + length;
   final TypedData view = switch (list) {
     Int32List() => Int32List.sublistView(list, start, end),
@@ -490,22 +504,22 @@ L _slice<L extends TypedData>(L list, int start, int length) {
   return view as L;
 }
 
-extension on DataFrame {
+extension FrameParallelCopies on DataFrame {
   /// The [live] rows of each chunk as a new table, copied on the pool;
   /// `null` to copy them on one core instead.
-  DataFrame? _parallelFilter(List<Bitset> live) {
-    final pool = _activePool;
+  DataFrame? parallelFilter(List<Bitset> live) {
+    final pool = activePool;
     if (pool == null) return null;
-    final chunks = _chunks.length;
+    final chunks = this.chunks.length;
     final firstRows = Int64List(chunks + 1);
     for (var i = 0; i < chunks; i++) {
       firstRows[i + 1] = firstRows[i] + live[i].count;
     }
     final total = firstRows[chunks];
     // a few surviving rows copy faster here than handing them out
-    if (total < _parallelRows) return null;
-    final columns = _schema._columns;
-    final found = _nativeSources(columns);
+    if (total < parallelRows) return null;
+    final columns = schema.columns;
+    final found = nativeSources(columns);
     if (found == null) return null;
     final (sources, table) = found;
     final copies = [for (final column in columns) _copyOf(column.kind)];
@@ -529,7 +543,7 @@ extension on DataFrame {
       kept.setAll(plan[layout.keptAt + i], live[i].words);
     }
     final outputWords = plan[layout.wordsAt + chunks];
-    final batches = _batches(pool);
+    final batches = this.batches(pool);
     final targets = List<int>.filled(columns.length * 3, 0);
     final job = _CopyPlan(sources, chunks, native.addressOf(plan)!, plan.length,
         native.addressOf(kept)!, kept.length, copies, targets);
@@ -556,10 +570,10 @@ extension on DataFrame {
     final buffers = <TypedData?>[];
     var text = 0;
     for (var c = 0; c < columns.length; c++) {
-      final storage = _storageKind(columns[c].kind);
+      final storage = storageKind(columns[c].kind);
       var anyNulls = false;
       for (var i = 0; i < chunks && !anyNulls; i++) {
-        anyNulls = table[(i * columns.length + c) * _fields + 4] != 0;
+        anyNulls = table[(i * columns.length + c) * fields + 4] != 0;
       }
       final TypedData values;
       TypedData? offsets;
@@ -599,7 +613,7 @@ extension on DataFrame {
     ]);
 
     // each new chunk views its part of the buffers
-    final output = <_FrameSegment>[];
+    final output = <FrameSegment>[];
     for (var i = 0; i < chunks; i++) {
       final row = firstRows[i];
       final count = firstRows[i + 1] - row;
@@ -612,30 +626,30 @@ extension on DataFrame {
         final column = columns[c];
         final name = column.name;
         // like take: flags only where the source chunk had them
-        final missing = table[(i * columns.length + c) * _fields + 4] == 0
+        final missing = table[(i * columns.length + c) * fields + 4] == 0
             ? null
             : Bitset.wrap(
-                count, _slice(buffers[c * 3 + 2]! as Uint32List, word, words));
+                count, slice(buffers[c * 3 + 2]! as Uint32List, word, words));
         final Series<Object?> stored;
         switch (buffers[c * 3]!) {
           case final Int32List values:
-            stored = IntSeries(name, IntTensor.wrap(_slice(values, row, count)),
+            stored = IntSeries(name, IntTensor.wrap(slice(values, row, count)),
                 nulls: missing);
           case final Float32List values:
             stored = FloatSeries(
-                name, FloatTensor.wrap(_slice(values, row, count)),
+                name, FloatTensor.wrap(slice(values, row, count)),
                 nulls: missing);
           case final Int64List values:
             stored = LongSeries(
-                name, LongTensor.wrap(_slice(values, row, count)),
+                name, LongTensor.wrap(slice(values, row, count)),
                 nulls: missing);
           case final Float64List values:
             stored = DoubleSeries(
-                name, DoubleTensor.wrap(_slice(values, row, count)),
+                name, DoubleTensor.wrap(slice(values, row, count)),
                 nulls: missing);
           case final Uint32List values:
             stored = BoolSeries(
-                name, Bitset.wrap(count, _slice(values, word, words)),
+                name, Bitset.wrap(count, slice(values, word, words)),
                 nulls: missing);
           case final Uint8List values:
             final bytes = job.bytesAt(text++);
@@ -644,18 +658,17 @@ extension on DataFrame {
                 name,
                 TextSeries.fromBytes(
                     name,
-                    _slice(values, start, plan[bytes + i + 1] - start),
-                    _slice(
+                    slice(values, start, plan[bytes + i + 1] - start),
+                    slice(
                         buffers[c * 3 + 1]! as Int32List, row + i, count + 1)),
                 nulls: missing);
           default:
             throw StateError('No native form for ${column.kind.label}');
         }
-        series[name] = _retag(column.kind, stored);
+        series[name] = retag(column.kind, stored);
       }
-      output
-          .add(_FrameSegment(_SeriesChunk(series), DataFrame._newSegmentId()));
+      output.add(FrameSegment(SeriesChunk(series), DataFrame.newSegmentId()));
     }
-    return _fromSelectedChunks(output);
+    return fromSelectedChunks(output);
   }
 }

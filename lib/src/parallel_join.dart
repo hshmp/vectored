@@ -1,4 +1,21 @@
-part of 'data_frame.dart';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'double_tensor.dart';
+import 'float_tensor.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
+import 'parallel/native.dart' as native;
+import 'series.dart';
+import 'text_series.dart';
+import 'group_by.dart';
+import 'join.dart';
+import 'expr.dart';
+import 'parallel_group.dart';
+import 'parallel_work.dart';
+import 'schema.dart';
+import 'sort.dart';
+import 'tracker.dart';
+import 'data_frame.dart';
 
 // Building a join's result on a worker pool.
 //
@@ -129,19 +146,19 @@ void Function() _plannedGatherJob(_PlannedGather job, int from, int to) => () {
       }
     };
 
-extension on DataFrame {
+extension FrameParallelJoins on DataFrame {
   /// The join's result, built on the pool from [plan]; `null` to build it
   /// on one core instead. The arguments are as for `_joined`.
-  DataFrame? _parallelJoined(
+  DataFrame? parallelJoined(
       DataFrame other,
-      _JoinPlan plan,
+      JoinPlan plan,
       List<Column<Object?>> leftColumns,
       List<(Column<Object?>, Column<Object?>)> rightColumns,
       Map<String, Column<Object?>> merged,
-      {Map<Expr<Object?>, _ColumnTracking>? tracking}) {
-    final pool = _activePool;
+      {Map<Expr<Object?>, ColumnTracking>? tracking}) {
+    final pool = activePool;
     final total = plan.length;
-    if (pool == null || total < _parallelRows) return null;
+    if (pool == null || total < parallelRows) return null;
     final rightKeyOf = {
       for (final MapEntry(:key, :value) in merged.entries) value.name: key
     };
@@ -153,28 +170,28 @@ extension on DataFrame {
       ...rightKeyOf.values,
     };
     final leftSource = [
-      for (final column in _schema)
+      for (final column in this.schema)
         if (leftNames.contains(column.name)) column,
     ];
     final rightSource = [
-      for (final column in other._schema)
+      for (final column in other.schema)
         if (rightNames.contains(column.name)) column,
     ];
-    final leftFound = _nativeSources(leftSource);
+    final leftFound = nativeSources(leftSource);
     if (leftFound == null) return null;
     // a gather from this table alone, such as a sort, reads no other
     final rightFound =
-        rightSource.isEmpty ? null : other._nativeSources(rightSource);
+        rightSource.isEmpty ? null : other.nativeSources(rightSource);
     if (rightSource.isNotEmpty && rightFound == null) return null;
     final (_, leftTable) = leftFound;
     final rightTable = rightFound?.$2;
-    final leftChunks = _chunks.length;
-    final rightChunks = other._chunks.length;
+    final leftChunks = this.chunks.length;
+    final rightChunks = other.chunks.length;
 
     // the plan, in native memory; a merged key takes this table's row, or
     // else the other's, numbered after this table's chunks
     // the plan was made in this scratch memory, so carry on after it
-    final scratch = _Scratch.continued(pool);
+    final scratch = Scratch.continued(pool);
     Int32List copied(Int32List list) =>
         scratch.int32(total)..setRange(0, total, list);
     Int32List inPlace(Int32List list) =>
@@ -195,11 +212,11 @@ extension on DataFrame {
       }
     }
 
-    final schema = Schema._([
+    final schema = Schema.internal([
       ...leftColumns,
       for (final (_, column) in rightColumns) column,
     ]);
-    final chunkSize = _chunkSize;
+    final chunkSize = this.chunkSize;
     final chunks = (total + chunkSize - 1) ~/ chunkSize;
     final words = (chunkSize + 31) >> 5;
     int address(TypedData list) => native.addressOf(list)!;
@@ -237,9 +254,9 @@ extension on DataFrame {
       final offsetsOf = scratch.int64(sourceCount);
       var at = 0;
       for (final (table, index, count) in parts) {
-        final width = table.length ~/ (count * _fields);
+        final width = table.length ~/ (count * fields);
         for (var c = 0; c < count; c++) {
-          final field = (c * width + index) * _fields;
+          final field = (c * width + index) * fields;
           dataOf[at] = table[field + 1];
           offsetsOf[at] = table[field + 3];
           nullsOf[at++] = table[field + 4];
@@ -250,7 +267,7 @@ extension on DataFrame {
           : fromRight
               ? (planRight, planRightRow)
               : (planLeft, planLeftRow);
-      final storage = _storageKind(column.kind);
+      final storage = storageKind(column.kind);
       final copy = switch (storage) {
         ColumnKind.ints || ColumnKind.floats => _Planned.four,
         ColumnKind.longs || ColumnKind.doubles => _Planned.eight,
@@ -330,8 +347,8 @@ extension on DataFrame {
     ], keepAlive: held);
 
     // each result chunk views its part of the buffers
-    final result = <_FrameSegment>[];
-    final schemaColumns = schema._columns;
+    final result = <FrameSegment>[];
+    final schemaColumns = schema.columns;
     for (var k = 0; k < chunks; k++) {
       final start = k * chunkSize;
       final count =
@@ -344,43 +361,42 @@ extension on DataFrame {
         final (values, nulls, textOffsets, byteStarts) = outputs[c];
         final missing = anyMissing[c * chunks + k] == 0
             ? null
-            : Bitset.wrap(count, _slice(nulls, k * words, chunkWords));
-        final Series<Object?> stored = switch (_storageKind(column.kind)) {
+            : Bitset.wrap(count, slice(nulls, k * words, chunkWords));
+        final Series<Object?> stored = switch (storageKind(column.kind)) {
           ColumnKind.ints => IntSeries(
-              name, IntTensor.wrap(_slice(values as Int32List, start, count)),
+              name, IntTensor.wrap(slice(values as Int32List, start, count)),
               nulls: missing),
           ColumnKind.floats => FloatSeries(name,
-              FloatTensor.wrap(_slice(values as Float32List, start, count)),
+              FloatTensor.wrap(slice(values as Float32List, start, count)),
               nulls: missing),
           ColumnKind.longs => LongSeries(
-              name, LongTensor.wrap(_slice(values as Int64List, start, count)),
+              name, LongTensor.wrap(slice(values as Int64List, start, count)),
               nulls: missing),
           ColumnKind.doubles => DoubleSeries(name,
-              DoubleTensor.wrap(_slice(values as Float64List, start, count)),
+              DoubleTensor.wrap(slice(values as Float64List, start, count)),
               nulls: missing),
           ColumnKind.bools => BoolSeries(
               name,
               Bitset.wrap(
-                  count, _slice(values as Uint32List, k * words, chunkWords)),
+                  count, slice(values as Uint32List, k * words, chunkWords)),
               nulls: missing),
           _ => StringSeries.fromText(
               name,
               TextSeries.fromBytes(
                   name,
-                  _slice(values as Uint8List, byteStarts![k],
+                  slice(values as Uint8List, byteStarts![k],
                       byteStarts[k + 1] - byteStarts[k]),
-                  _slice(textOffsets!, start + k, count + 1)),
+                  slice(textOffsets!, start + k, count + 1)),
               nulls: missing),
         };
-        series[name] = _retag(column.kind, stored);
+        series[name] = retag(column.kind, stored);
       }
-      result
-          .add(_FrameSegment(_SeriesChunk(series), DataFrame._newSegmentId()));
+      result.add(FrameSegment(SeriesChunk(series), DataFrame.newSegmentId()));
     }
     // the same rows in a new order keep their totals; others count afresh
-    final frame = DataFrame._(
+    final frame = DataFrame.internal(
         schema,
-        _chunkSize,
+        this.chunkSize,
         result,
         {},
         {
@@ -389,10 +405,10 @@ extension on DataFrame {
               key: value.copy(),
         },
         true)
-      .._workers = _workers;
+      ..workers = workers;
     if (tracking == null) {
       for (final column in schema) {
-        if (column.kind.isNumeric) frame._trackDefaults(column);
+        if (column.kind.isNumeric) frame.trackDefaults(column);
       }
     }
     return frame;
@@ -401,11 +417,11 @@ extension on DataFrame {
   /// [rows] in [order], gathered on the pool; `null` to gather on one core
   /// instead. The result holds exactly this table's rows, so it keeps
   /// their running totals.
-  DataFrame? _parallelSorted(_RowSet rows, Int32List order) {
-    final pool = _activePool;
-    if (pool == null || order.length < _parallelRows) return null;
-    if (!_aggregateCaching) return null;
-    final plan = _JoinPlan(order.length, _Scratch.of(pool).int32);
+  DataFrame? parallelSorted(RowSet rows, Int32List order) {
+    final pool = activePool;
+    if (pool == null || order.length < parallelRows) return null;
+    if (!aggregateCaching) return null;
+    final plan = JoinPlan(order.length, Scratch.of(pool).int32);
     final leftSource = plan.leftSource;
     final leftRow = plan.leftRow;
     final rightSource = plan.rightSource;
@@ -417,8 +433,8 @@ extension on DataFrame {
       leftRow[i] = rowOf[row];
       rightSource[i] = -1;
     }
-    return _parallelJoined(this, plan, [..._schema], const [], const {},
-        tracking: _tracking);
+    return parallelJoined(this, plan, [...schema], const [], const {},
+        tracking: tracking);
   }
 }
 
@@ -509,18 +525,18 @@ void Function() _planFillJob(_PlanJob job, int from, int to) => () {
       }
     };
 
-extension on DataFrame {
+extension FrameParallelPlans on DataFrame {
   /// The join's plan, made on the pool in its scratch memory; `null` to
   /// plan on one core instead. The arguments are as for `_planMany`.
-  _JoinPlan? _parallelPlan(_ChunkIds left, _ChunkIds right, Int32List starts,
+  JoinPlan? parallelPlan(ChunkIds left, ChunkIds right, Int32List starts,
       Int32List matchChunk, Int32List matchRow, int known, Keep keep) {
-    final pool = _activePool;
-    if (pool == null || _storedRows < _parallelRows) return null;
+    final pool = activePool;
+    if (pool == null || storedRows < parallelRows) return null;
     final everyKey = keep == Keep.everyKey;
     // ids looked up on the pool are already in its scratch memory, and
     // planning carries on after them
     final looked = left.native != 0;
-    final scratch = looked ? _Scratch.continued(pool) : _Scratch.of(pool);
+    final scratch = looked ? Scratch.continued(pool) : Scratch.of(pool);
     final chunks = left.ids.length;
 
     // this table's key ids and the other's matches, in native memory
@@ -556,7 +572,7 @@ extension on DataFrame {
         seen == null ? 0 : address(seen),
         address(counts),
         address(outStarts));
-    final batches = _batches(pool);
+    final batches = this.batches(pool);
     pool.runAndWait([
       for (final (from, to) in batches) _planCountJob(counting, from, to),
     ], keepAlive: scratch);
@@ -572,11 +588,11 @@ extension on DataFrame {
     if (seen != null) {
       for (final rowIds in right.ids) {
         for (final id in rowIds) {
-          if (id == _ChunkIds.missing || id >= 0 && seen[id] == 0) theirs++;
+          if (id == ChunkIds.missing || id >= 0 && seen[id] == 0) theirs++;
         }
       }
     }
-    final plan = _JoinPlan(ours + theirs, scratch.int32);
+    final plan = JoinPlan(ours + theirs, scratch.int32);
     final filling = _PlanJob(
         counting.ids,
         counting.idStarts,
@@ -602,7 +618,7 @@ extension on DataFrame {
         final rowIds = right.ids[c];
         for (var row = 0; row < rowIds.length; row++) {
           final id = rowIds[row];
-          if (id == _ChunkIds.deleted || id >= 0 && seen[id] != 0) continue;
+          if (id == ChunkIds.deleted || id >= 0 && seen[id] != 0) continue;
           plan.leftSource[at] = -1;
           plan.rightSource[at] = c;
           plan.rightRow[at++] = row;
@@ -620,7 +636,7 @@ extension on DataFrame {
 /// What a lookup job needs, as numbers; sendable.
 final class _LookupJob {
   // the key column's field table
-  final _Sources sources;
+  final Sources sources;
 
   // per chunk: its first stored row (one more at the end), then its first
   // deleted-flag word or -1
@@ -646,7 +662,7 @@ void Function() _lookupJob(_LookupJob job, int from, int to) => () {
       final table = job.sources.view();
       final info = native.viewInt64(job.chunkInfo, 2 * job.chunks + 1);
       for (var i = from; i < to; i++) {
-        final key = i * _fields;
+        final key = i * fields;
         final deletedFrom = info[job.chunks + 1 + i];
         native.lookupText(
             table[key + 1],
@@ -662,44 +678,44 @@ void Function() _lookupJob(_LookupJob job, int from, int to) => () {
       }
     };
 
-extension on DataFrame {
+extension FrameParallelKeys on DataFrame {
   /// This table's key ids through [encoder], which is frozen, looked up on
   /// the pool; `null` to look them up on one core instead. Covers one
   /// plain text column as the key. The ids lie in the pool's scratch
   /// memory, chunk after chunk, so planning carries on after them.
-  _ChunkIds? _parallelLookup(List<Expr<Object?>> keys, _GroupEncoder encoder) {
-    final pool = _activePool;
-    if (pool == null || _storedRows < _parallelRows || keys.length != 1) {
+  ChunkIds? parallelLookup(List<Expr<Object?>> keys, GroupEncoder encoder) {
+    final pool = activePool;
+    if (pool == null || storedRows < parallelRows || keys.length != 1) {
       return null;
     }
     final key = keys.single;
-    if (key is! Column<Object?> || key._kind != ColumnKind.strings) {
+    if (key is! Column<Object?> || key.resultKind != ColumnKind.strings) {
       return null;
     }
-    final text = encoder._encoders.single;
-    if (text is! _TextKeyEncoder || !text.frozen) return null;
+    final text = encoder.encoders.single;
+    if (text is! TextKeyEncoder || !text.frozen) return null;
     final column =
-        _schema._columns.firstWhere((column) => column.name == key.name);
-    final found = _nativeSources([column]);
+        schema.columns.firstWhere((column) => column.name == key.name);
+    final found = nativeSources([column]);
     if (found == null) return null;
     final (sources, fields) = found;
-    final scratch = _Scratch.of(pool);
-    final chunks = _chunks.length;
+    final scratch = Scratch.of(pool);
+    final chunks = this.chunks.length;
 
     // where each chunk's rows start, and its deleted flags
     final info = scratch.int64(2 * chunks + 1)..[0] = 0;
     var deletedWords = 0;
     for (var i = 0; i < chunks; i++) {
-      final chunk = _chunks[i];
+      final chunk = this.chunks[i];
       info[i + 1] = info[i] + chunk.length;
-      final gone = _deleted[chunk.id];
+      final gone = this.deleted[chunk.id];
       info[chunks + 1 + i] = gone == null ? -1 : deletedWords;
       if (gone != null) deletedWords += gone.words.length;
     }
     final deleted = deletedWords == 0 ? null : scratch.uint32(deletedWords);
     if (deleted != null) {
       for (var i = 0; i < chunks; i++) {
-        final gone = _deleted[_chunks[i].id];
+        final gone = this.deleted[this.chunks[i].id];
         if (gone != null) deleted.setAll(info[chunks + 1 + i], gone.words);
       }
     }
@@ -721,12 +737,12 @@ extension on DataFrame {
         arenaLength,
         address(ids));
     pool.runAndWait([
-      for (final (from, to) in _batches(pool)) _lookupJob(job, from, to),
+      for (final (from, to) in batches(pool)) _lookupJob(job, from, to),
     ], keepAlive: [
       scratch,
       fields
     ]);
-    return _ChunkIds([
+    return ChunkIds([
       for (var i = 0; i < chunks; i++)
         Int32List.sublistView(ids, info[i], info[i + 1]),
     ], address(ids));

@@ -1,4 +1,12 @@
-part of 'data_frame.dart';
+import 'dart:typed_data';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
+import 'accurate_sum.dart';
+import 'group_by.dart';
+import 'expr.dart';
+import 'parallel_work.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 // Grouping on a worker pool, for dense whole-number keys.
 //
@@ -32,7 +40,7 @@ const int _slotBytes = 1 << 20;
 /// What a group job needs, as numbers; sendable.
 final class _GroupJob {
   // the key column, then each source column
-  final _Sources sources;
+  final Sources sources;
   final int rows;
   final int bands;
 
@@ -140,7 +148,7 @@ void _mergeGroup(List<_Fold> folds, List<bool> whole, List<_FoldViews> from,
           final sum = b.decimals[target];
           final value = a.decimals[at];
           final total = sum + value;
-          b.errors[target] += a.errors[at] + _lostAdding(sum, value, total);
+          b.errors[target] += a.errors[at] + lostAdding(sum, value, total);
           b.decimals[target] = total;
         }
       case _Fold.min || _Fold.max:
@@ -179,18 +187,18 @@ void Function() _slotGroupJob(_GroupJob job, int run, int from, int to) => () {
       final low = job.low;
       final base = run * slots;
       native.fillInt32(job.localFirsts + base * 4, slots, -1);
-      final longKeys = _storageKind(job.sources.kinds[0]) == ColumnKind.longs;
+      final longKeys = storageKind(job.sources.kinds[0]) == ColumnKind.longs;
       final longest = _longestChunk(table, columns, from, to);
       final places = Int32List(longest);
       final fresh = Int32List(longest);
       final folds = job.folds;
       final local = job.local;
       final storage = [
-        for (final kind in job.sources.kinds) _storageKind(kind),
+        for (final kind in job.sources.kinds) storageKind(kind),
       ];
       for (var i = from; i < to; i++) {
         final start = info[i];
-        final key = i * columns * _fields;
+        final key = i * columns * fields;
         final length = table[key];
         final deletedFrom = info[job.chunks + 1 + i];
         final seenFirst = native.slotPlaces(
@@ -213,7 +221,7 @@ void Function() _slotGroupJob(_GroupJob job, int run, int from, int to) => () {
                 local[at + 2], local[at + 3]);
           }
           final source = job.sourceOf[f];
-          final column = (i * columns + source) * _fields;
+          final column = (i * columns + source) * fields;
           final values = source == 0 ? 0 : table[column + 1];
           final nulls = source == 0 ? 0 : table[column + 4];
           final kind = storage[source];
@@ -336,41 +344,41 @@ Int32List _sortedByFirst(Int32List slots, Int32List firsts, int rows) {
 int _longestChunk(Int64List table, int columns, int from, int to) {
   var longest = 0;
   for (var i = from; i < to; i++) {
-    final length = table[i * columns * _fields];
+    final length = table[i * columns * fields];
     if (length > longest) longest = length;
   }
   return longest;
 }
 
-extension on DataFrame {
+extension FrameParallelGroups on DataFrame {
   /// The key column and each agg's results, one per group in first-seen
   /// order, grouped on the pool; `null` to group on one core instead.
   ///
   /// Covers one plain whole-number column as the key, when its values are
   /// dense enough that every run's slot arrays stay cache-sized, and the
   /// built-in count, sum, mean, min and max of plain numeric columns.
-  List<List<Object?>>? _parallelGroups(
+  List<List<Object?>>? parallelGroups(
       List<Expr<Object?>> keys, List<Agg<Object?>> aggs) {
-    if (_activePool == null || keys.length != 1) return null;
+    if (activePool == null || keys.length != 1) return null;
     final key = keys.single;
     if (key is! Column<Object?>) return null;
 
     // each distinct part folds once, however many aggs share it
-    final parts = _AggPart._distinct(aggs);
+    final parts = AggPart.distinct(aggs);
     final folds = <_Fold>[];
     final sourceNames = <String>[];
     final sourceOf = <int>[];
     for (final part in parts) {
       final source = part.source;
       if (source != null &&
-          (source is! Column<Object?> || !_numericStorage(source._kind))) {
+          (source is! Column<Object?> || !_numericStorage(source.resultKind))) {
         return null;
       }
-      final fold = switch (part._accumulator()) {
-        _CountAccumulator() => _Fold.rows,
-        _ValueCountAccumulator() => _Fold.present,
-        _SumAccumulator(:final mean) => mean ? _Fold.mean : _Fold.sum,
-        _NumericExtremeAccumulator(:final keepSmaller) =>
+      final fold = switch (part.accumulator()) {
+        CountAccumulator() => _Fold.rows,
+        ValueCountAccumulator() => _Fold.present,
+        SumAccumulator(:final mean) => mean ? _Fold.mean : _Fold.sum,
+        NumericExtremeAccumulator(:final keepSmaller) =>
           keepSmaller ? _Fold.min : _Fold.max,
         _ => null,
       };
@@ -398,7 +406,7 @@ extension on DataFrame {
     }
     final total = order.length;
 
-    final perPart = <_AggPart, List<Object?>>{};
+    final perPart = <AggPart, List<Object?>>{};
     for (var f = 0; f < folds.length; f++) {
       final whole = job.wholeFold(f);
       final wholes = merged[f * _foldArrays] as Int64List;
@@ -425,7 +433,7 @@ extension on DataFrame {
           final values = Float64List(total);
           for (var g = 0; g < total; g++) {
             final at = order[g];
-            values[g] = _withError(decimals[at], errors[at]);
+            values[g] = withError(decimals[at], errors[at]);
           }
           out = values;
         case _Fold.mean:
@@ -436,7 +444,7 @@ extension on DataFrame {
             if (count == 0) continue;
             out[g] = whole
                 ? wholes[at] / count
-                : _withError(decimals[at], errors[at]) / count;
+                : withError(decimals[at], errors[at]) / count;
           }
         case _Fold.min || _Fold.max:
           out = List<Object?>.filled(total, null);
@@ -450,7 +458,7 @@ extension on DataFrame {
     }
     return [
       keyValues,
-      for (final agg in aggs) agg._perGroup(perPart, total),
+      for (final agg in aggs) agg.perGroup(perPart, total),
     ];
   }
 
@@ -469,9 +477,9 @@ extension on DataFrame {
     int span,
   })? _slotGroups(Column<Object?> key, List<_Fold> folds,
       List<String> sourceNames, List<int> sourceOf) {
-    final pool = _activePool;
+    final pool = activePool;
     if (pool == null) return null;
-    final kind = key._kind;
+    final kind = key.resultKind;
     if (kind != ColumnKind.ints && kind != ColumnKind.longs) return null;
 
     // the keys' range, from the totals every numeric column keeps; one
@@ -486,36 +494,36 @@ extension on DataFrame {
     if (slots * slotBytes > _slotBytes) return null;
 
     Column<Object?> stored(String name) =>
-        _schema._columns.firstWhere((column) => column.name == name);
+        schema.columns.firstWhere((column) => column.name == name);
     final columns = [
       stored(key.name),
       for (final name in sourceNames) stored(name),
     ];
-    final found = _nativeSources(columns);
+    final found = nativeSources(columns);
     if (found == null) return null;
     final (sources, table) = found;
-    final chunks = _chunks.length;
-    final rows = _storedRows;
+    final chunks = this.chunks.length;
+    final rows = storedRows;
     final wholeSources = [
       for (var s = 1; s < columns.length; s++)
-        _isWhole(_storageKind(columns[s].kind)),
+        isWhole(storageKind(columns[s].kind)),
     ];
-    final scratch = _Scratch.of(pool);
+    final scratch = Scratch.of(pool);
 
     // where each chunk's rows start, and its deleted flags
     final info = scratch.int64(2 * chunks + 1)..[0] = 0;
     var deletedWords = 0;
     for (var i = 0; i < chunks; i++) {
-      final chunk = _chunks[i];
+      final chunk = this.chunks[i];
       info[i + 1] = info[i] + chunk.length;
-      final gone = _deleted[chunk.id];
+      final gone = this.deleted[chunk.id];
       info[chunks + 1 + i] = gone == null ? -1 : deletedWords;
       if (gone != null) deletedWords += gone.words.length;
     }
     final deleted = deletedWords == 0 ? null : scratch.uint32(deletedWords);
     if (deleted != null) {
       for (var i = 0; i < chunks; i++) {
-        final gone = _deleted[_chunks[i].id];
+        final gone = this.deleted[this.chunks[i].id];
         if (gone != null) deleted.setAll(info[chunks + 1 + i], gone.words);
       }
     }
@@ -525,8 +533,7 @@ extension on DataFrame {
     // would then cost more than grouping
     final perRun = rows ~/ (pool.size * 4);
     final runs = [
-      for (final (from, to)
-          in _batches(pool, perWorker: slots > perRun ? 1 : 4))
+      for (final (from, to) in batches(pool, perWorker: slots > perRun ? 1 : 4))
         if (to > from) (from, to),
     ];
     final bands = pool.size * 2 < slots ? pool.size * 2 : slots;
@@ -606,7 +613,7 @@ extension on DataFrame {
   /// The first live row of every value of [key], in first-seen order, as
   /// each one's chunk and row there, found on the pool; `null` to find
   /// them on one core instead.
-  (Int32List, Int32List)? _parallelFirstRows(Expr<Object?> key) {
+  (Int32List, Int32List)? parallelFirstRows(Expr<Object?> key) {
     if (key is! Column<Object?>) return null;
     final slotted = _slotGroups(key, const [], const [], const []);
     if (slotted == null) return null;
@@ -618,8 +625,8 @@ extension on DataFrame {
     var start = 0;
     for (var g = 0; g < order.length; g++) {
       final row = firsts[order[g]];
-      while (row >= start + _chunks[c].length) {
-        start += _chunks[c++].length;
+      while (row >= start + chunks[c].length) {
+        start += chunks[c++].length;
       }
       chunkOf[g] = c;
       rowOf[g] = row - start;
@@ -634,19 +641,19 @@ extension on DataFrame {
 /// touch of each page, which outweighed the grouping itself, and nothing
 /// in these buffers outlives a call. A pool keeps them, as large as its
 /// largest grouping needed, for as long as the pool lives.
-final class _Scratch {
+final class Scratch {
   final List<Uint8List> _slots = [];
   int _next = 0;
 
-  static final Expando<_Scratch> _byPool = Expando('pool scratch');
+  static final Expando<Scratch> _byPool = Expando('pool scratch');
 
   /// The pool's buffers, handed out again from the first.
-  static _Scratch of(WorkerPool pool) =>
-      (_byPool[pool] ??= _Scratch()).._next = 0;
+  static Scratch of(WorkerPool pool) =>
+      (_byPool[pool] ??= Scratch()).._next = 0;
 
   /// The pool's buffers, carrying on after those already handed out, for
   /// work that continues what an earlier step started.
-  static _Scratch continued(WorkerPool pool) => _byPool[pool] ??= _Scratch();
+  static Scratch continued(WorkerPool pool) => _byPool[pool] ??= Scratch();
 
   /// The next buffer's address, with room for [bytes].
   int _take(int bytes) {
@@ -660,34 +667,34 @@ final class _Scratch {
   }
 
   /// [view] of the buffer at [address], findable by [native.addressOf].
-  static L _marked<L extends TypedData>(L view, int address) {
+  static L marked<L extends TypedData>(L view, int address) {
     native.markAddress(view, address);
     return view;
   }
 
   Uint8List uint8(int length) {
     final at = _take(length);
-    return _marked(native.viewUint8(at, length), at);
+    return marked(native.viewUint8(at, length), at);
   }
 
   Int32List int32(int length) {
     final at = _take(length * 4);
-    return _marked(native.viewInt32(at, length), at);
+    return marked(native.viewInt32(at, length), at);
   }
 
   Uint32List uint32(int length) {
     final at = _take(length * 4);
-    return _marked(native.viewUint32(at, length), at);
+    return marked(native.viewUint32(at, length), at);
   }
 
   Int64List int64(int length) {
     final at = _take(length * 8);
-    return _marked(native.viewInt64(at, length), at);
+    return marked(native.viewInt64(at, length), at);
   }
 }
 
 /// Whether values of [kind] are stored as plain numbers a group job reads.
-bool _numericStorage(ColumnKind kind) => switch (_storageKind(kind)) {
+bool _numericStorage(ColumnKind kind) => switch (storageKind(kind)) {
       ColumnKind.ints ||
       ColumnKind.longs ||
       ColumnKind.floats ||

@@ -1,4 +1,22 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'double_tensor.dart';
+import 'float_tensor.dart';
+import 'io/file_access.dart';
+import 'io/map_file.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
+import 'parallel/pool.dart';
+import 'series.dart';
+import 'text_series.dart';
+import 'accurate_sum.dart';
+import 'expr.dart';
+import 'monoid.dart';
+import 'schema.dart';
+import 'sort.dart';
+import 'tracker.dart';
+import 'data_frame.dart';
 
 // The .vctr format: tables laid out as Vectored holds them in memory, so
 // reading one wraps the bytes instead of decoding them.
@@ -39,7 +57,7 @@ const int _savedBlock = 1; // read only through a manifest
 
 /// A chunk of a .vctr table: the block holding it, its position there,
 /// and where the record of its deleted rows is, or 0.
-typedef _ChunkEntry = (int, int, int);
+typedef ChunkEntry = (int, int, int);
 const int _endMagic = 0x444E4556; // VEND
 
 /// The bytes a footer and its trailer take, from the footer's first 16
@@ -50,12 +68,12 @@ int _footerSpan(ByteData data, int at) =>
 int _aligned(int at) => (at + _vctrAlign - 1) & ~(_vctrAlign - 1);
 
 /// Writes frames as .vctr bytes: the header, then blocks, then a footer.
-final class _VctrWriter {
+final class VctrWriter {
   final Schema schema;
   final Set<String> tracked;
   final BytesBuilder _out = BytesBuilder(copy: false);
   final void Function(Uint8List bytes)? _emit;
-  List<_ChunkEntry> manifest;
+  List<ChunkEntry> manifest;
   int _blockCount = 0;
   int _length;
 
@@ -63,10 +81,10 @@ final class _VctrWriter {
   /// [emit]. To append, give where the file's blocks end as [length] and
   /// the chunks it holds as [manifest]; the header is then not written
   /// again.
-  _VctrWriter(this.schema, this.tracked, int chunkSize,
+  VctrWriter(this.schema, this.tracked, int chunkSize,
       {void Function(Uint8List bytes)? emit,
       int length = 0,
-      List<_ChunkEntry>? manifest})
+      List<ChunkEntry>? manifest})
       : _emit = emit,
         _length = length,
         manifest = manifest ?? [] {
@@ -111,11 +129,11 @@ final class _VctrWriter {
 
   /// Adds [frame]'s live rows in blocks of about [blockRows] rows.
   void addFrame(DataFrame frame, int blockRows) {
-    frame._flushPending();
+    frame.flushPending();
     var block = <Map<String, Series<Object?>>>[];
     var rows = 0;
-    for (final chunk in frame._chunks) {
-      final live = _liveSeries(frame, chunk);
+    for (final chunk in frame.chunks) {
+      final live = liveSeries(frame, chunk);
       if (live == null) continue;
       block.add({for (final column in schema) column.name: live[column.name]!});
       rows += live.values.first.length;
@@ -163,7 +181,7 @@ final class _VctrWriter {
       entry += 8;
       for (final column in columns) {
         final series = chunk[column.name]!;
-        final (values, offsets) = _rawOf(series);
+        final (values, offsets) = rawOf(series);
         header.setUint32(entry, place(values), Endian.little);
         header.setUint32(entry + 4, values.length, Endian.little);
         final nulls = series.nulls;
@@ -245,7 +263,7 @@ final class _VctrWriter {
   }
 
   /// The stored bytes of [series], and its text offsets from 0.
-  static (Uint8List, Uint8List?) _rawOf(Series<Object?> series) {
+  static (Uint8List, Uint8List?) rawOf(Series<Object?> series) {
     Uint8List view(TypedData data, int offset, int width, int count) =>
         data.buffer
             .asUint8List(data.offsetInBytes + offset * width, count * width);
@@ -262,7 +280,7 @@ final class _VctrWriter {
       case BoolSeries(:final values):
         return (_wordBytes(values), null);
       case StringSeries() || BytesSeries():
-        final text = _packedOf(series);
+        final text = packedOf(series);
         final offsets = text.offsets;
         final first = offsets[0];
         final last = offsets[length];
@@ -288,15 +306,15 @@ final class _VctrWriter {
   /// maximum, and whether they can be trusted.
   static void _summarize(
       ByteData out, int at, Column<Object?> column, Series<Object?> series) {
-    final whole = _sumsWhole(column.kind);
-    final count = _foldSeries(Monoids.count, series, null) as int;
+    final whole = sumsWhole(column.kind);
+    final count = foldSeries(Monoids.count, series, null) as int;
     out.setInt64(at, count, Endian.little);
     var valid = true;
     if (whole) {
-      out.setInt64(at + 8, _foldSeries(Monoids.wholeSum, series, null) as int,
+      out.setInt64(at + 8, foldSeries(Monoids.wholeSum, series, null) as int,
           Endian.little);
     } else {
-      final total = _foldSeries(Monoids.decimalSum, series, null);
+      final total = foldSeries(Monoids.decimalSum, series, null);
       final (sum, error) = switch (total) {
         DecimalTotal(:final sum, :final error) => (sum, error),
         final double sum => (sum, 0.0),
@@ -306,7 +324,7 @@ final class _VctrWriter {
       out.setFloat64(at + 8, sum, Endian.little);
       out.setFloat64(at + 16, error, Endian.little);
     }
-    final (low, high) = _typedExtremes(series, null);
+    final (low, high) = typedExtremes(series, null);
     if (low != null && high != null) {
       if (whole) {
         out.setInt64(at + 24, low.toInt(), Endian.little);
@@ -460,7 +478,7 @@ final class _VctrReader {
   /// Adds the chunks of the block at [at] to [frame], or only chunk
   /// [only], with its rows that [deleted] marks deleted; warms the totals
   /// of tracked columns from the summaries. Returns the new chunks.
-  List<_FrameSegment> addBlock(DataFrame frame, int at,
+  List<FrameSegment> addBlock(DataFrame frame, int at,
       {int? only, Bitset? deleted}) {
     final length = blockLength(at);
     if (length == 0) throw const FormatException('A .vctr block is cut short');
@@ -477,7 +495,7 @@ final class _VctrReader {
     ];
     final entryBytes =
         8 + 16 * columns.length + _vctrSummaryBytes * trackedColumns.length;
-    final added = <_FrameSegment>[];
+    final added = <FrameSegment>[];
     for (var k = only ?? 0; k < (only == null ? chunkCount : only + 1); k++) {
       var entry = at + 40 + k * entryBytes;
       final rows = data.getUint32(entry, Endian.little);
@@ -490,31 +508,31 @@ final class _VctrReader {
         final offsetsAt = data.getUint32(entry + 12, Endian.little);
         entry += 16;
         final nulls = nullsAt == 0 ? null : _bits(at + nullsAt, rows);
-        series[column.name] = _retag(
+        series[column.name] = retag(
             column.kind,
             _seriesAt(column, values, valuesLength,
                 offsetsAt == 0 ? 0 : at + offsetsAt, rows, nulls));
       }
-      frame._flushPending();
-      frame._addChunk(series);
-      final chunk = frame._chunks.last;
+      frame.flushPending();
+      frame.addChunk(series);
+      final chunk = frame.chunks.last;
       if (deleted != null && deleted.any) {
         if (deleted.length != rows) {
           throw const FormatException('A .vctr delete record does not fit '
               'its chunk');
         }
-        frame._deleted[chunk.id] = deleted;
-        frame._deletedCount += deleted.count;
-        frame._livePrefix = null;
+        frame.deleted[chunk.id] = deleted;
+        frame.deletedCounter += deleted.count;
+        frame.livePrefix = null;
       }
-      final live = frame._deleted[chunk.id];
+      final live = frame.deleted[chunk.id];
       final summarized = <Expr<Object?>>{};
       for (final column in trackedColumns) {
         if (_warm(frame, column, chunk, entry, live)) summarized.add(column);
         entry += _vctrSummaryBytes;
       }
       for (final MapEntry(key: source, value: tracking)
-          in frame._tracking.entries) {
+          in frame.tracking.entries) {
         if (!summarized.contains(source)) {
           tracking.addChunk(chunk, source, live);
         }
@@ -549,7 +567,7 @@ final class _VctrReader {
     final buffer = bytes.buffer;
     final base = bytes.offsetInBytes;
     final name = column.name;
-    return switch (_storageKind(column.kind)) {
+    return switch (storageKind(column.kind)) {
       ColumnKind.ints => IntSeries(
           name, IntTensor.wrap(buffer.asInt32List(base + at, rows)),
           nulls: nulls),
@@ -580,16 +598,16 @@ final class _VctrReader {
   /// Folds the summary at [at] for [column] of [chunk] into the column's
   /// default trackers, warming them; leaves them cold when the summary
   /// cannot be trusted.
-  bool _warm(DataFrame frame, Column<Object?> column, _FrameSegment chunk,
+  bool _warm(DataFrame frame, Column<Object?> column, FrameSegment chunk,
       int at, Bitset? deleted) {
-    final tracking = frame._tracking[column];
+    final tracking = frame.tracking[column];
     if (tracking == null ||
         !tracking.hasDefaults(column.kind) ||
-        tracking._byMonoid.length != 4) {
+        tracking.byMonoid.length != 4) {
       return false; // more than the totals the file keeps: count them
     }
-    final trackers = tracking._trackers.toList();
-    final first = frame._chunks.length == 1;
+    final trackers = tracking.trackers.toList();
+    final first = frame.chunks.length == 1;
     final valid = data.getUint32(at + 40, Endian.little) == 1;
     if (!valid || (!first && trackers.any((tracker) => !tracker.warm))) {
       // a summary that cannot be trusted, here or before: count on demand
@@ -606,11 +624,11 @@ final class _VctrReader {
       }
       return true;
     }
-    final whole = _sumsWhole(column.kind);
+    final whole = sumsWhole(column.kind);
     final count = data.getInt64(at, Endian.little);
     for (final tracker in trackers) {
       switch (tracker) {
-        case _GroupTracker(:final monoid):
+        case GroupTracker(:final monoid):
           final Object? part;
           if (identical(monoid, Monoids.count)) {
             part = count;
@@ -626,9 +644,9 @@ final class _VctrReader {
             continue;
           }
           tracker.state = monoid.combine(tracker.state, part);
-          if (_unsafeState(tracker.state)) tracker.broken = true;
+          if (unsafeState(tracker.state)) tracker.broken = true;
           tracker.warm = true;
-        case _ExtremeTracker():
+        case ExtremeTracker():
           if (count > 0) {
             final num low = whole
                 ? data.getInt64(at + 24, Endian.little)
@@ -636,12 +654,12 @@ final class _VctrReader {
             final num high = whole
                 ? data.getInt64(at + 32, Endian.little)
                 : data.getFloat64(at + 32, Endian.little);
-            tracker._ranges?[chunk.id] = (low, high);
-            if (tracker._minimum == null || low < tracker._minimum!) {
-              tracker._minimum = low;
+            tracker.ranges?[chunk.id] = (low, high);
+            if (tracker.minimum == null || low < tracker.minimum!) {
+              tracker.minimum = low;
             }
-            if (tracker._maximum == null || high > tracker._maximum!) {
-              tracker._maximum = high;
+            if (tracker.maximum == null || high > tracker.maximum!) {
+              tracker.maximum = high;
             }
           }
           tracker.warm = true;
@@ -655,27 +673,25 @@ final class _VctrReader {
 
 /// [frame]'s live rows as .vctr bytes; see [VectoredFiles.toVectored].
 Uint8List _writeVctr(DataFrame frame, int blockRows) {
-  frame._flushPending();
+  frame.flushPending();
   final tracked = {
-    for (final MapEntry(key: source, value: tracking)
-        in frame._tracking.entries)
+    for (final MapEntry(key: source, value: tracking) in frame.tracking.entries)
       if (source is Column<Object?> &&
           source.kind.isNumeric &&
           tracking.hasDefaults(source.kind))
         source.name,
   };
-  final writer = _VctrWriter(frame._schema, tracked, frame._chunkSize);
+  final writer = VctrWriter(frame.schema, tracked, frame.chunkSize);
   writer.addFrame(frame, blockRows);
   return writer.finish();
 }
 
 /// The live rows of [chunk], by column; `null` when none are live.
-Map<String, Series<Object?>>? _liveSeries(
-    DataFrame frame, _FrameSegment chunk) {
-  final deleted = frame._deleted[chunk.id];
+Map<String, Series<Object?>>? liveSeries(DataFrame frame, FrameSegment chunk) {
+  final deleted = frame.deleted[chunk.id];
   if (deleted == null || !deleted.any) {
     return {
-      for (final column in frame._schema) column.name: column._series(chunk),
+      for (final column in frame.schema) column.name: column.series(chunk),
     };
   }
   final live = chunk.length - deleted.count;
@@ -687,14 +703,14 @@ Map<String, Series<Object?>>? _liveSeries(
     if (!deleted[row]) rowOf[at++] = row;
   }
   return {
-    for (final column in frame._schema)
+    for (final column in frame.schema)
       column.name:
-          _Gatherer.of(column, [column._series(chunk)]).build(sourceOf, rowOf),
+          Gatherer.of(column, [column.series(chunk)]).build(sourceOf, rowOf),
   };
 }
 
 /// Reads .vctr [bytes]; see [DataFrame.fromVectored].
-DataFrame _readVctr(Uint8List bytes,
+DataFrame readVctr(Uint8List bytes,
     {required bool verify, WorkerPool? workers, String? path}) {
   if (bytes.offsetInBytes % 8 != 0) {
     bytes = Uint8List.fromList(bytes); // typed views need aligned bytes
@@ -709,13 +725,13 @@ DataFrame _readVctr(Uint8List bytes,
       workers: workers);
   final reader = _VctrReader(bytes, columns, tracked, verify: verify);
   final data = ByteData.sublistView(bytes);
-  final origin = path == null ? null : _VctrOrigin(path, schema: frame._schema);
+  final origin = path == null ? null : VctrOrigin(path, schema: frame.schema);
   for (final (block, k, deletes) in _manifestOf(data, headerLength)) {
     final added = reader.addBlock(frame, block,
         only: k, deleted: deletes == 0 ? null : reader.deletesAt(deletes));
     if (origin != null) {
       final chunk = added.single;
-      final deleted = frame._deleted[chunk.id];
+      final deleted = frame.deleted[chunk.id];
       origin.chunks[chunk.id] = (
         block,
         k,
@@ -725,7 +741,7 @@ DataFrame _readVctr(Uint8List bytes,
       );
     }
   }
-  frame._vctrOrigin = origin;
+  frame.vctrOrigin = origin;
   return frame;
 }
 
@@ -733,13 +749,13 @@ DataFrame _readVctr(Uint8List bytes,
 /// [headerLength]: the manifest in its footer, or, while a file is being
 /// written and has none, the manifest of the last footer passed and the
 /// blocks written after it.
-List<_ChunkEntry> _manifestOf(ByteData data, int headerLength) {
+List<ChunkEntry> _manifestOf(ByteData data, int headerLength) {
   final end = data.lengthInBytes;
   if (end >= headerLength + 24 &&
       data.getUint32(end - 8, Endian.little) == _endMagic) {
     return _footerEntries(data, data.getUint64(end - 24, Endian.little));
   }
-  var manifest = <_ChunkEntry>[];
+  var manifest = <ChunkEntry>[];
   var at = headerLength;
   while (at + 16 <= end) {
     final magic = data.getUint32(at, Endian.little);
@@ -767,7 +783,7 @@ List<_ChunkEntry> _manifestOf(ByteData data, int headerLength) {
   return manifest;
 }
 
-List<_ChunkEntry> _footerEntries(ByteData data, int footerAt) {
+List<ChunkEntry> _footerEntries(ByteData data, int footerAt) {
   final count = data.getUint64(footerAt + 8, Endian.little);
   return [
     for (var i = 0; i < count; i++)
@@ -782,7 +798,7 @@ List<_ChunkEntry> _footerEntries(ByteData data, int footerAt) {
 /// Where one chunk lives in a .vctr file: its block and position there,
 /// its series as stored, and the record of its deleted rows with the flags
 /// that record holds.
-typedef _SavedChunk = (
+typedef SavedChunk = (
   int block,
   int position,
   Map<String, Series<Object?>> series,
@@ -792,37 +808,37 @@ typedef _SavedChunk = (
 
 /// Where the chunks of a table opened from a .vctr file came from, so
 /// saving writes only what changed.
-final class _VctrOrigin {
+final class VctrOrigin {
   final String path;
   final Schema schema;
 
   // per chunk id: its block, its position there, and its series as read
-  final Map<int, _SavedChunk> chunks = {};
+  final Map<int, SavedChunk> chunks = {};
 
-  _VctrOrigin(this.path, {required this.schema});
+  VctrOrigin(this.path, {required this.schema});
 }
 
 /// Appends [frame]'s changes to the file it was opened from.
 void _saveVctr(DataFrame frame) {
-  final origin = frame._vctrOrigin;
+  final origin = frame.vctrOrigin;
   if (origin == null) {
     throw StateError('Only tables opened with VectoredFile.open save their '
         'changes; write others with toVectored');
   }
-  if (!frame._schema._sameColumns(origin.schema)) {
+  if (!frame.schema.sameColumns(origin.schema)) {
     throw StateError('The columns changed since the file was opened; write '
         'a new file with toVectored');
   }
-  frame._flushPending();
+  frame.flushPending();
   final writer = VectoredWriter.append(origin.path);
   final inner = writer._writer;
-  final manifest = <_ChunkEntry>[];
-  final saved = <int, _SavedChunk>{};
+  final manifest = <ChunkEntry>[];
+  final saved = <int, SavedChunk>{};
 
   /// The record of [chunk]'s deleted rows: the one saved before when they
   /// have not changed, else a new one; 0 when there are none.
-  (int, Uint32List?) deletesOf(_FrameSegment chunk, _SavedChunk? before) {
-    final deleted = frame._deleted[chunk.id];
+  (int, Uint32List?) deletesOf(FrameSegment chunk, SavedChunk? before) {
+    final deleted = frame.deleted[chunk.id];
     if (deleted == null || !deleted.any) return (0, null);
     final words = deleted.words;
     final previous = before?.$5;
@@ -838,12 +854,12 @@ void _saveVctr(DataFrame frame) {
 
   // chunks changed since the file was read, written whole, deleted rows
   // and all, so each stays one with its chunk in memory
-  var pending = <_FrameSegment>[];
+  var pending = <FrameSegment>[];
   void flush() {
     if (pending.isEmpty) return;
     final at = inner.addBlock([
       for (final chunk in pending)
-        {for (final column in inner.schema) column.name: column._series(chunk)},
+        {for (final column in inner.schema) column.name: column.series(chunk)},
     ], saved: true);
     for (var k = 0; k < pending.length; k++) {
       final chunk = pending[k];
@@ -854,12 +870,12 @@ void _saveVctr(DataFrame frame) {
     pending = [];
   }
 
-  for (final chunk in frame._chunks) {
-    final deleted = frame._deleted[chunk.id];
+  for (final chunk in frame.chunks) {
+    final deleted = frame.deleted[chunk.id];
     if (deleted != null && deleted.count == chunk.length) continue;
     final known = origin.chunks[chunk.id];
     final same = known != null &&
-        frame._schema.every((column) =>
+        frame.schema.every((column) =>
             identical(chunk.columns[column.name], known.$3[column.name]));
     if (!same) {
       pending.add(chunk);
@@ -919,7 +935,7 @@ abstract final class VectoredFile {
   /// ```
   static DataFrame open(String path,
           {bool verify = false, WorkerPool? workers}) =>
-      _readVctr(mapFile(path), verify: verify, workers: workers, path: path);
+      readVctr(mapFile(path), verify: verify, workers: workers, path: path);
 
   /// Rewrites the .vctr file at [path] holding only its table's live
   /// rows, without the old footers and replaced chunks that saving
@@ -933,7 +949,7 @@ abstract final class VectoredFile {
       reading.close();
     }
     final compacted =
-        _readVctr(bytes, verify: true).toVectored(blockRows: blockRows);
+        readVctr(bytes, verify: true).toVectored(blockRows: blockRows);
     final temporary = '$path.compacting';
     final writing = openFile(temporary, create: true);
     try {
@@ -1089,7 +1105,7 @@ final class VectoredStream {
 /// ```
 final class VectoredWriter {
   final FileAccess _file;
-  final _VctrWriter _writer;
+  final VctrWriter _writer;
   bool _closed = false;
 
   VectoredWriter._(this._file, this._writer);
@@ -1099,8 +1115,8 @@ final class VectoredWriter {
   /// their totals are written with every block.
   factory VectoredWriter.create(String path, List<Column<Object?>> columns,
       {Iterable<Column<num?>>? tracked, int chunkSize = 1024}) {
-    DataFrame._validateChunkSize(chunkSize);
-    final schema = Schema._(columns);
+    DataFrame.validateChunkSize(chunkSize);
+    final schema = Schema.internal(columns);
     final names = tracked == null
         ? {
             for (final column in columns)
@@ -1108,7 +1124,7 @@ final class VectoredWriter {
           }
         : {for (final column in tracked) column.name};
     final file = openFile(path, create: true);
-    final writer = _VctrWriter(schema, names, chunkSize, emit: file.write);
+    final writer = VctrWriter(schema, names, chunkSize, emit: file.write);
     file.flush();
     return VectoredWriter._(file, writer);
   }
@@ -1119,7 +1135,7 @@ final class VectoredWriter {
   factory VectoredWriter.append(String path) {
     final reading = openFile(path);
     (List<Column<Object?>>, Set<String>, int, int) header;
-    var manifest = <_ChunkEntry>[];
+    var manifest = <ChunkEntry>[];
     var end = 0;
     var torn = false;
     try {
@@ -1196,7 +1212,7 @@ final class VectoredWriter {
     // only what a crash left half written is cut off; footers stay, so a
     // file mapped elsewhere can still be appended to
     if (torn) file.truncate(end);
-    final writer = _VctrWriter(Schema._(columns), tracked, chunkSize,
+    final writer = VctrWriter(Schema.internal(columns), tracked, chunkSize,
         emit: file.write, length: end, manifest: manifest);
     return VectoredWriter._(file, writer);
   }
@@ -1209,9 +1225,9 @@ final class VectoredWriter {
   void add(DataFrame rows, {int blockRows = 65536}) {
     if (_closed) throw StateError('The writer is closed');
     RangeError.checkValueInInterval(blockRows, 1, 1 << 30, 'blockRows');
-    if (!rows._schema._sameColumns(_writer.schema)) {
+    if (!rows.schema.sameColumns(_writer.schema)) {
       throw ArgumentError('Rows must have the columns ${_writer.schema}, '
-          'not ${rows._schema}');
+          'not ${rows.schema}');
     }
     _writer.addFrame(rows, blockRows);
     _file.flush();

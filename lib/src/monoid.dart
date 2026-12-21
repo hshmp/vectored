@@ -1,4 +1,6 @@
-part of 'data_frame.dart';
+import 'accurate_sum.dart';
+import 'derived.dart';
+import 'expr.dart';
 
 /// Anything that turns a column's values into one result: a [Monoid], or a
 /// [Derived] formula over monoids.
@@ -202,11 +204,11 @@ abstract final class Monoids {
 
   /// The smallest value, or `null` when there are none.
   static CommMonoid<T, T?, T?> min<T extends Comparable<Object>>() =>
-      _ExtremeMonoid<T>(_Kernel.min);
+      _ExtremeMonoid<T>(Kernel.min);
 
   /// The largest value, or `null` when there are none.
   static CommMonoid<T, T?, T?> max<T extends Comparable<Object>>() =>
-      _ExtremeMonoid<T>(_Kernel.max);
+      _ExtremeMonoid<T>(Kernel.max);
 
   /// The first value in row order, or `null` when there are none.
   static Monoid<T, T?, T?> first<T extends Object>() => _PickMonoid<T>(true);
@@ -403,25 +405,25 @@ final class _FunctionCommGroup<V, S, R> extends CommGroup<V, S, R> {
 
 // built-ins; the kernel lets the engine pick a typed fast path
 
-enum _Kernel { count, sum, mean, min, max, first, last }
+enum Kernel { count, sum, mean, min, max, first, last }
 
 /// Marks a ready-made monoid. Built-ins compare equal by kernel, so
 /// `Monoids.min<int>()` and `Monoids.min<num>()` name the same tracker.
-mixin _Builtin {
-  _Kernel get kernel;
+mixin Builtin {
+  Kernel get kernel;
 
   @override
-  bool operator ==(Object other) => other is _Builtin && other.kernel == kernel;
+  bool operator ==(Object other) => other is Builtin && other.kernel == kernel;
 
   @override
   int get hashCode => kernel.hashCode;
 }
 
-final class _CountMonoid extends CommGroup<Object, int, int> with _Builtin {
+final class _CountMonoid extends CommGroup<Object, int, int> with Builtin {
   const _CountMonoid();
 
   @override
-  _Kernel get kernel => _Kernel.count;
+  Kernel get kernel => Kernel.count;
 
   @override
   int get identity => 0;
@@ -496,11 +498,11 @@ base class _WholeTotalMonoid extends CommGroup<int, int, int> {
   int result(int state) => state;
 }
 
-final class _WholeSumMonoid extends _WholeTotalMonoid with _Builtin {
+final class _WholeSumMonoid extends _WholeTotalMonoid with Builtin {
   const _WholeSumMonoid();
 
   @override
-  _Kernel get kernel => _Kernel.sum;
+  Kernel get kernel => Kernel.sum;
 }
 
 final class _WholeSumOfSquaresMonoid extends _WholeTotalMonoid {
@@ -520,21 +522,21 @@ base class _DecimalTotalMonoid extends CommGroup<double, DecimalTotal, double> {
   DecimalTotal lift(double value) => (sum: value, error: 0.0);
 
   @override
-  DecimalTotal combine(DecimalTotal a, DecimalTotal b) => _addDecimals(a, b);
+  DecimalTotal combine(DecimalTotal a, DecimalTotal b) => addDecimals(a, b);
 
   @override
   DecimalTotal inverse(DecimalTotal state) =>
       (sum: -state.sum, error: -state.error);
 
   @override
-  double result(DecimalTotal state) => _withError(state.sum, state.error);
+  double result(DecimalTotal state) => withError(state.sum, state.error);
 }
 
-final class _DecimalSumMonoid extends _DecimalTotalMonoid with _Builtin {
+final class _DecimalSumMonoid extends _DecimalTotalMonoid with Builtin {
   const _DecimalSumMonoid();
 
   @override
-  _Kernel get kernel => _Kernel.sum;
+  Kernel get kernel => Kernel.sum;
 }
 
 final class _DecimalSumOfSquaresMonoid extends _DecimalTotalMonoid {
@@ -545,9 +547,9 @@ final class _DecimalSumOfSquaresMonoid extends _DecimalTotalMonoid {
 }
 
 final class _ExtremeMonoid<T extends Comparable<Object>>
-    extends CommMonoid<T, T?, T?> with _Builtin, Selective<T, T?, T?> {
+    extends CommMonoid<T, T?, T?> with Builtin, Selective<T, T?, T?> {
   @override
-  final _Kernel kernel;
+  final Kernel kernel;
 
   const _ExtremeMonoid(this.kernel);
 
@@ -562,7 +564,7 @@ final class _ExtremeMonoid<T extends Comparable<Object>>
     if (a == null) return b;
     if (b == null) return a;
     final order = a.compareTo(b);
-    return (kernel == _Kernel.min ? order <= 0 : order >= 0) ? a : b;
+    return (kernel == Kernel.min ? order <= 0 : order >= 0) ? a : b;
   }
 
   @override
@@ -570,13 +572,13 @@ final class _ExtremeMonoid<T extends Comparable<Object>>
 }
 
 final class _PickMonoid<T extends Object> extends Monoid<T, T?, T?>
-    with _Builtin, Selective<T, T?, T?> {
+    with Builtin, Selective<T, T?, T?> {
   final bool _first;
 
   const _PickMonoid(this._first);
 
   @override
-  _Kernel get kernel => _first ? _Kernel.first : _Kernel.last;
+  Kernel get kernel => _first ? Kernel.first : Kernel.last;
 
   @override
   T? get identity => null;

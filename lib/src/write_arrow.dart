@@ -1,4 +1,11 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'series.dart';
+import 'expr.dart';
+import 'read_arrow.dart';
+import 'schema.dart';
+import 'vectored_file.dart';
+import 'data_frame.dart';
 
 // Writing Apache Arrow IPC data in the file format (Feather v2), which
 // Arrow, Polars, DuckDB, pandas and Spark all read. Vectored stores
@@ -21,12 +28,12 @@ extension ArrowFiles on DataFrame {
   /// ```
   Uint8List toArrow({int batchRows = 65536}) {
     RangeError.checkValueInInterval(batchRows, 1, 1 << 30, 'batchRows');
-    _flushPending();
-    final writer = _ArrowWriter(_schema.toList());
+    flushPending();
+    final writer = _ArrowWriter(schema.toList());
     var batch = <Map<String, Series<Object?>>>[];
     var rows = 0;
-    for (final chunk in _chunks) {
-      final live = _liveSeries(this, chunk);
+    for (final chunk in chunks) {
+      final live = liveSeries(this, chunk);
       if (live == null) continue;
       batch.add(live);
       rows += live.values.first.length;
@@ -72,34 +79,34 @@ final class _ArrowWriter {
   static _FbTable _field(Column<Object?> column) {
     final (tag, type) = switch (column.kind) {
       ColumnKind.ints => (
-          _arrowInt,
+          arrowInt,
           _FbTable({
             0: const _FbScalar(32, 4),
             1: const _FbScalar(1, 1),
           })
         ),
       ColumnKind.longs => (
-          _arrowInt,
+          arrowInt,
           _FbTable({
             0: const _FbScalar(64, 4),
             1: const _FbScalar(1, 1),
           })
         ),
-      ColumnKind.floats => (_arrowFloat, _FbTable({0: const _FbScalar(1, 2)})),
-      ColumnKind.doubles => (_arrowFloat, _FbTable({0: const _FbScalar(2, 2)})),
-      ColumnKind.strings => (_arrowUtf8, _FbTable({})),
-      ColumnKind.bools => (_arrowBool, _FbTable({})),
-      ColumnKind.bytes => (_arrowBinary, _FbTable({})),
-      ColumnKind.dates => (_arrowDate, _FbTable({0: const _FbScalar(0, 2)})),
+      ColumnKind.floats => (arrowFloat, _FbTable({0: const _FbScalar(1, 2)})),
+      ColumnKind.doubles => (arrowFloat, _FbTable({0: const _FbScalar(2, 2)})),
+      ColumnKind.strings => (arrowUtf8, _FbTable({})),
+      ColumnKind.bools => (arrowBool, _FbTable({})),
+      ColumnKind.bytes => (arrowBinary, _FbTable({})),
+      ColumnKind.dates => (arrowDate, _FbTable({0: const _FbScalar(0, 2)})),
       ColumnKind.dateTimes => (
-          _arrowTimestamp,
+          arrowTimestamp,
           _FbTable({
             0: const _FbScalar(2, 2), // microseconds
             1: 'UTC',
           })
         ),
       ColumnKind.durations => (
-          _arrowDuration,
+          arrowDuration,
           _FbTable({0: const _FbScalar(2, 2)})
         ),
     };
@@ -181,7 +188,7 @@ final class _ArrowWriter {
 
   /// The values of fixed-width [series] one after another.
   static Uint8List _fixed(List<Series<Object?>> series, int rows) {
-    final parts = [for (final part in series) _VctrWriter._rawOf(part).$1];
+    final parts = [for (final part in series) VctrWriter.rawOf(part).$1];
     final out = Uint8List(parts.fold(0, (total, part) => total + part.length));
     var at = 0;
     for (final part in parts) {
@@ -211,7 +218,7 @@ final class _ArrowWriter {
     var row = 0;
     var used = 0;
     for (final part in series) {
-      final (bytes, partOffsets) = _VctrWriter._rawOf(part);
+      final (bytes, partOffsets) = VctrWriter.rawOf(part);
       final starts = Int32List.view(
           partOffsets!.buffer, partOffsets.offsetInBytes, part.length + 1);
       for (var i = 1; i <= part.length; i++) {

@@ -1,4 +1,14 @@
-part of 'data_frame.dart';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'parallel/native.dart' as native;
+import 'series.dart';
+import 'group_by.dart';
+import 'join.dart';
+import 'expr.dart';
+import 'schema.dart';
+import 'time.dart';
+import 'tracker.dart';
+import 'data_frame.dart';
 
 /// Row conditions on any column or expression, used by [DataFrame.filter],
 /// [DataFrame.view] and [DataFrame.mask]:
@@ -23,10 +33,10 @@ extension Conditions<T> on Expr<T> {
       {for (final value in values) value == null ? null : _storedValue(value)});
 
   // dates and times match on their stored ints, on the typed paths
-  Expr<Object?> get _stored => _kind.isTemporal ? _Raw<int?>(this) : this;
+  Expr<Object?> get _stored => resultKind.isTemporal ? Raw<int?>(this) : this;
 
   Object _storedValue(Object value) =>
-      _kind.isTemporal ? _encodeTime(_kind, value) : value;
+      resultKind.isTemporal ? encodeTime(resultKind, value) : value;
 
   /// Rows that hold no value.
   Condition get isNull => _NullCondition(this);
@@ -49,16 +59,16 @@ extension Conditions<T> on Expr<T> {
 /// `(age > 30) & (score < 5)`.
 extension NumberConditions on Expr<num?> {
   /// Rows greater than [other].
-  Condition gt(Object other) => _compare(this, _Compare.gt, other);
+  Condition gt(Object other) => _compare(this, Compare.gt, other);
 
   /// Rows greater than or equal to [other].
-  Condition gte(Object other) => _compare(this, _Compare.gte, other);
+  Condition gte(Object other) => _compare(this, Compare.gte, other);
 
   /// Rows less than [other].
-  Condition lt(Object other) => _compare(this, _Compare.lt, other);
+  Condition lt(Object other) => _compare(this, Compare.lt, other);
 
   /// Rows less than or equal to [other].
-  Condition lte(Object other) => _compare(this, _Compare.lte, other);
+  Condition lte(Object other) => _compare(this, Compare.lte, other);
 
   /// Rows greater than [other]; the same as [gt].
   Condition operator >(Object other) => gt(other);
@@ -76,10 +86,10 @@ extension NumberConditions on Expr<num?> {
   Condition between(num low, num high) => gte(low) & lte(high);
 }
 
-Condition _compare(Expr<num?> left, _Compare op, Object right) =>
+Condition _compare(Expr<num?> left, Compare op, Object right) =>
     switch (right) {
-      final num value => _CompareCondition(left, op, value),
-      final Expr<num?> other => _PairCompareCondition(left, op, other),
+      final num value => CompareCondition(left, op, value),
+      final Expr<num?> other => PairCompareCondition(left, op, other),
       _ => throw ArgumentError.value(
           right, 'other', 'Compare with a number or a numeric expression'),
     };
@@ -129,26 +139,26 @@ sealed class Condition {
   Condition operator ~() => _NotCondition(this);
 
   /// Throws when a referenced column is missing from [frame].
-  void _validate(Schema schema);
+  void validate(Schema schema);
 
   /// The columns this condition reads.
-  Iterable<Column<Object?>> get _columns;
+  Iterable<Column<Object?>> get columns;
 
   /// Returns the physical rows of [chunk] selected by this condition.
-  Bitset _evaluate(_FrameSegment chunk);
+  Bitset evaluate(FrameSegment chunk);
 
   /// Whether no row of [chunk] can match, known from totals [frame]
   /// already keeps, without reading the chunk; `false` when unsure.
-  bool _matchesNone(DataFrame frame, _FrameSegment chunk) => false;
+  bool matchesNone(DataFrame frame, FrameSegment chunk) => false;
 
   /// Whether a worker can evaluate this condition on its own, from just
   /// the chunk; not when it reads another table.
-  bool get _portable => true;
+  bool get portable => true;
 
-  /// This condition as a worker evaluates it: itself when [_portable], a
+  /// This condition as a worker evaluates it: itself when [portable], a
   /// stand-in that reads native memory instead of another table, or
   /// `null` to stay on one core.
-  Condition? get _forWorkers => _portable ? this : null;
+  Condition? get forWorkers => portable ? this : null;
 }
 
 final class _AndCondition extends Condition {
@@ -156,32 +166,31 @@ final class _AndCondition extends Condition {
   final Condition right;
 
   @override
-  bool _matchesNone(DataFrame frame, _FrameSegment chunk) =>
-      left._matchesNone(frame, chunk) || right._matchesNone(frame, chunk);
+  bool matchesNone(DataFrame frame, FrameSegment chunk) =>
+      left.matchesNone(frame, chunk) || right.matchesNone(frame, chunk);
 
   const _AndCondition(this.left, this.right);
 
   @override
-  void _validate(Schema schema) {
-    left._validate(schema);
-    right._validate(schema);
+  void validate(Schema schema) {
+    left.validate(schema);
+    right.validate(schema);
   }
 
   @override
-  Iterable<Column<Object?>> get _columns =>
-      [...left._columns, ...right._columns];
+  Iterable<Column<Object?>> get columns => [...left.columns, ...right.columns];
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) =>
-      left._evaluate(chunk).and(right._evaluate(chunk));
+  Bitset evaluate(FrameSegment chunk) =>
+      left.evaluate(chunk).and(right.evaluate(chunk));
 
   @override
-  bool get _portable => left._portable && right._portable;
+  bool get portable => left.portable && right.portable;
 
   @override
-  Condition? get _forWorkers {
-    final l = left._forWorkers;
-    final r = right._forWorkers;
+  Condition? get forWorkers {
+    final l = left.forWorkers;
+    final r = right.forWorkers;
     if (l == null || r == null) return null;
     return identical(l, left) && identical(r, right)
         ? this
@@ -194,32 +203,31 @@ final class _OrCondition extends Condition {
   final Condition right;
 
   @override
-  bool _matchesNone(DataFrame frame, _FrameSegment chunk) =>
-      left._matchesNone(frame, chunk) && right._matchesNone(frame, chunk);
+  bool matchesNone(DataFrame frame, FrameSegment chunk) =>
+      left.matchesNone(frame, chunk) && right.matchesNone(frame, chunk);
 
   const _OrCondition(this.left, this.right);
 
   @override
-  void _validate(Schema schema) {
-    left._validate(schema);
-    right._validate(schema);
+  void validate(Schema schema) {
+    left.validate(schema);
+    right.validate(schema);
   }
 
   @override
-  Iterable<Column<Object?>> get _columns =>
-      [...left._columns, ...right._columns];
+  Iterable<Column<Object?>> get columns => [...left.columns, ...right.columns];
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) =>
-      left._evaluate(chunk).or(right._evaluate(chunk));
+  Bitset evaluate(FrameSegment chunk) =>
+      left.evaluate(chunk).or(right.evaluate(chunk));
 
   @override
-  bool get _portable => left._portable && right._portable;
+  bool get portable => left.portable && right.portable;
 
   @override
-  Condition? get _forWorkers {
-    final l = left._forWorkers;
-    final r = right._forWorkers;
+  Condition? get forWorkers {
+    final l = left.forWorkers;
+    final r = right.forWorkers;
     if (l == null || r == null) return null;
     return identical(l, left) && identical(r, right)
         ? this
@@ -233,20 +241,20 @@ final class _NotCondition extends Condition {
   const _NotCondition(this.inner);
 
   @override
-  void _validate(Schema schema) => inner._validate(schema);
+  void validate(Schema schema) => inner.validate(schema);
 
   @override
-  Iterable<Column<Object?>> get _columns => inner._columns;
+  Iterable<Column<Object?>> get columns => inner.columns;
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) => inner._evaluate(chunk).invert();
+  Bitset evaluate(FrameSegment chunk) => inner.evaluate(chunk).invert();
 
   @override
-  bool get _portable => inner._portable;
+  bool get portable => inner.portable;
 
   @override
-  Condition? get _forWorkers {
-    final i = inner._forWorkers;
+  Condition? get forWorkers {
+    final i = inner.forWorkers;
     if (i == null) return null;
     return identical(i, inner) ? this : _NotCondition(i);
   }
@@ -260,14 +268,14 @@ sealed class _ColumnCondition extends Condition {
   const _ColumnCondition(this.column);
 
   @override
-  void _validate(Schema schema) => column._validate(schema);
+  void validate(Schema schema) => column.validate(schema);
 
   @override
-  Iterable<Column<Object?>> get _columns => column._columns;
+  Iterable<Column<Object?>> get columns => column.columns;
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) {
-    final series = column._series(chunk);
+  Bitset evaluate(FrameSegment chunk) {
+    final series = column.series(chunk);
     final out = Bitset(series.length);
     _mark(series, out);
     final nulls = series.nulls;
@@ -333,36 +341,36 @@ final class _TextCondition extends _ColumnCondition {
       };
 }
 
-enum _Compare { gt, gte, lt, lte }
+enum Compare { gt, gte, lt, lte }
 
-final class _CompareCondition extends _ColumnCondition {
-  final _Compare op;
+final class CompareCondition extends _ColumnCondition {
+  final Compare op;
   final num value;
 
-  const _CompareCondition(super.column, this.op, this.value);
+  const CompareCondition(super.column, this.op, this.value);
 
   /// Known when the column's minimum and maximum are tracked: the chunk's
   /// range of live values, or no values at all, rules every row out.
   @override
-  bool _matchesNone(DataFrame frame, _FrameSegment chunk) {
+  bool matchesNone(DataFrame frame, FrameSegment chunk) {
     final source = column;
     if (source is! Column<Object?>) return false;
-    final tracking = frame._tracking[source];
+    final tracking = frame.tracking[source];
     if (tracking == null) return false;
-    for (final tracker in tracking._trackers) {
-      if (tracker is! _ExtremeTracker || !tracker.warm || tracker.broken) {
+    for (final tracker in tracking.trackers) {
+      if (tracker is! ExtremeTracker || !tracker.warm || tracker.broken) {
         continue;
       }
-      final ranges = tracker._ranges;
+      final ranges = tracker.ranges;
       if (ranges == null) return false;
       final range = ranges[chunk.id];
       if (range == null) return true; // no live values: none can match
       final (low, high) = range;
       return switch (op) {
-        _Compare.gt => high <= value,
-        _Compare.gte => high < value,
-        _Compare.lt => low >= value,
-        _Compare.lte => low > value,
+        Compare.gt => high <= value,
+        Compare.gte => high < value,
+        Compare.lt => low >= value,
+        Compare.lte => low > value,
       };
     }
     return false;
@@ -400,28 +408,28 @@ final class _CompareCondition extends _ColumnCondition {
     if (!asDouble.isFinite || asDouble.abs() > 9e18) return null;
     return switch (op) {
       // x > 2.5 is x > 2; x <= 2.5 is x <= 2
-      _Compare.gt || _Compare.lte => asDouble.floor(),
+      Compare.gt || Compare.lte => asDouble.floor(),
       // x >= 2.5 is x >= 3; x < 2.5 is x < 3
-      _Compare.gte || _Compare.lt => asDouble.ceil(),
+      Compare.gte || Compare.lt => asDouble.ceil(),
     };
   }
 
   void _markLongs(
       Int64List data, int offset, int length, int target, Bitset out) {
     switch (op) {
-      case _Compare.gt:
+      case Compare.gt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] > target) out.set(i);
         }
-      case _Compare.gte:
+      case Compare.gte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] >= target) out.set(i);
         }
-      case _Compare.lt:
+      case Compare.lt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] < target) out.set(i);
         }
-      case _Compare.lte:
+      case Compare.lte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] <= target) out.set(i);
         }
@@ -431,19 +439,19 @@ final class _CompareCondition extends _ColumnCondition {
   void _markDoubles(Float64List data, int offset, int length, Bitset out) {
     final target = value.toDouble();
     switch (op) {
-      case _Compare.gt:
+      case Compare.gt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] > target) out.set(i);
         }
-      case _Compare.gte:
+      case Compare.gte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] >= target) out.set(i);
         }
-      case _Compare.lt:
+      case Compare.lt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] < target) out.set(i);
         }
-      case _Compare.lte:
+      case Compare.lte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] <= target) out.set(i);
         }
@@ -454,19 +462,19 @@ final class _CompareCondition extends _ColumnCondition {
   void _markInts(
       Int32List data, int offset, int length, int target, Bitset out) {
     switch (op) {
-      case _Compare.gt:
+      case Compare.gt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] > target) out.set(i);
         }
-      case _Compare.gte:
+      case Compare.gte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] >= target) out.set(i);
         }
-      case _Compare.lt:
+      case Compare.lt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] < target) out.set(i);
         }
-      case _Compare.lte:
+      case Compare.lte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] <= target) out.set(i);
         }
@@ -475,21 +483,21 @@ final class _CompareCondition extends _ColumnCondition {
 
   void _markFloats(Float32List data, int offset, int length, Bitset out) {
     // compare at stored precision so gt(0.1) skips a stored 0.1
-    final target = _toFloat32(value);
+    final target = toFloat32(value);
     switch (op) {
-      case _Compare.gt:
+      case Compare.gt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] > target) out.set(i);
         }
-      case _Compare.gte:
+      case Compare.gte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] >= target) out.set(i);
         }
-      case _Compare.lt:
+      case Compare.lt:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] < target) out.set(i);
         }
-      case _Compare.lte:
+      case Compare.lte:
         for (var i = 0; i < length; i++) {
           if (data[offset + i] <= target) out.set(i);
         }
@@ -497,10 +505,10 @@ final class _CompareCondition extends _ColumnCondition {
   }
 
   bool _test(num left, num right) => switch (op) {
-        _Compare.gt => left > right,
-        _Compare.gte => left >= right,
-        _Compare.lt => left < right,
-        _Compare.lte => left <= right,
+        Compare.gt => left > right,
+        Compare.gte => left >= right,
+        Compare.lt => left < right,
+        Compare.lte => left <= right,
       };
 }
 
@@ -527,7 +535,7 @@ final class _EqualCondition extends _ColumnCondition {
       case FloatSeries(:final tensor) when value is num:
         final data = tensor.buffer;
         final offset = tensor.offset;
-        final target = _toFloat32(value);
+        final target = toFloat32(value);
         for (var i = 0; i < tensor.length; i++) {
           if (data[offset + i] == target) out.set(i);
         }
@@ -561,10 +569,10 @@ final class _InCondition extends _ColumnCondition {
   const _InCondition(super.column, this.values);
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) {
-    final out = super._evaluate(chunk);
+  Bitset evaluate(FrameSegment chunk) {
+    final out = super.evaluate(chunk);
     if (!values.contains(null)) return out;
-    return out.or(_NullCondition(column)._evaluate(chunk));
+    return out.or(_NullCondition(column).evaluate(chunk));
   }
 
   @override
@@ -577,53 +585,52 @@ final class _InCondition extends _ColumnCondition {
     }
     // floats compare at stored precision
     final lookup = series is FloatSeries
-        ? {for (final value in values) value is num ? _toFloat32(value) : value}
+        ? {for (final value in values) value is num ? toFloat32(value) : value}
         : values;
     _markEach(series, out, lookup.contains);
   }
 }
 
 /// Compares two numeric expressions row by row.
-final class _PairCompareCondition extends Condition {
+final class PairCompareCondition extends Condition {
   final Expr<num?> left;
-  final _Compare op;
+  final Compare op;
   final Expr<num?> right;
 
-  const _PairCompareCondition(this.left, this.op, this.right);
+  const PairCompareCondition(this.left, this.op, this.right);
 
   @override
-  void _validate(Schema schema) {
-    left._validate(schema);
-    right._validate(schema);
+  void validate(Schema schema) {
+    left.validate(schema);
+    right.validate(schema);
   }
 
   @override
-  Iterable<Column<Object?>> get _columns =>
-      [...left._columns, ...right._columns];
+  Iterable<Column<Object?>> get columns => [...left.columns, ...right.columns];
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) {
-    final a = left._series(chunk);
-    final b = right._series(chunk);
+  Bitset evaluate(FrameSegment chunk) {
+    final a = left.series(chunk);
+    final b = right.series(chunk);
     final out = Bitset(a.length);
-    final whole = _Arithmetic._wholeKind(left._kind) &&
-        _Arithmetic._wholeKind(right._kind);
-    final List<num> x = whole ? _wholeValues(a) : _decimalValues(a);
-    final List<num> y = whole ? _wholeValues(b) : _decimalValues(b);
+    final whole = Arithmetic.wholeKind(left.resultKind) &&
+        Arithmetic.wholeKind(right.resultKind);
+    final List<num> x = whole ? wholeValues(a) : decimalValues(a);
+    final List<num> y = whole ? wholeValues(b) : decimalValues(b);
     switch (op) {
-      case _Compare.gt:
+      case Compare.gt:
         for (var i = 0; i < x.length; i++) {
           if (x[i] > y[i]) out.set(i);
         }
-      case _Compare.gte:
+      case Compare.gte:
         for (var i = 0; i < x.length; i++) {
           if (x[i] >= y[i]) out.set(i);
         }
-      case _Compare.lt:
+      case Compare.lt:
         for (var i = 0; i < x.length; i++) {
           if (x[i] < y[i]) out.set(i);
         }
-      case _Compare.lte:
+      case Compare.lte:
         for (var i = 0; i < x.length; i++) {
           if (x[i] <= y[i]) out.set(i);
         }
@@ -640,14 +647,14 @@ final class _NullCondition extends Condition {
   const _NullCondition(this.column);
 
   @override
-  void _validate(Schema schema) => column._validate(schema);
+  void validate(Schema schema) => column.validate(schema);
 
   @override
-  Iterable<Column<Object?>> get _columns => column._columns;
+  Iterable<Column<Object?>> get columns => column.columns;
 
   @override
-  Bitset _evaluate(_FrameSegment chunk) {
-    final series = column._series(chunk);
+  Bitset evaluate(FrameSegment chunk) {
+    final series = column.series(chunk);
     final nulls = series.nulls;
     if (nulls != null) return nulls.copy();
     final out = Bitset(series.length);
@@ -695,7 +702,194 @@ final class _TestCondition extends _ColumnCondition {
 final _float32Scratch = Float32List(1);
 
 /// Rounds [value] to the nearest float32, the precision of [FloatSeries].
-double _toFloat32(num value) {
+double toFloat32(num value) {
   _float32Scratch[0] = value.toDouble();
   return _float32Scratch[0];
+}
+
+final class FoundCondition extends Condition {
+  final Expr<Object?> key;
+  final DataFrame other;
+  final Expr<Object?> otherKey;
+
+  late GroupEncoder _encoder;
+  late Bitset _present;
+  int _known = 0;
+
+  // whole-number keys spanning a small range: one byte per value from
+  // [_low], set where the other table has it, in native memory where
+  // there is any, so workers can read it too
+  Uint8List? _dense;
+  int _low = 0;
+
+  FoundCondition(this.key, this.other, this.otherKey);
+
+  @override
+  void validate(Schema schema) {
+    key.validate(schema);
+    otherKey.validate(other.schema);
+    checkKeyPairs([key], [otherKey]);
+    // read the other table afresh each time, so later edits are seen
+    _encoder = GroupEncoder([key]);
+    final rows = KeyedRows.of(other, [otherKey], _encoder);
+    _known = _encoder.groupCount;
+    _encoder.freeze();
+    _present = Bitset(_known);
+    for (final id in rows.ids) {
+      if (id >= 0) _present.set(id);
+    }
+    _dense = null;
+    _textTable = null;
+    _textKeys = null;
+    final kind = key.resultKind;
+    final whole = _encoder.encoders.single;
+    if ((kind == ColumnKind.ints || kind == ColumnKind.longs) &&
+        whole is WholeKeyEncoder) {
+      _denseFrom(whole.values());
+    }
+  }
+
+  /// Fills [_dense] from the values of the present ids, when they span at
+  /// most a few bytes per value or the direct-lookup limit.
+  void _denseFrom(List<Object?> values) {
+    var low = 0;
+    var high = -1;
+    var count = 0;
+    for (var id = 0; id < _known; id++) {
+      final value = values[id];
+      if (value is! int || !_present[id]) continue;
+      if (count++ == 0) {
+        low = high = value;
+      } else if (value < low) {
+        low = value;
+      } else if (value > high) {
+        high = value;
+      }
+    }
+    final span = high - low + 1;
+    if (span > WholeKeyEncoder.directLimit && span > 8 * count) return;
+    final size = span < 1 ? 1 : span;
+    final dense =
+        native.nativeAvailable ? native.ownedUint8(size) : Uint8List(size);
+    for (var id = 0; id < _known; id++) {
+      final value = values[id];
+      if (value is int && _present[id]) dense[value - low] = 1;
+    }
+    _dense = dense;
+    _low = low;
+  }
+
+  // text keys: the encoder's table and key bytes in native memory, made
+  // when workers first need them
+  Int32List? _textTable;
+  Uint8List? _textKeys;
+
+  @override
+  Condition? get forWorkers {
+    final text = _encoder.encoders.single;
+    final column = key;
+    if (text is TextKeyEncoder && column is Column<Object?>) {
+      if (!native.nativeAvailable) return null;
+      var table = _textTable;
+      if (table == null) {
+        table =
+            _textTable = native.ownedInt32(text.slotCount * 4, zeroed: false);
+        text.writeTable(table);
+      }
+      final arenaLength = text.arenaLength;
+      final keys = _textKeys ??= native
+          .ownedUint8(arenaLength < 1 ? 1 : arenaLength, zeroed: false)
+        ..setRange(0, arenaLength, text.arena);
+      return _TextFoundCondition(column, native.addressOf(table)!,
+          text.slotCount - 1, native.addressOf(keys)!, text.arenaLength);
+    }
+    final dense = _dense;
+    final address = dense == null ? null : native.addressOf(dense);
+    if (dense == null || address == null) return null;
+    return _DenseFoundCondition(key, _low, dense.length, address);
+  }
+
+  @override
+  Iterable<Column<Object?>> get columns => key.columns;
+
+  // reads the other table, which stays with its own isolate
+  @override
+  bool get portable => false;
+
+  @override
+  Bitset evaluate(FrameSegment chunk) {
+    if (_dense case final dense?) {
+      return denseFound(key.series(chunk), dense, _low);
+    }
+    final ids = _encoder.encode(chunk, null);
+    final out = Bitset(chunk.length);
+    for (var row = 0; row < ids.length; row++) {
+      final id = ids[row];
+      if (id >= 0 && id < _known && _present[id]) out.set(row);
+    }
+    // the shared null id may be present; missing values never match
+    if (key.series(chunk).nulls case final nulls?) out.andNot(nulls);
+    return out;
+  }
+}
+
+/// [FoundCondition] as a worker evaluates it: whole-number keys looked up
+/// in [span] bytes at [address], one per value from [low], set where the
+/// other table has the value.
+final class _DenseFoundCondition extends Condition {
+  final Expr<Object?> key;
+  final int low;
+  final int span;
+  final int address;
+
+  const _DenseFoundCondition(this.key, this.low, this.span, this.address);
+
+  @override
+  void validate(Schema schema) {}
+
+  @override
+  Iterable<Column<Object?>> get columns => key.columns;
+
+  @override
+  Bitset evaluate(FrameSegment chunk) =>
+      denseFound(key.series(chunk), native.viewUint8(address, span), low);
+}
+
+/// [FoundCondition] on a text column as a worker evaluates it: the other
+/// table's keys are those of the hash table at [table], [mask] + 1 slots
+/// as `native.lookupText` reads them, with key bytes at [arena].
+final class _TextFoundCondition extends Condition {
+  final Column<Object?> key;
+  final int table;
+  final int mask;
+  final int arena;
+  final int arenaLength;
+
+  const _TextFoundCondition(
+      this.key, this.table, this.mask, this.arena, this.arenaLength);
+
+  @override
+  void validate(Schema schema) {}
+
+  @override
+  Iterable<Column<Object?>> get columns => [key];
+
+  @override
+  Bitset evaluate(FrameSegment chunk) {
+    final series = key.series(chunk) as StringSeries;
+    final text = series.text;
+    final out = Bitset(series.length);
+    native.foundText(
+        native.addressOf(text.bytes)!,
+        native.addressOf(text.offsets)!,
+        series.length,
+        0,
+        table,
+        mask,
+        arena,
+        arenaLength,
+        out.words);
+    if (series.nulls case final nulls?) out.andNot(nulls);
+    return out;
+  }
 }

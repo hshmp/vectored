@@ -1,4 +1,14 @@
-part of 'data_frame.dart';
+import 'dart:collection';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'double_tensor.dart';
+import 'float_tensor.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
+import 'series.dart';
+import 'text_series.dart';
+import 'expr.dart';
+import 'data_frame.dart';
 
 /// How a [Column] stores its values.
 enum ColumnKind {
@@ -49,151 +59,27 @@ enum ColumnKind {
 
 /// Text and binary kinds share one storage: every row's bytes back to
 /// back, with offsets.
-extension _PackedKind on ColumnKind {
+extension PackedKind on ColumnKind {
   bool get isPacked => this == ColumnKind.strings || this == ColumnKind.bytes;
 }
 
 /// Whether [series] keeps its rows as packed bytes: text or binary.
-bool _isPacked(Series<Object?> series) =>
+bool isPacked(Series<Object?> series) =>
     series is StringSeries || series is BytesSeries;
 
 /// The packed bytes behind text or binary [series].
-TextSeries _packedOf(Series<Object?> series) => switch (series) {
+TextSeries packedOf(Series<Object?> series) => switch (series) {
       StringSeries() => series.text,
       BytesSeries() => series.packed,
       _ => throw StateError('${series.name} is not text or bytes'),
     };
-
-/// A typed handle to a column; the compiler checks every value against [T].
-///
-/// ```dart
-/// final age = Column.ints('age');
-/// final email = Column.strings('email').nullable; // Column<String?>
-/// ```
-///
-/// Handles compare equal when their name, kind and nullability match.
-///
-/// A column is also an [Expr], so it filters, aggregates and does
-/// arithmetic directly: `age.gt(30)`, `salary.sum()`, `price * qty`.
-final class Column<T> extends Expr<T> {
-  /// The column name.
-  @override
-  final String name;
-
-  /// How the column stores its values.
-  final ColumnKind kind;
-
-  /// Whether rows may hold no value.
-  final bool isNullable;
-
-  const Column._(this.name, this.kind, this.isNullable);
-
-  /// A column of 32-bit whole numbers (about ±2.1 billion).
-  static Column<int> ints(String name) =>
-      Column._(_checkName(name), ColumnKind.ints, false);
-
-  /// A column of 64-bit whole numbers, for timestamps and large ids.
-  static Column<int> longs(String name) =>
-      Column._(_checkName(name), ColumnKind.longs, false);
-
-  /// A column of 32-bit decimals (about 7 significant digits).
-  static Column<double> floats(String name) =>
-      Column._(_checkName(name), ColumnKind.floats, false);
-
-  /// A column of full-precision 64-bit decimals.
-  static Column<double> doubles(String name) =>
-      Column._(_checkName(name), ColumnKind.doubles, false);
-
-  /// A column of text.
-  static Column<String> strings(String name) =>
-      Column._(_checkName(name), ColumnKind.strings, false);
-
-  /// A column of true/false flags.
-  static Column<bool> bools(String name) =>
-      Column._(_checkName(name), ColumnKind.bools, false);
-
-  /// A column of raw binary values, such as hashes, ids or small files.
-  ///
-  /// Values compare byte by byte: filters, grouping, joins and sorting
-  /// work on the exact bytes. Totals and averages do not apply.
-  static Column<Uint8List> bytes(String name) =>
-      Column._(_checkName(name), ColumnKind.bytes, false);
-
-  /// A column of instants in time, exact to the microsecond.
-  ///
-  /// Any [DateTime] can be stored, local or UTC: the instant is kept, and
-  /// values read back in UTC. Use `.local` on the column to read parts or
-  /// format in the device's time zone.
-  static Column<DateTime> dateTimes(String name) =>
-      Column._(_checkName(name), ColumnKind.dateTimes, false);
-
-  /// A column of calendar dates, such as birthdays or due dates.
-  ///
-  /// Store a [DateTime] with no time of day, like `DateTime(2024, 3, 10)`;
-  /// its date is kept as written. Values read back as UTC midnight. A
-  /// value with a time of day is rejected rather than cut short.
-  static Column<DateTime> dates(String name) =>
-      Column._(_checkName(name), ColumnKind.dates, false);
-
-  /// A column of lengths of time, exact to the microsecond.
-  static Column<Duration> durations(String name) =>
-      Column._(_checkName(name), ColumnKind.durations, false);
-
-  /// The same column, allowing rows without a value.
-  Column<T?> get nullable => Column<T?>._(name, kind, true);
-
-  /// A handle of the same type for a column called [name], such as one
-  /// renamed by [DataFrame.join].
-  Column<T> named(String name) =>
-      Column<T>._(_checkName(name), kind, isNullable);
-
-  /// Pairs this column with its [values] for [DataFrame.of].
-  ColumnData<T> of(List<T> values) => ColumnData._(this, values);
-
-  @override
-  Column<T> get column => this;
-
-  @override
-  ColumnKind get _kind => kind;
-
-  @override
-  bool get _nullable => isNullable;
-
-  @override
-  Iterable<Column<Object?>> get _columns => [this];
-
-  @override
-  Series<Object?> _series(_FrameSegment chunk) => chunk.columns[name]!;
-
-  @override
-  Object? _valueAt(_FrameSegment chunk, int row) =>
-      chunk.columns[name]!.valueAt(row);
-
-  @override
-  bool operator ==(Object other) =>
-      other is Column &&
-      other.name == name &&
-      other.kind == kind &&
-      other.isNullable == isNullable;
-
-  @override
-  int get hashCode => Object.hash(name, kind, isNullable);
-
-  @override
-  String toString() => '$name: ${kind.label}${isNullable ? '?' : ''}';
-
-  static String _checkName(String name) {
-    if (name.isEmpty) throw ArgumentError('Column names must not be empty');
-    return name;
-  }
-}
 
 /// A [Column] paired with its values, used to build a [DataFrame].
 final class ColumnData<T> {
   final Column<T> column;
   final List<T> values;
 
-  ColumnData._(this.column, this.values);
+  ColumnData.internal(this.column, this.values);
 }
 
 /// The ordered, typed columns of a [DataFrame].
@@ -202,11 +88,11 @@ final class ColumnData<T> {
 /// print(frame.schema); // {age: int, name: String, email: String?}
 /// ```
 final class Schema extends IterableBase<Column<Object?>> {
-  final List<Column<Object?>> _columns;
+  final List<Column<Object?>> columns;
   final Map<String, int> _indexByName;
 
-  Schema._(List<Column<Object?>> columns)
-      : _columns = List.unmodifiable(columns),
+  Schema.internal(List<Column<Object?>> columns)
+      : columns = List.unmodifiable(columns),
         _indexByName = {
           for (var i = 0; i < columns.length; i++) columns[i].name: i,
         } {
@@ -219,27 +105,27 @@ final class Schema extends IterableBase<Column<Object?>> {
   }
 
   @override
-  Iterator<Column<Object?>> get iterator => _columns.iterator;
+  Iterator<Column<Object?>> get iterator => columns.iterator;
 
   @override
-  int get length => _columns.length;
+  int get length => columns.length;
 
   /// The column names in order.
-  List<String> get names => [for (final column in _columns) column.name];
+  List<String> get names => [for (final column in columns) column.name];
 
   /// Returns the column called [name], or `null` when there is none.
   Column<Object?>? operator [](String name) {
     final index = _indexByName[name];
-    return index == null ? null : _columns[index];
+    return index == null ? null : columns[index];
   }
 
   /// Returns the position of [column], checking its type matches.
-  int _indexOf(Column<Object?> column) {
+  int indexOf(Column<Object?> column) {
     final index = _indexByName[column.name];
     if (index == null) {
       throw ArgumentError.value(column.name, 'column', 'Unknown column');
     }
-    final declared = _columns[index];
+    final declared = columns[index];
     if (declared != column) {
       throw ArgumentError.value(
           '$column', 'column', 'This frame declares $declared');
@@ -248,11 +134,11 @@ final class Schema extends IterableBase<Column<Object?>> {
   }
 
   /// Whether [other] holds the same columns, in any order.
-  bool _sameColumns(Schema other) =>
-      length == other.length && other._columns.every(_columns.contains);
+  bool sameColumns(Schema other) =>
+      length == other.length && other.columns.every(columns.contains);
 
   @override
-  String toString() => '{${_columns.join(', ')}}';
+  String toString() => '{${columns.join(', ')}}';
 }
 
 /// Collects one row for [DataFrame.add].
@@ -261,28 +147,29 @@ final class Schema extends IterableBase<Column<Object?>> {
 /// Columns left unset must be nullable; they are stored as `null`.
 final class RowBuilder {
   final DataFrame _frame;
-  final List<int> _stamps;
-  int _generation = 0;
+  final List<int> stamps;
+  int generation = 0;
 
   // set while editing a row: values gathered by column position
-  Map<int, Object?>? _edits;
+  Map<int, Object?>? edits;
 
-  RowBuilder._(this._frame) : _stamps = List.filled(_frame._schema.length, -1);
+  RowBuilder.internal(this._frame)
+      : stamps = List.filled(_frame.schema.length, -1);
 
   /// Sets this row's value for [column].
   void set<T>(Column<T> column, T value) {
-    final index = _frame._schema._indexOf(column);
-    if (_edits case final edits?) {
+    final index = _frame.schema.indexOf(column);
+    if (edits case final edits?) {
       edits[index] = value;
       return;
     }
-    final builder = _frame._builders[index];
+    final builder = _frame.builders[index];
     if (value == null) {
       builder.stageNull();
     } else {
       builder.stage(value);
     }
-    _stamps[index] = _generation;
+    stamps[index] = generation;
   }
 }
 
@@ -290,15 +177,15 @@ final class RowBuilder {
 ///
 /// Values are staged at [length] and only kept once [commit] is called, so a
 /// row that fails validation leaves no trace.
-sealed class _ColumnBuilder {
+sealed class ColumnBuilder {
   final Column<Object?> column;
   final int capacity;
   int length = 0;
   Bitset? _nulls;
 
-  _ColumnBuilder(this.column, this.capacity);
+  ColumnBuilder(this.column, this.capacity);
 
-  factory _ColumnBuilder.of(Column<Object?> column, int capacity) =>
+  factory ColumnBuilder.of(Column<Object?> column, int capacity) =>
       switch (column.kind) {
         ColumnKind.ints => _IntBuilder(column, capacity),
         ColumnKind.longs => _LongBuilder(column, capacity),
@@ -367,7 +254,7 @@ sealed class _ColumnBuilder {
       value, column.name, 'Does not fit column $column; $hint');
 }
 
-class _IntBuilder extends _ColumnBuilder {
+class _IntBuilder extends ColumnBuilder {
   Int32List _data;
 
   _IntBuilder(super.column, super.capacity) : _data = Int32List(capacity);
@@ -393,7 +280,7 @@ class _IntBuilder extends _ColumnBuilder {
   }
 }
 
-class _LongBuilder extends _ColumnBuilder {
+class _LongBuilder extends ColumnBuilder {
   Int64List _data;
 
   _LongBuilder(super.column, super.capacity) : _data = Int64List(capacity);
@@ -413,7 +300,7 @@ class _LongBuilder extends _ColumnBuilder {
   }
 }
 
-final class _FloatBuilder extends _ColumnBuilder {
+final class _FloatBuilder extends ColumnBuilder {
   Float32List _data;
 
   _FloatBuilder(super.column, super.capacity) : _data = Float32List(capacity);
@@ -433,7 +320,7 @@ final class _FloatBuilder extends _ColumnBuilder {
   }
 }
 
-final class _DoubleBuilder extends _ColumnBuilder {
+final class _DoubleBuilder extends ColumnBuilder {
   Float64List _data;
 
   _DoubleBuilder(super.column, super.capacity) : _data = Float64List(capacity);
@@ -453,7 +340,7 @@ final class _DoubleBuilder extends _ColumnBuilder {
   }
 }
 
-final class _StringBuilder extends _ColumnBuilder {
+final class _StringBuilder extends ColumnBuilder {
   final List<String> _data;
 
   _StringBuilder(super.column, super.capacity)
@@ -470,7 +357,7 @@ final class _StringBuilder extends _ColumnBuilder {
       StringSeries(column.name, _data.sublist(0, length), nulls: nulls);
 }
 
-final class _BytesBuilder extends _ColumnBuilder {
+final class _BytesBuilder extends ColumnBuilder {
   static final _empty = Uint8List(0);
   final List<Uint8List> _data;
 
@@ -490,7 +377,7 @@ final class _BytesBuilder extends _ColumnBuilder {
       BytesSeries(column.name, _data.sublist(0, length), nulls: nulls);
 }
 
-final class _BoolBuilder extends _ColumnBuilder {
+final class _BoolBuilder extends ColumnBuilder {
   Bitset _data;
 
   _BoolBuilder(super.column, super.capacity) : _data = Bitset(capacity);
@@ -521,7 +408,7 @@ final class _DateTimeBuilder extends _LongBuilder {
 
   @override
   Series<Object?> _build(Bitset? nulls) =>
-      _retag(column.kind, super._build(nulls));
+      retag(column.kind, super._build(nulls));
 }
 
 final class _DateBuilder extends _IntBuilder {
@@ -539,7 +426,7 @@ final class _DateBuilder extends _IntBuilder {
 
   @override
   Series<Object?> _build(Bitset? nulls) =>
-      _retag(column.kind, super._build(nulls));
+      retag(column.kind, super._build(nulls));
 }
 
 final class _DurationBuilder extends _LongBuilder {
@@ -551,11 +438,11 @@ final class _DurationBuilder extends _LongBuilder {
 
   @override
   Series<Object?> _build(Bitset? nulls) =>
-      _retag(column.kind, super._build(nulls));
+      retag(column.kind, super._build(nulls));
 }
 
 /// How values of [kind] are physically stored.
-ColumnKind _storageKind(ColumnKind kind) => switch (kind) {
+ColumnKind storageKind(ColumnKind kind) => switch (kind) {
       ColumnKind.dates => ColumnKind.ints,
       ColumnKind.dateTimes || ColumnKind.durations => ColumnKind.longs,
       _ => kind,
@@ -563,7 +450,7 @@ ColumnKind _storageKind(ColumnKind kind) => switch (kind) {
 
 /// [series], in its stored form, typed as values of [kind]; shares the
 /// stored values.
-Series<Object?> _retag(ColumnKind kind, Series<Object?> series) =>
+Series<Object?> retag(ColumnKind kind, Series<Object?> series) =>
     switch ((kind, series)) {
       (ColumnKind.dateTimes, LongSeries(:final tensor))
           when series is! DateTimeSeries =>
@@ -580,7 +467,7 @@ Series<Object?> _retag(ColumnKind kind, Series<Object?> series) =>
     };
 
 /// [series] with temporal values seen as their stored ints.
-Series<Object?> _untag(Series<Object?> series) => switch (series) {
+Series<Object?> untag(Series<Object?> series) => switch (series) {
       DateTimeSeries(:final tensor) ||
       DurationSeries(:final tensor) =>
         LongSeries(series.name, tensor, nulls: series.nulls),

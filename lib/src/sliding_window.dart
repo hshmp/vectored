@@ -1,6 +1,6 @@
 import 'dart:collection';
 
-import 'data_frame.dart';
+import 'monoid.dart';
 
 /// A monoid over the most recent values of a stream: add values at the
 /// newest end, remove them from the oldest, and read the result at any

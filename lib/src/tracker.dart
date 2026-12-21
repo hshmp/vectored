@@ -1,23 +1,35 @@
-part of 'data_frame.dart';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'running_median.dart';
+import 'series.dart';
+import 'simd_ops.dart';
+import 'accurate_sum.dart';
+import 'group_by.dart';
+import 'expr.dart';
+import 'median.dart';
+import 'monoid.dart';
+import 'range_totals.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 /// The monoids tracked on one column or expression.
 ///
 /// Tracking is lazy: a tracker starts cold and costs nothing until its
 /// result is first read, which counts the live rows once. From then on it
 /// is warm, and every edit keeps it current.
-final class _ColumnTracking {
+final class ColumnTracking {
   // monoids, and medians, which follow edits in their own way
-  final Map<Aggregation<Object?, Object?>, _Tracker> _byMonoid;
+  final Map<Aggregation<Object?, Object?>, Tracker> byMonoid;
 
-  _ColumnTracking() : _byMonoid = {};
+  ColumnTracking() : byMonoid = {};
 
-  _ColumnTracking._(this._byMonoid);
+  ColumnTracking._(this.byMonoid);
 
   /// Count, sum, min and max: the totals every numeric column keeps,
   /// with the sum whole or decimal like the column.
   static List<Monoid<Object?, Object?, Object?>> numericDefaults(
           ColumnKind kind) =>
-      _sumsWhole(kind) ? _wholeDefaults : _decimalDefaults;
+      sumsWhole(kind) ? _wholeDefaults : _decimalDefaults;
 
   static final List<Monoid<Object?, Object?, Object?>> _wholeDefaults = [
     Monoids.count,
@@ -34,80 +46,80 @@ final class _ColumnTracking {
   ];
 
   /// Whether any monoid is tracked.
-  bool get isEmpty => _byMonoid.isEmpty;
+  bool get isEmpty => byMonoid.isEmpty;
 
   /// Whether every default total of a column of [kind] is tracked.
   bool hasDefaults(ColumnKind kind) =>
-      numericDefaults(kind).every(_byMonoid.containsKey);
+      numericDefaults(kind).every(byMonoid.containsKey);
 
-  _Tracker? operator [](Aggregation<Object?, Object?> monoid) =>
-      _byMonoid[monoid];
+  Tracker? operator [](Aggregation<Object?, Object?> monoid) =>
+      byMonoid[monoid];
 
   bool contains(Aggregation<Object?, Object?> monoid) =>
-      _byMonoid.containsKey(monoid);
+      byMonoid.containsKey(monoid);
 
   /// Each tracker once; min and max share one.
-  Iterable<_Tracker> get _trackers => _byMonoid.values.toSet();
+  Iterable<Tracker> get trackers => byMonoid.values.toSet();
 
   /// Whether any tracker is warm, so edits have work to do.
-  bool get anyWarm => _byMonoid.values.any((tracker) => tracker.warm);
+  bool get anyWarm => byMonoid.values.any((tracker) => tracker.warm);
 
   /// Starts tracking [monoid] on a column of [kind]. Nothing is counted
   /// until the result is first read.
   void add(Aggregation<Object?, Object?> monoid, ColumnKind kind,
       DataFrame frame, Expr<Object?> source) {
-    if (_byMonoid.containsKey(monoid)) return;
-    _byMonoid[monoid] = _trackerFor(monoid, kind);
+    if (byMonoid.containsKey(monoid)) return;
+    byMonoid[monoid] = _trackerFor(monoid, kind);
   }
 
-  void remove(Aggregation<Object?, Object?> monoid) => _byMonoid.remove(monoid);
+  void remove(Aggregation<Object?, Object?> monoid) => byMonoid.remove(monoid);
 
-  _Tracker _trackerFor(Aggregation<Object?, Object?> monoid, ColumnKind kind) {
-    if (monoid is _MedianAggregation) {
-      return _MedianTracker(whole: _isWhole(kind));
+  Tracker _trackerFor(Aggregation<Object?, Object?> monoid, ColumnKind kind) {
+    if (monoid is MedianAggregation) {
+      return MedianTracker(whole: isWhole(kind));
     }
     monoid as Monoid<Object?, Object?, Object?>;
-    if (monoid is _Builtin) {
-      final kernel = (monoid as _Builtin).kernel;
-      if ((kernel == _Kernel.min || kernel == _Kernel.max) && kind.isNumeric) {
+    if (monoid is Builtin) {
+      final kernel = (monoid as Builtin).kernel;
+      if ((kernel == Kernel.min || kernel == Kernel.max) && kind.isNumeric) {
         // min and max share one extreme tracker
-        return _sharedExtreme(monoid) ?? _ExtremeTracker();
+        return _sharedExtreme(monoid) ?? ExtremeTracker();
       }
     }
     if (monoid is CommGroup<Object?, Object?, Object?>) {
-      return _GroupTracker(monoid);
+      return GroupTracker(monoid);
     }
     return _ChunkTracker(monoid);
   }
 
-  _Tracker? _sharedExtreme(Monoid<Object?, Object?, Object?> monoid) {
-    for (final tracker in _byMonoid.values) {
-      if (tracker is _ExtremeTracker) return tracker;
+  Tracker? _sharedExtreme(Monoid<Object?, Object?, Object?> monoid) {
+    for (final tracker in byMonoid.values) {
+      if (tracker is ExtremeTracker) return tracker;
     }
     return null;
   }
 
   /// Folds a new chunk into every warm tracker.
-  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
-    for (final tracker in _trackers) {
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+    for (final tracker in trackers) {
       if (tracker.warm) tracker.addChunk(chunk, source, deleted);
     }
   }
 
   /// Removes [value], whose row in [chunk] was just deleted.
-  void removeValue(Object value, _FrameSegment chunk, DataFrame frame,
-      Expr<Object?> source) {
-    for (final tracker in _trackers) {
+  void removeValue(
+      Object value, FrameSegment chunk, DataFrame frame, Expr<Object?> source) {
+    for (final tracker in trackers) {
       if (tracker.warm) tracker.remove(value, chunk, frame, source);
     }
   }
 
   /// Swaps [old] for [value] in every warm tracker, after the edit of one
   /// row of [chunk]; either may be `null`.
-  void replaceValue(Object? old, Object? value, _FrameSegment chunk,
+  void replaceValue(Object? old, Object? value, FrameSegment chunk,
       DataFrame frame, Expr<Object?> source) {
     if (old == value) return;
-    for (final tracker in _trackers) {
+    for (final tracker in trackers) {
       if (tracker.warm) tracker.replace(old, value, chunk, frame, source);
     }
   }
@@ -115,32 +127,32 @@ final class _ColumnTracking {
   /// Marks per-chunk partial results as needing a rebuild, after the
   /// frame's chunks were reorganised.
   void chunksChanged() {
-    for (final tracker in _trackers) {
+    for (final tracker in trackers) {
       if (tracker is _ChunkTracker) tracker.stale = true;
-      if (tracker is _ExtremeTracker) tracker.chunksChanged();
+      if (tracker is ExtremeTracker) tracker.chunksChanged();
     }
   }
 
   /// The same monoids, with empty trackers.
-  _ColumnTracking fresh() => _remap((tracker) => tracker.fresh());
+  ColumnTracking fresh() => _remap((tracker) => tracker.fresh());
 
   /// The same monoids and results, for a frame holding the same rows.
-  _ColumnTracking copy() => _remap((tracker) => tracker.copy());
+  ColumnTracking copy() => _remap((tracker) => tracker.copy());
 
-  _ColumnTracking _remap(_Tracker Function(_Tracker) map) {
-    final mapped = <_Tracker, _Tracker>{};
-    return _ColumnTracking._({
-      for (final MapEntry(:key, :value) in _byMonoid.entries)
+  ColumnTracking _remap(Tracker Function(Tracker) map) {
+    final mapped = <Tracker, Tracker>{};
+    return ColumnTracking._({
+      for (final MapEntry(:key, :value) in byMonoid.entries)
         key: mapped.putIfAbsent(value, () => map(value)),
     });
   }
 
   /// The monoids tracked by both, with results joined left then right.
-  _ColumnTracking merge(_ColumnTracking right) {
-    final merged = <_Tracker, _Tracker>{};
-    return _ColumnTracking._({
-      for (final MapEntry(:key, :value) in _byMonoid.entries)
-        if (right._byMonoid[key] case final other?)
+  ColumnTracking merge(ColumnTracking right) {
+    final merged = <Tracker, Tracker>{};
+    return ColumnTracking._({
+      for (final MapEntry(:key, :value) in byMonoid.entries)
+        if (right.byMonoid[key] case final other?)
           key: merged.putIfAbsent(
               value,
               () => value.warm && other.warm
@@ -151,7 +163,7 @@ final class _ColumnTracking {
 }
 
 /// Keeps one monoid's result current for one column.
-sealed class _Tracker {
+sealed class Tracker {
   /// Set when the result can no longer be trusted, such as an infinite
   /// value in a running decimal sum; the frame then scans instead.
   bool broken = false;
@@ -163,21 +175,21 @@ sealed class _Tracker {
   /// Counts [frame]'s live rows once, so the result can be read.
   void warmUp(DataFrame frame, Expr<Object?> source) {
     warm = true;
-    for (final chunk in frame._chunks) {
-      addChunk(chunk, source, frame._deleted[chunk.id]);
+    for (final chunk in frame.chunks) {
+      addChunk(chunk, source, frame.deleted[chunk.id]);
     }
   }
 
   /// Folds the live rows of a new [chunk] into the result.
-  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted);
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted);
 
   /// Removes [value], whose row in [chunk] is already marked deleted.
   void remove(
-      Object value, _FrameSegment chunk, DataFrame frame, Expr<Object?> source);
+      Object value, FrameSegment chunk, DataFrame frame, Expr<Object?> source);
 
   /// Swaps [old] for [value] after an edit of one row of [chunk], whose
   /// data already holds [value]; either may be `null`.
-  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+  void replace(Object? old, Object? value, FrameSegment chunk, DataFrame frame,
       Expr<Object?> source);
 
   /// The current answer for [monoid].
@@ -185,28 +197,28 @@ sealed class _Tracker {
       Expr<Object?> source);
 
   /// The same result, for a frame holding the same rows.
-  _Tracker copy();
+  Tracker copy();
 
   /// An empty tracker for the same monoid.
-  _Tracker fresh();
+  Tracker fresh();
 
   /// The result of this frame's rows followed by [other]'s.
-  _Tracker merge(_Tracker other);
+  Tracker merge(Tracker other);
 }
 
 /// Folds the live, non-null values of [series] with [monoid], in row order.
 ///
 /// Built-in count and sum use typed fast paths.
-Object? _foldSeries(Monoid<Object?, Object?, Object?> monoid,
+Object? foldSeries(Monoid<Object?, Object?, Object?> monoid,
     Series<Object?> series, Bitset? deleted) {
-  if (monoid is _Builtin && deleted == null) {
-    switch ((monoid as _Builtin).kernel) {
-      case _Kernel.count:
+  if (monoid is Builtin && deleted == null) {
+    switch ((monoid as Builtin).kernel) {
+      case Kernel.count:
         return series.length - series.nullCount;
       // nulls hold a zero placeholder, so typed sums skip nothing
-      case _Kernel.sum when series is IntSeries || series is LongSeries:
-        return DataFrame._typedSum(series);
-      case _Kernel.sum:
+      case Kernel.sum when series is IntSeries || series is LongSeries:
+        return DataFrame.typedSum(series);
+      case Kernel.sum:
         switch (series) {
           case FloatSeries(:final tensor):
             final (sum, error) = SimdOps.sumFloatWithError(
@@ -222,19 +234,19 @@ Object? _foldSeries(Monoid<Object?, Object?, Object?> monoid,
     }
   }
   // chunks with deleted rows: typed loops that skip them
-  if (monoid is _Builtin &&
-      (monoid as _Builtin).kernel == _Kernel.sum &&
+  if (monoid is Builtin &&
+      (monoid as Builtin).kernel == Kernel.sum &&
       deleted != null) {
     final last = series.length - 1;
     switch (series) {
       case IntSeries(:final tensor):
-        return _sumWhole(tensor.buffer, tensor.offset, deleted, 0, last);
+        return sumWhole(tensor.buffer, tensor.offset, deleted, 0, last);
       case LongSeries(:final tensor):
-        return _sumWhole(tensor.buffer, tensor.offset, deleted, 0, last);
+        return sumWhole(tensor.buffer, tensor.offset, deleted, 0, last);
       case FloatSeries(:final tensor):
-        return _sumDecimal(tensor.buffer, tensor.offset, deleted, 0, last);
+        return sumDecimal(tensor.buffer, tensor.offset, deleted, 0, last);
       case DoubleSeries(:final tensor):
-        return _sumDecimal(tensor.buffer, tensor.offset, deleted, 0, last);
+        return sumDecimal(tensor.buffer, tensor.offset, deleted, 0, last);
       default:
     }
   }
@@ -250,42 +262,42 @@ Object? _foldSeries(Monoid<Object?, Object?, Object?> monoid,
 
 /// Whether [state] from a built-in monoid on decimals has overflowed into
 /// infinity or NaN, where undoing a value no longer works.
-bool _unsafeState(Object? state) =>
+bool unsafeState(Object? state) =>
     state is double && !state.isFinite ||
     state is DecimalTotal && !state.sum.isFinite ||
     state is (num, int) && state.$1 is double && !(state.$1 as double).isFinite;
 
 /// A [CommGroup]: deletes apply the inverse in constant time.
-final class _GroupTracker extends _Tracker {
+final class GroupTracker extends Tracker {
   final CommGroup<Object?, Object?, Object?> monoid;
   Object? state;
 
-  _GroupTracker(this.monoid) : state = monoid.identity;
+  GroupTracker(this.monoid) : state = monoid.identity;
 
   @override
-  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (broken) return;
-    final part = _foldSeries(monoid, source._series(chunk), deleted);
+    final part = foldSeries(monoid, source.series(chunk), deleted);
     state = monoid.combine(state, part);
-    if (monoid is _Builtin && _unsafeState(state)) broken = true;
+    if (monoid is Builtin && unsafeState(state)) broken = true;
   }
 
   @override
-  void remove(Object value, _FrameSegment chunk, DataFrame frame,
-      Expr<Object?> source) {
+  void remove(
+      Object value, FrameSegment chunk, DataFrame frame, Expr<Object?> source) {
     if (broken) return;
     state = monoid.combine(state, monoid.inverse(monoid.lift(value)));
   }
 
   @override
-  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+  void replace(Object? old, Object? value, FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
     if (broken) return;
     if (old != null) {
       state = monoid.combine(state, monoid.inverse(monoid.lift(old)));
     }
     if (value != null) state = monoid.combine(state, monoid.lift(value));
-    if (monoid is _Builtin && _unsafeState(state)) broken = true;
+    if (monoid is Builtin && unsafeState(state)) broken = true;
   }
 
   @override
@@ -294,18 +306,18 @@ final class _GroupTracker extends _Tracker {
       this.monoid.result(state);
 
   @override
-  _Tracker copy() => _GroupTracker(monoid)
+  Tracker copy() => GroupTracker(monoid)
     ..state = state
     ..broken = broken
     ..warm = warm;
 
   @override
-  _Tracker fresh() => _GroupTracker(monoid);
+  Tracker fresh() => GroupTracker(monoid);
 
   @override
-  _Tracker merge(_Tracker other) {
-    final right = other as _GroupTracker;
-    return _GroupTracker(monoid)
+  Tracker merge(Tracker other) {
+    final right = other as GroupTracker;
+    return GroupTracker(monoid)
       ..state = monoid.combine(state, right.state)
       ..broken = broken || right.broken;
   }
@@ -318,7 +330,7 @@ final class _GroupTracker extends _Tracker {
 /// monoid, a delete of a value no partial picked does nothing at all, and
 /// one that a chunk picked refolds that chunk without rejoining the total
 /// unless the total picked it too.
-final class _ChunkTracker extends _Tracker {
+final class _ChunkTracker extends Tracker {
   final Monoid<Object?, Object?, Object?> monoid;
   final Map<int, Object?> _partials = {};
 
@@ -330,35 +342,35 @@ final class _ChunkTracker extends _Tracker {
   _ChunkTracker(this.monoid) : _total = monoid.identity;
 
   @override
-  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (stale) return;
-    final part = _foldSeries(monoid, source._series(chunk), deleted);
+    final part = foldSeries(monoid, source.series(chunk), deleted);
     _partials[chunk.id] = part;
     // chunks are only ever added at the end
     if (_totalValid) _total = monoid.combine(_total, part);
   }
 
   @override
-  void remove(Object value, _FrameSegment chunk, DataFrame frame,
-      Expr<Object?> source) {
+  void remove(
+      Object value, FrameSegment chunk, DataFrame frame, Expr<Object?> source) {
     if (stale) return;
     if (monoid is Selective<Object?, Object?, Object?>) {
       // a picked partial only changes when its picked value goes
       final state = monoid.lift(value);
       if (state != _partials[chunk.id]) return;
       if (_totalValid && state != _total) {
-        _partials[chunk.id] = _foldSeries(
-            monoid, source._series(chunk), frame._deleted[chunk.id]);
+        _partials[chunk.id] =
+            foldSeries(monoid, source.series(chunk), frame.deleted[chunk.id]);
         return;
       }
     }
     _partials[chunk.id] =
-        _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
+        foldSeries(monoid, source.series(chunk), frame.deleted[chunk.id]);
     _totalValid = false;
   }
 
   @override
-  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+  void replace(Object? old, Object? value, FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
     if (stale) return;
     final monoid = this.monoid;
@@ -376,7 +388,7 @@ final class _ChunkTracker extends _Tracker {
         return;
       }
       _partials[chunk.id] =
-          _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
+          foldSeries(monoid, source.series(chunk), frame.deleted[chunk.id]);
       if (_totalValid && removed != _total && value != null) {
         _total = monoid.combine(_total, monoid.lift(value));
       } else {
@@ -385,25 +397,25 @@ final class _ChunkTracker extends _Tracker {
       return;
     }
     _partials[chunk.id] =
-        _foldSeries(monoid, source._series(chunk), frame._deleted[chunk.id]);
+        foldSeries(monoid, source.series(chunk), frame.deleted[chunk.id]);
     _totalValid = false;
   }
 
   @override
   Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
       Expr<Object?> source) {
-    if (stale || _partials.length != frame._chunks.length) {
+    if (stale || _partials.length != frame.chunks.length) {
       _partials.clear();
-      for (final chunk in frame._chunks) {
-        _partials[chunk.id] = _foldSeries(
-            this.monoid, source._series(chunk), frame._deleted[chunk.id]);
+      for (final chunk in frame.chunks) {
+        _partials[chunk.id] = foldSeries(
+            this.monoid, source.series(chunk), frame.deleted[chunk.id]);
       }
       stale = false;
       _totalValid = false;
     }
     if (!_totalValid) {
       var total = this.monoid.identity;
-      for (final chunk in frame._chunks) {
+      for (final chunk in frame.chunks) {
         total = this.monoid.combine(total, _partials[chunk.id]);
       }
       _total = total;
@@ -413,15 +425,15 @@ final class _ChunkTracker extends _Tracker {
   }
 
   @override
-  _Tracker copy() => _ChunkTracker(monoid)
+  Tracker copy() => _ChunkTracker(monoid)
     ..stale = true
     ..warm = warm;
 
   @override
-  _Tracker fresh() => _ChunkTracker(monoid);
+  Tracker fresh() => _ChunkTracker(monoid);
 
   @override
-  _Tracker merge(_Tracker other) => _ChunkTracker(monoid)..stale = true;
+  Tracker merge(Tracker other) => _ChunkTracker(monoid)..stale = true;
 }
 
 /// Built-in min and max of a numeric column, from one range per chunk.
@@ -431,24 +443,24 @@ final class _ChunkTracker extends _Tracker {
 /// and max are [Selective], so a delete only does work when it removes a
 /// chunk's own min or max: that chunk alone is rescanned, and the overall
 /// answer is rejoined from the chunk ranges, once, on the next read.
-final class _ExtremeTracker extends _Tracker {
+final class ExtremeTracker extends Tracker {
   // chunk id -> (min, max) of its live values; absent for chunks with none.
   // null until needed, or after chunks were reorganised.
-  Map<int, (num, num)>? _ranges = {};
+  Map<int, (num, num)>? ranges = {};
 
   // the overall answer, while [_valid]
-  num? _minimum;
-  num? _maximum;
+  num? minimum;
+  num? maximum;
   bool _valid = true;
 
   @override
-  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     if (broken) return;
-    final series = source._series(chunk);
+    final series = source.series(chunk);
     if (series is FloatSeries || series is DoubleSeries) {
       // NaN orders differently in typed loops and in compareTo; scan instead
-      final skip = _rowsLeftOut(series, deleted);
-      final data = _decimalValues(series);
+      final skip = rowsLeftOut(series, deleted);
+      final data = decimalValues(series);
       for (var row = 0; row < data.length; row++) {
         if (skip != null && skip[row]) continue;
         if (!data[row].isFinite) {
@@ -457,42 +469,42 @@ final class _ExtremeTracker extends _Tracker {
         }
       }
     }
-    final (low, high) = _typedExtremes(series, deleted);
+    final (low, high) = typedExtremes(series, deleted);
     if (low == null) return;
-    _ranges?[chunk.id] = (low, high!);
+    ranges?[chunk.id] = (low, high!);
     if (!_valid) return;
-    if (_minimum == null || low < _minimum!) _minimum = low;
-    if (_maximum == null || high! > _maximum!) _maximum = high;
+    if (minimum == null || low < minimum!) minimum = low;
+    if (maximum == null || high! > maximum!) maximum = high;
   }
 
   @override
-  void remove(Object value, _FrameSegment chunk, DataFrame frame,
-      Expr<Object?> source) {
+  void remove(
+      Object value, FrameSegment chunk, DataFrame frame, Expr<Object?> source) {
     if (broken) return;
     final number = value as num;
-    final ranges = _ranges;
+    final ranges = this.ranges;
     if (ranges != null) {
       final range = ranges[chunk.id];
       if (range == null) {
         // ranges no longer match the chunks; rebuild them when read
-        _ranges = null;
+        this.ranges = null;
         _valid = false;
         return;
       }
       if (number != range.$1 && number != range.$2) return;
       final (low, high) =
-          _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
+          typedExtremes(source.series(chunk), frame.deleted[chunk.id]);
       if (low == null) {
         ranges.remove(chunk.id);
       } else {
         ranges[chunk.id] = (low, high!);
       }
     }
-    if (number == _minimum || number == _maximum) _valid = false;
+    if (number == minimum || number == maximum) _valid = false;
   }
 
   @override
-  void replace(Object? old, Object? value, _FrameSegment chunk, DataFrame frame,
+  void replace(Object? old, Object? value, FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
     if (broken) return;
     final removed = old as num?;
@@ -501,11 +513,11 @@ final class _ExtremeTracker extends _Tracker {
       broken = true;
       return;
     }
-    final ranges = _ranges;
+    final ranges = this.ranges;
     if (ranges != null) {
       final range = ranges[chunk.id];
       if (removed != null && range == null) {
-        _ranges = null;
+        this.ranges = null;
         _valid = false;
         return;
       }
@@ -514,7 +526,7 @@ final class _ExtremeTracker extends _Tracker {
           (removed == range.$1 || removed == range.$2)) {
         // the chunk's own min or max went: rescan it, new value included
         final (low, high) =
-            _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
+            typedExtremes(source.series(chunk), frame.deleted[chunk.id]);
         if (low == null) {
           ranges.remove(chunk.id);
         } else {
@@ -530,29 +542,29 @@ final class _ExtremeTracker extends _Tracker {
       }
     }
     if (!_valid) return;
-    if (removed != null && (removed == _minimum || removed == _maximum)) {
+    if (removed != null && (removed == minimum || removed == maximum)) {
       _valid = false;
       return;
     }
     if (added == null) return;
-    if (_minimum == null || added < _minimum!) _minimum = added;
-    if (_maximum == null || added > _maximum!) _maximum = added;
+    if (minimum == null || added < minimum!) minimum = added;
+    if (maximum == null || added > maximum!) maximum = added;
   }
 
   /// Marks the chunk ranges for a rebuild, after the frame's chunks were
   /// reorganised; the overall answer stays known.
-  void chunksChanged() => _ranges = null;
+  void chunksChanged() => ranges = null;
 
   @override
   Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
       Expr<Object?> source) {
     if (!_valid) {
-      var ranges = _ranges;
+      var ranges = this.ranges;
       if (ranges == null) {
-        ranges = _ranges = {};
-        for (final chunk in frame._chunks) {
+        ranges = this.ranges = {};
+        for (final chunk in frame.chunks) {
           final (low, high) =
-              _typedExtremes(source._series(chunk), frame._deleted[chunk.id]);
+              typedExtremes(source.series(chunk), frame.deleted[chunk.id]);
           if (low != null) ranges[chunk.id] = (low, high!);
         }
       }
@@ -562,36 +574,36 @@ final class _ExtremeTracker extends _Tracker {
         if (low == null || chunkLow < low) low = chunkLow;
         if (high == null || chunkHigh > high) high = chunkHigh;
       }
-      _minimum = low;
-      _maximum = high;
+      minimum = low;
+      maximum = high;
       _valid = true;
     }
-    return (monoid as _Builtin).kernel == _Kernel.min ? _minimum : _maximum;
+    return (monoid as Builtin).kernel == Kernel.min ? minimum : maximum;
   }
 
   @override
-  _Tracker copy() => _ExtremeTracker()
+  Tracker copy() => ExtremeTracker()
     // a copy's chunks may differ; its ranges are rebuilt when needed
-    .._ranges = null
-    .._minimum = _minimum
-    .._maximum = _maximum
+    ..ranges = null
+    ..minimum = minimum
+    ..maximum = maximum
     .._valid = _valid
     ..broken = broken
     ..warm = warm;
 
   @override
-  _Tracker fresh() => _ExtremeTracker();
+  Tracker fresh() => ExtremeTracker();
 
   @override
-  _Tracker merge(_Tracker other) {
-    final right = other as _ExtremeTracker;
-    final merged = _ExtremeTracker()
-      .._ranges = null
+  Tracker merge(Tracker other) {
+    final right = other as ExtremeTracker;
+    final merged = ExtremeTracker()
+      ..ranges = null
       ..broken = broken || right.broken
       .._valid = _valid && right._valid;
     if (merged._valid) {
-      merged._minimum = _pick(_minimum, right._minimum, (a, b) => a < b);
-      merged._maximum = _pick(_maximum, right._maximum, (a, b) => a > b);
+      merged.minimum = _pick(minimum, right.minimum, (a, b) => a < b);
+      merged.maximum = _pick(maximum, right.maximum, (a, b) => a > b);
     }
     return merged;
   }
@@ -601,7 +613,7 @@ final class _ExtremeTracker extends _Tracker {
 }
 
 /// The rows of [series] to leave out: missing ones, and [deleted] ones.
-Bitset? _rowsLeftOut(Series<Object?> series, Bitset? deleted) {
+Bitset? rowsLeftOut(Series<Object?> series, Bitset? deleted) {
   final nulls = series.nulls;
   return nulls == null
       ? deleted
@@ -610,7 +622,7 @@ Bitset? _rowsLeftOut(Series<Object?> series, Bitset? deleted) {
 
 /// The smallest and largest live, non-null values of a numeric [series],
 /// or `(null, null)` when it has none.
-(num?, num?) _typedExtremes(Series<Object?> series, Bitset? deleted) {
+(num?, num?) typedExtremes(Series<Object?> series, Bitset? deleted) {
   final nulls = series.nulls;
   final skip =
       nulls == null ? deleted : (deleted == null ? nulls : (nulls | deleted));
@@ -707,4 +719,71 @@ Bitset? _rowsLeftOut(Series<Object?> series, Bitset? deleted) {
     }
   }
   return found ? (low, high) : (null, null);
+}
+
+/// A tracked median: every live value in two heaps, so adding, deleting
+/// and editing a row cost about `log n`, and reading costs nothing.
+final class MedianTracker extends Tracker {
+  final bool whole;
+  MedianKeys _keys = MedianKeys();
+
+  MedianTracker({required this.whole});
+
+  @override
+  void warmUp(DataFrame frame, Expr<Object?> source) {
+    warm = true;
+    var keys = Int64List(0);
+    var count = 0;
+    for (final chunk in frame.chunks) {
+      (keys, count) = medianKeys(
+          source.series(chunk), frame.deleted[chunk.id], keys, count);
+    }
+    // built from sorted keys at once, not one push at a time
+    _keys = MedianKeys.of(keys, count);
+  }
+
+  @override
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+    final (keys, count) =
+        medianKeys(source.series(chunk), deleted, Int64List(0), 0);
+    for (var i = 0; i < count; i++) {
+      _keys.add(keys[i]);
+    }
+  }
+
+  @override
+  void remove(Object value, FrameSegment chunk, DataFrame frame,
+          Expr<Object?> source) =>
+      _keys.remove(medianKey(value, whole));
+
+  @override
+  void replace(Object? old, Object? value, FrameSegment chunk, DataFrame frame,
+      Expr<Object?> source) {
+    if (old != null) _keys.remove(medianKey(old, whole));
+    if (value != null) _keys.add(medianKey(value, whole));
+  }
+
+  @override
+  Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
+          Expr<Object?> source) =>
+      _keys.median(whole: whole);
+
+  @override
+  Tracker copy() => MedianTracker(whole: whole)
+    .._keys = _keys.copy()
+    ..warm = warm;
+
+  @override
+  Tracker fresh() => MedianTracker(whole: whole);
+
+  @override
+  Tracker merge(Tracker other) {
+    final left = _keys.liveKeys();
+    final right = (other as MedianTracker)._keys.liveKeys();
+    final both = Int64List(left.length + right.length)
+      ..setRange(0, left.length, left)
+      ..setRange(left.length, left.length + right.length, right);
+    return MedianTracker(whole: whole)
+      .._keys = MedianKeys.of(both, both.length);
+  }
 }

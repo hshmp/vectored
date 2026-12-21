@@ -1,4 +1,19 @@
-part of 'data_frame.dart';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'double_tensor.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
+import 'series.dart';
+import 'condition.dart';
+import 'group_by.dart';
+import 'derived.dart';
+import 'median.dart';
+import 'monoid.dart';
+import 'schema.dart';
+import 'sort.dart';
+import 'time.dart';
+import 'data_frame.dart';
 
 /// Something [DataFrame.track] can keep current: an [Agg], or an [Expr]
 /// whose default totals are kept.
@@ -32,28 +47,28 @@ sealed class Expr<T> implements Trackable {
 
   /// How the values are stored when computed: a column's own kind, or
   /// [ColumnKind.longs] and [ColumnKind.doubles] for arithmetic.
-  ColumnKind get _kind;
+  ColumnKind get resultKind;
 
   /// Whether a row can lack a value.
-  bool get _nullable;
+  bool get resultNullable;
 
   /// The columns this expression reads.
-  Iterable<Column<Object?>> get _columns;
+  Iterable<Column<Object?>> get columns;
 
   /// Throws when [schema] lacks a column this expression reads.
-  void _validate(Schema schema) {
-    for (final column in _columns) {
-      schema._indexOf(column);
+  void validate(Schema schema) {
+    for (final column in this.columns) {
+      schema.indexOf(column);
     }
   }
 
   /// The values for every stored row of [chunk], deleted rows included.
-  Series<Object?> _series(_FrameSegment chunk);
+  Series<Object?> series(FrameSegment chunk);
 
   /// The value for one stored row of [chunk].
-  Object? _valueAt(_FrameSegment chunk, int row);
+  Object? valueAt(FrameSegment chunk, int row);
 
-  bool _uses(String column) => _columns.any((c) => c.name == column);
+  bool uses(String column) => this.columns.any((c) => c.name == column);
 
   /// A typed handle for this expression's values once stored, such as a
   /// group key in a grouped frame; a column is its own handle.
@@ -62,16 +77,16 @@ sealed class Expr<T> implements Trackable {
   /// final byDay = frame.groupBy([at.date]).agg([Agg.count()]);
   /// byDay.get(at.date.column, 0); // the first day
   /// ```
-  Column<T> get column => Column<T>._(name, _kind, _nullable);
+  Column<T> get column => Column<T>.internal(name, resultKind, resultNullable);
 
   /// Sorts by this, smallest first, nulls last.
-  SortKey get asc => SortKey._(this, false, false);
+  SortKey get asc => SortKey.internal(this, false, false);
 
   /// Sorts by this, largest first, nulls last.
-  SortKey get desc => SortKey._(this, true, false);
+  SortKey get desc => SortKey.internal(this, true, false);
 }
 
-enum _Op {
+enum Op {
   add('+'),
   subtract('-'),
   multiply('*'),
@@ -85,63 +100,63 @@ enum _Op {
 
   final String symbol;
 
-  const _Op(this.symbol);
+  const Op(this.symbol);
 
   bool get isUnary =>
-      this == _Op.negate || this == _Op.abs || this == _Op.toDouble;
+      this == Op.negate || this == Op.abs || this == Op.toDouble;
 }
 
 /// Arithmetic over one or two operands; [right] is an [Expr], a number, or
 /// `null` for a unary operation.
-final class _Arithmetic<T> extends Expr<T> {
-  final _Op op;
+final class Arithmetic<T> extends Expr<T> {
+  final Op op;
   final Expr<Object?> left;
   final Object? right;
 
   // whole-number arithmetic stored as longs; decimals otherwise
   final bool _whole;
 
-  _Arithmetic(this.op, this.left, [this.right])
+  Arithmetic(this.op, this.left, [this.right])
       : _whole = _isWhole(op, left, right);
 
-  static bool _isWhole(_Op op, Expr<Object?> left, Object? right) {
-    if (op == _Op.divide || op == _Op.toDouble) return false;
-    if (!_wholeKind(left._kind)) return false;
+  static bool _isWhole(Op op, Expr<Object?> left, Object? right) {
+    if (op == Op.divide || op == Op.toDouble) return false;
+    if (!wholeKind(left.resultKind)) return false;
     return switch (right) {
       null => true,
-      final Expr<Object?> expr => _wholeKind(expr._kind),
+      final Expr<Object?> expr => wholeKind(expr.resultKind),
       final num number => number is int,
       _ => false,
     };
   }
 
-  static bool _wholeKind(ColumnKind kind) =>
+  static bool wholeKind(ColumnKind kind) =>
       kind == ColumnKind.ints || kind == ColumnKind.longs;
 
   @override
   String get name => left.name;
 
   @override
-  ColumnKind get _kind => _whole ? ColumnKind.longs : ColumnKind.doubles;
+  ColumnKind get resultKind => _whole ? ColumnKind.longs : ColumnKind.doubles;
 
   @override
-  bool get _nullable =>
-      left._nullable ||
-      (right is Expr<Object?> && (right as Expr<Object?>)._nullable) ||
-      (_whole && (op == _Op.floorDivide || op == _Op.modulo));
+  bool get resultNullable =>
+      left.resultNullable ||
+      (right is Expr<Object?> && (right as Expr<Object?>).resultNullable) ||
+      (_whole && (op == Op.floorDivide || op == Op.modulo));
 
   @override
-  Iterable<Column<Object?>> get _columns => [
-        ...left._columns,
-        if (right case final Expr<Object?> expr) ...expr._columns,
+  Iterable<Column<Object?>> get columns => [
+        ...left.columns,
+        if (right case final Expr<Object?> expr) ...expr.columns,
       ];
 
   @override
-  Object? _valueAt(_FrameSegment chunk, int row) {
-    final a = left._valueAt(chunk, row);
+  Object? valueAt(FrameSegment chunk, int row) {
+    final a = left.valueAt(chunk, row);
     if (a == null) return null;
     final operand = right;
-    final b = operand is Expr<Object?> ? operand._valueAt(chunk, row) : operand;
+    final b = operand is Expr<Object?> ? operand.valueAt(chunk, row) : operand;
     if (b == null && !op.isUnary) return null;
     return _whole
         ? _applyWhole(a as int, b as int?)
@@ -149,28 +164,28 @@ final class _Arithmetic<T> extends Expr<T> {
   }
 
   int? _applyWhole(int a, int? b) => switch (op) {
-        _Op.add => a + b!,
-        _Op.subtract => a - b!,
-        _Op.multiply => a * b!,
-        _Op.floorDivide => b == 0 ? null : a ~/ b!,
-        _Op.modulo => b == 0 ? null : a % b!,
-        _Op.power => _wholePower(a, b!),
-        _Op.negate => -a,
-        _Op.abs => a.abs(),
-        _Op.divide || _Op.toDouble => throw StateError('Not whole arithmetic'),
+        Op.add => a + b!,
+        Op.subtract => a - b!,
+        Op.multiply => a * b!,
+        Op.floorDivide => b == 0 ? null : a ~/ b!,
+        Op.modulo => b == 0 ? null : a % b!,
+        Op.power => _wholePower(a, b!),
+        Op.negate => -a,
+        Op.abs => a.abs(),
+        Op.divide || Op.toDouble => throw StateError('Not whole arithmetic'),
       };
 
   double _applyDecimal(double a, double? b) => switch (op) {
-        _Op.add => a + b!,
-        _Op.subtract => a - b!,
-        _Op.multiply => a * b!,
-        _Op.divide => a / b!,
-        _Op.floorDivide => (a / b!).floorToDouble(),
-        _Op.modulo => a % b!,
-        _Op.power => math.pow(a, b!).toDouble(),
-        _Op.negate => -a,
-        _Op.abs => a.abs(),
-        _Op.toDouble => a,
+        Op.add => a + b!,
+        Op.subtract => a - b!,
+        Op.multiply => a * b!,
+        Op.divide => a / b!,
+        Op.floorDivide => (a / b!).floorToDouble(),
+        Op.modulo => a % b!,
+        Op.power => math.pow(a, b!).toDouble(),
+        Op.negate => -a,
+        Op.abs => a.abs(),
+        Op.toDouble => a,
       };
 
   static int _wholePower(int base, int exponent) {
@@ -186,10 +201,10 @@ final class _Arithmetic<T> extends Expr<T> {
   }
 
   @override
-  Series<Object?> _series(_FrameSegment chunk) {
-    final a = left._series(chunk);
+  Series<Object?> series(FrameSegment chunk) {
+    final a = left.series(chunk);
     final operand = right;
-    final b = operand is Expr<Object?> ? operand._series(chunk) : null;
+    final b = operand is Expr<Object?> ? operand.series(chunk) : null;
     var nulls = a.nulls;
     if (b?.nulls case final more?) nulls = nulls == null ? more : nulls | more;
     return _zeroMissing(_whole
@@ -199,7 +214,7 @@ final class _Arithmetic<T> extends Expr<T> {
 
   Series<Object?> _wholeSeries(
       Series<Object?> a, Series<Object?>? b, Object? operand, Bitset? nulls) {
-    final x = _wholeValues(a);
+    final x = wholeValues(a);
     final length = x.length;
     final out = Int64List(length);
     if (op.isUnary) {
@@ -209,19 +224,19 @@ final class _Arithmetic<T> extends Expr<T> {
     } else if (b == null) {
       final y = operand as int;
       switch (op) {
-        case _Op.add:
+        case Op.add:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] + y;
           }
-        case _Op.subtract:
+        case Op.subtract:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] - y;
           }
-        case _Op.multiply:
+        case Op.multiply:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] * y;
           }
-        case _Op.floorDivide || _Op.modulo when y == 0:
+        case Op.floorDivide || Op.modulo when y == 0:
           nulls = Bitset.filled(length, true);
         default:
           for (var i = 0; i < length; i++) {
@@ -229,21 +244,21 @@ final class _Arithmetic<T> extends Expr<T> {
           }
       }
     } else {
-      final y = _wholeValues(b);
+      final y = wholeValues(b);
       switch (op) {
-        case _Op.add:
+        case Op.add:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] + y[i];
           }
-        case _Op.subtract:
+        case Op.subtract:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] - y[i];
           }
-        case _Op.multiply:
+        case Op.multiply:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] * y[i];
           }
-        case _Op.floorDivide || _Op.modulo:
+        case Op.floorDivide || Op.modulo:
           Bitset? zeros;
           for (var i = 0; i < length; i++) {
             final divisor = y[i];
@@ -251,7 +266,7 @@ final class _Arithmetic<T> extends Expr<T> {
               (zeros ??= Bitset(length)).set(i);
               continue;
             }
-            out[i] = op == _Op.floorDivide ? x[i] ~/ divisor : x[i] % divisor;
+            out[i] = op == Op.floorDivide ? x[i] ~/ divisor : x[i] % divisor;
           }
           if (zeros != null) nulls = nulls == null ? zeros : nulls | zeros;
         default:
@@ -265,7 +280,7 @@ final class _Arithmetic<T> extends Expr<T> {
 
   Series<Object?> _decimalSeries(
       Series<Object?> a, Series<Object?>? b, Object? operand, Bitset? nulls) {
-    final x = _decimalValues(a);
+    final x = decimalValues(a);
     final length = x.length;
     final out = Float64List(length);
     if (op.isUnary) {
@@ -275,19 +290,19 @@ final class _Arithmetic<T> extends Expr<T> {
     } else if (b == null) {
       final y = (operand as num).toDouble();
       switch (op) {
-        case _Op.add:
+        case Op.add:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] + y;
           }
-        case _Op.subtract:
+        case Op.subtract:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] - y;
           }
-        case _Op.multiply:
+        case Op.multiply:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] * y;
           }
-        case _Op.divide:
+        case Op.divide:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] / y;
           }
@@ -297,21 +312,21 @@ final class _Arithmetic<T> extends Expr<T> {
           }
       }
     } else {
-      final y = _decimalValues(b);
+      final y = decimalValues(b);
       switch (op) {
-        case _Op.add:
+        case Op.add:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] + y[i];
           }
-        case _Op.subtract:
+        case Op.subtract:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] - y[i];
           }
-        case _Op.multiply:
+        case Op.multiply:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] * y[i];
           }
-        case _Op.divide:
+        case Op.divide:
           for (var i = 0; i < length; i++) {
             out[i] = x[i] / y[i];
           }
@@ -326,7 +341,7 @@ final class _Arithmetic<T> extends Expr<T> {
 
   @override
   bool operator ==(Object other) =>
-      other is _Arithmetic &&
+      other is Arithmetic &&
       other.op == op &&
       other.left == left &&
       other.right == right;
@@ -337,13 +352,13 @@ final class _Arithmetic<T> extends Expr<T> {
   @override
   String toString() => op.isUnary
       ? '${op.symbol}($left)'
-      : op == _Op.power
+      : op == Op.power
           ? '$left.pow($right)'
           : '($left ${op.symbol} $right)';
 }
 
 /// A whole-number series' stored values, without copying.
-List<int> _wholeValues(Series<Object?> series) => switch (series) {
+List<int> wholeValues(Series<Object?> series) => switch (series) {
       IntSeries(:final tensor) => Int32List.sublistView(
           tensor.buffer, tensor.offset, tensor.offset + tensor.length),
       LongSeries(:final tensor) => Int64List.sublistView(
@@ -353,13 +368,13 @@ List<int> _wholeValues(Series<Object?> series) => switch (series) {
 
 /// A numeric series' stored values as decimals; whole numbers are
 /// converted.
-List<double> _decimalValues(Series<Object?> series) => switch (series) {
+List<double> decimalValues(Series<Object?> series) => switch (series) {
       FloatSeries(:final tensor) => Float32List.sublistView(
           tensor.buffer, tensor.offset, tensor.offset + tensor.length),
       DoubleSeries(:final tensor) => Float64List.sublistView(
           tensor.buffer, tensor.offset, tensor.offset + tensor.length),
       IntSeries() || LongSeries() => Float64List.fromList([
-          for (final value in _wholeValues(series)) value.toDouble(),
+          for (final value in wholeValues(series)) value.toDouble(),
         ]),
       _ => throw StateError('Not a numeric series'),
     };
@@ -385,9 +400,9 @@ Series<Object?> _zeroMissing(Series<Object?> series) {
 
 /// Stores computed [values] of [kind] in a new series; numeric kinds are
 /// widened to longs and doubles, like arithmetic results.
-Series<Object?> _seriesOf(String name, ColumnKind kind, List<Object?> values) {
-  final builder = _ColumnBuilder.of(
-      Column<Object?>._(name, _computedKind(kind), true), values.length);
+Series<Object?> seriesOf(String name, ColumnKind kind, List<Object?> values) {
+  final builder = ColumnBuilder.of(
+      Column<Object?>.internal(name, _computedKind(kind), true), values.length);
   builder.load(values, 0, values.length);
   return _zeroMissing(builder.build());
 }
@@ -416,25 +431,25 @@ final class _Coalesce<T> extends Expr<T> {
   String get name => source.name;
 
   @override
-  ColumnKind get _kind => _computedKind(source._kind);
+  ColumnKind get resultKind => _computedKind(source.resultKind);
 
   @override
-  bool get _nullable => false;
+  bool get resultNullable => false;
 
   @override
-  Iterable<Column<Object?>> get _columns => source._columns;
+  Iterable<Column<Object?>> get columns => source.columns;
 
   @override
-  Object? _valueAt(_FrameSegment chunk, int row) =>
-      _computedValue(source._kind, source._valueAt(chunk, row) ?? fallback);
+  Object? valueAt(FrameSegment chunk, int row) =>
+      _computedValue(source.resultKind, source.valueAt(chunk, row) ?? fallback);
 
   @override
-  Series<Object?> _series(_FrameSegment chunk) {
-    final series = source._series(chunk);
+  Series<Object?> series(FrameSegment chunk) {
+    final series = source.series(chunk);
     final nulls = series.nulls;
-    switch (_kind) {
+    switch (resultKind) {
       case ColumnKind.longs:
-        final out = Int64List.fromList(_wholeValues(series));
+        final out = Int64List.fromList(wholeValues(series));
         if (nulls != null) {
           for (final row in nulls.toIndices()) {
             out[row] = fallback as int;
@@ -442,7 +457,7 @@ final class _Coalesce<T> extends Expr<T> {
         }
         return LongSeries(name, LongTensor.wrap(out));
       case ColumnKind.doubles:
-        final out = Float64List.fromList(_decimalValues(series));
+        final out = Float64List.fromList(decimalValues(series));
         if (nulls != null) {
           final value = (fallback as num).toDouble();
           for (final row in nulls.toIndices()) {
@@ -452,7 +467,7 @@ final class _Coalesce<T> extends Expr<T> {
         return DoubleSeries(name, DoubleTensor.wrap(out));
       default:
         if (nulls == null) return series;
-        return _seriesOf(name, _kind, [
+        return seriesOf(name, resultKind, [
           for (var row = 0; row < series.length; row++)
             series.valueAt(row) ?? fallback,
         ]);
@@ -485,49 +500,50 @@ final class _Choose<T> extends Expr<T> {
   String get name => source.name;
 
   @override
-  ColumnKind get _kind {
+  ColumnKind get resultKind {
     final other = otherwise;
-    final otherKind = other is Expr<Object?> ? other._kind : null;
-    final decimal = !_isWhole(source._kind) ||
-        (otherKind != null ? !_isWhole(otherKind) : other is! int);
-    return source._kind.isNumeric
+    final otherKind = other is Expr<Object?> ? other.resultKind : null;
+    final decimal = !isWhole(source.resultKind) ||
+        (otherKind != null ? !isWhole(otherKind) : other is! int);
+    return source.resultKind.isNumeric
         ? (decimal ? ColumnKind.doubles : ColumnKind.longs)
-        : source._kind;
+        : source.resultKind;
   }
 
   @override
-  bool get _nullable =>
-      source._nullable ||
-      (otherwise is Expr<Object?> && (otherwise as Expr<Object?>)._nullable);
+  bool get resultNullable =>
+      source.resultNullable ||
+      (otherwise is Expr<Object?> &&
+          (otherwise as Expr<Object?>).resultNullable);
 
   @override
-  Iterable<Column<Object?>> get _columns => [
-        ...source._columns,
-        ...keep._columns,
-        if (otherwise case final Expr<Object?> other) ...other._columns,
+  Iterable<Column<Object?>> get columns => [
+        ...source.columns,
+        ...keep.columns,
+        if (otherwise case final Expr<Object?> other) ...other.columns,
       ];
 
   @override
-  void _validate(Schema schema) {
-    super._validate(schema);
-    keep._validate(schema);
+  void validate(Schema schema) {
+    super.validate(schema);
+    keep.validate(schema);
   }
 
   @override
-  Object? _valueAt(_FrameSegment chunk, int row) {
+  Object? valueAt(FrameSegment chunk, int row) {
     final other = otherwise;
-    final value = keep._evaluate(chunk)[row]
-        ? source._valueAt(chunk, row)
-        : (other is Expr<Object?> ? other._valueAt(chunk, row) : other);
-    return _computedValue(_kind, value);
+    final value = keep.evaluate(chunk)[row]
+        ? source.valueAt(chunk, row)
+        : (other is Expr<Object?> ? other.valueAt(chunk, row) : other);
+    return _computedValue(resultKind, value);
   }
 
   @override
-  Series<Object?> _series(_FrameSegment chunk) {
-    final selected = keep._evaluate(chunk);
-    final a = source._series(chunk);
+  Series<Object?> series(FrameSegment chunk) {
+    final selected = keep.evaluate(chunk);
+    final a = source.series(chunk);
     final other = otherwise;
-    final b = other is Expr<Object?> ? other._series(chunk) : null;
+    final b = other is Expr<Object?> ? other.series(chunk) : null;
     final length = a.length;
     // a row is missing when the value it takes is missing
     Bitset? nulls;
@@ -537,10 +553,10 @@ final class _Choose<T> extends Expr<T> {
       nulls = nulls == null ? fromB : nulls.or(fromB);
     }
     if (nulls != null && !nulls.any) nulls = null;
-    switch (_kind) {
+    switch (resultKind) {
       case ColumnKind.longs:
-        final x = _wholeValues(a);
-        final y = b == null ? null : _wholeValues(b);
+        final x = wholeValues(a);
+        final y = b == null ? null : wholeValues(b);
         final fill = b == null ? other as int : 0;
         final out = Int64List(length);
         for (var i = 0; i < length; i++) {
@@ -549,8 +565,8 @@ final class _Choose<T> extends Expr<T> {
         return _zeroMissing(
             LongSeries(name, LongTensor.wrap(out), nulls: nulls));
       case ColumnKind.doubles:
-        final x = _decimalValues(a);
-        final y = b == null ? null : _decimalValues(b);
+        final x = decimalValues(a);
+        final y = b == null ? null : decimalValues(b);
         final fill = b == null ? (other as num).toDouble() : 0.0;
         final out = Float64List(length);
         for (var i = 0; i < length; i++) {
@@ -559,7 +575,7 @@ final class _Choose<T> extends Expr<T> {
         return _zeroMissing(
             DoubleSeries(name, DoubleTensor.wrap(out), nulls: nulls));
       default:
-        return _seriesOf(name, _kind, [
+        return seriesOf(name, resultKind, [
           for (var row = 0; row < length; row++)
             selected[row]
                 ? a.valueAt(row)
@@ -579,22 +595,22 @@ Object _fillFor(ColumnKind kind, Object other, String what) {
   final ok = switch (kind) {
     ColumnKind.ints ||
     ColumnKind.longs =>
-      other is int || other is Expr<Object?> && _isWhole(other._kind),
+      other is int || other is Expr<Object?> && isWhole(other.resultKind),
     ColumnKind.floats ||
     ColumnKind.doubles =>
-      other is num || other is Expr<Object?> && other._kind.isNumeric,
+      other is num || other is Expr<Object?> && other.resultKind.isNumeric,
     ColumnKind.strings =>
-      other is String || other is Expr<Object?> && other._kind == kind,
+      other is String || other is Expr<Object?> && other.resultKind == kind,
     ColumnKind.bools =>
-      other is bool || other is Expr<Object?> && other._kind == kind,
+      other is bool || other is Expr<Object?> && other.resultKind == kind,
     ColumnKind.bytes =>
-      other is Uint8List || other is Expr<Object?> && other._kind == kind,
+      other is Uint8List || other is Expr<Object?> && other.resultKind == kind,
     ColumnKind.dateTimes =>
-      other is DateTime || other is Expr<Object?> && other._kind == kind,
+      other is DateTime || other is Expr<Object?> && other.resultKind == kind,
     ColumnKind.dates => other is DateTime && DateSeries.isDate(other) ||
-        other is Expr<Object?> && other._kind == kind,
+        other is Expr<Object?> && other.resultKind == kind,
     ColumnKind.durations =>
-      other is Duration || other is Expr<Object?> && other._kind == kind,
+      other is Duration || other is Expr<Object?> && other.resultKind == kind,
   };
   if (!ok) {
     throw ArgumentError.value(
@@ -616,8 +632,8 @@ extension Choices<T> on Expr<T> {
   /// The same type rule as arithmetic applies: whole numbers only take
   /// whole numbers, while decimals take any number.
   Expr<T> where(Condition keep, {required Object otherwise}) {
-    _fillFor(_kind, otherwise, 'otherwise');
-    if (otherwise is Expr<Object?> && otherwise._nullable && null is! T) {
+    _fillFor(resultKind, otherwise, 'otherwise');
+    if (otherwise is Expr<Object?> && otherwise.resultNullable && null is! T) {
       throw ArgumentError.value('$otherwise', 'otherwise',
           'May be missing, but $this is not; use orElse on it first');
     }
@@ -633,7 +649,7 @@ extension Fallbacks<T extends Object> on Expr<T?> {
   /// frame.sum(discount.orElse(0));
   /// ```
   Expr<T> orElse(T fallback) =>
-      _Coalesce<T>(this, _fillFor(_kind, fallback, 'fallback'));
+      _Coalesce<T>(this, _fillFor(resultKind, fallback, 'fallback'));
 }
 
 Object _wholeOperand(Object other) => switch (other) {
@@ -654,49 +670,49 @@ Object _numberOperand(Object other) => switch (other) {
 extension WholeExpressions on Expr<int?> {
   /// This plus [other], a whole number or whole-number expression.
   Expr<int?> operator +(Object other) =>
-      _Arithmetic(_Op.add, this, _wholeOperand(other));
+      Arithmetic(Op.add, this, _wholeOperand(other));
 
   /// This minus [other], a whole number or whole-number expression.
   Expr<int?> operator -(Object other) =>
-      _Arithmetic(_Op.subtract, this, _wholeOperand(other));
+      Arithmetic(Op.subtract, this, _wholeOperand(other));
 
   /// This times [other], a whole number or whole-number expression.
   Expr<int?> operator *(Object other) =>
-      _Arithmetic(_Op.multiply, this, _wholeOperand(other));
+      Arithmetic(Op.multiply, this, _wholeOperand(other));
 
   /// This divided by [other], any number or numeric expression, as a
   /// decimal.
   Expr<double?> operator /(Object other) =>
-      _Arithmetic(_Op.divide, this, _numberOperand(other));
+      Arithmetic(Op.divide, this, _numberOperand(other));
 
   /// Whole-number division; missing where [other] is zero.
   Expr<int?> operator ~/(Object other) =>
-      _Arithmetic(_Op.floorDivide, this, _wholeOperand(other));
+      Arithmetic(Op.floorDivide, this, _wholeOperand(other));
 
   /// The remainder of whole-number division; missing where [other] is
   /// zero.
   Expr<int?> operator %(Object other) =>
-      _Arithmetic(_Op.modulo, this, _wholeOperand(other));
+      Arithmetic(Op.modulo, this, _wholeOperand(other));
 
   /// The negated value.
-  Expr<int?> operator -() => _Arithmetic(_Op.negate, this);
+  Expr<int?> operator -() => Arithmetic(Op.negate, this);
 
   /// The absolute value.
-  Expr<int?> abs() => _Arithmetic(_Op.abs, this);
+  Expr<int?> abs() => Arithmetic(Op.abs, this);
 
   /// This raised to the whole, non-negative [exponent].
   Expr<int?> pow(int exponent) {
     RangeError.checkNotNegative(exponent, 'exponent');
-    return _Arithmetic(_Op.power, this, exponent);
+    return Arithmetic(Op.power, this, exponent);
   }
 
   /// The same values as decimals.
-  Expr<double?> toDouble() => _Arithmetic(_Op.toDouble, this);
+  Expr<double?> toDouble() => Arithmetic(Op.toDouble, this);
 
   /// The sum of the values, exact in 64-bit whole numbers.
-  Agg<int> sum({String? as}) => Agg._single(
-      _AggPart(this, Monoids.wholeSum, _Kernel.sum),
-      Column<int>._(as ?? '${name}_sum', ColumnKind.longs, false));
+  Agg<int> sum({String? as}) => Agg.single(
+      AggPart(this, Monoids.wholeSum, Kernel.sum),
+      Column<int>.internal(as ?? '${name}_sum', ColumnKind.longs, false));
 }
 
 /// Arithmetic and totals for decimal expressions, such as [Column.floats]
@@ -706,51 +722,51 @@ extension WholeExpressions on Expr<int?> {
 extension DecimalExpressions on Expr<double?> {
   /// This plus [other], any number or numeric expression.
   Expr<double?> operator +(Object other) =>
-      _Arithmetic(_Op.add, this, _numberOperand(other));
+      Arithmetic(Op.add, this, _numberOperand(other));
 
   /// This minus [other], any number or numeric expression.
   Expr<double?> operator -(Object other) =>
-      _Arithmetic(_Op.subtract, this, _numberOperand(other));
+      Arithmetic(Op.subtract, this, _numberOperand(other));
 
   /// This times [other], any number or numeric expression.
   Expr<double?> operator *(Object other) =>
-      _Arithmetic(_Op.multiply, this, _numberOperand(other));
+      Arithmetic(Op.multiply, this, _numberOperand(other));
 
   /// This divided by [other], any number or numeric expression.
   Expr<double?> operator /(Object other) =>
-      _Arithmetic(_Op.divide, this, _numberOperand(other));
+      Arithmetic(Op.divide, this, _numberOperand(other));
 
   /// The negated value.
-  Expr<double?> operator -() => _Arithmetic(_Op.negate, this);
+  Expr<double?> operator -() => Arithmetic(Op.negate, this);
 
   /// The absolute value.
-  Expr<double?> abs() => _Arithmetic(_Op.abs, this);
+  Expr<double?> abs() => Arithmetic(Op.abs, this);
 
   /// This raised to [exponent], any number or numeric expression.
   Expr<double?> pow(Object exponent) =>
-      _Arithmetic(_Op.power, this, _numberOperand(exponent));
+      Arithmetic(Op.power, this, _numberOperand(exponent));
 
   /// The sum of the values.
-  Agg<double> sum({String? as}) => Agg._single(
-      _AggPart(this, Monoids.decimalSum, _Kernel.sum),
-      Column<double>._(as ?? '${name}_sum', ColumnKind.doubles, false));
+  Agg<double> sum({String? as}) => Agg.single(
+      AggPart(this, Monoids.decimalSum, Kernel.sum),
+      Column<double>.internal(as ?? '${name}_sum', ColumnKind.doubles, false));
 }
 
 /// Statistics for any numeric expression.
 extension NumberAggregations on Expr<num?> {
   /// The average value, or `null` when there are none.
-  Agg<double?> mean({String? as}) => Agg._single(
-      _AggPart.over(this, Derived.mean, _Kernel.mean),
+  Agg<double?> mean({String? as}) => Agg.single(
+      AggPart.over(this, Derived.mean, Kernel.mean),
       Column.doubles(as ?? '${name}_mean').nullable);
 
   /// The sample variance, or `null` with fewer than two values.
-  Agg<double?> variance({String? as}) => Agg._single(
-      _AggPart.over(this, Derived.variance, null),
+  Agg<double?> variance({String? as}) => Agg.single(
+      AggPart.over(this, Derived.variance, null),
       Column.doubles(as ?? '${name}_variance').nullable);
 
   /// The sample standard deviation, or `null` with fewer than two values.
-  Agg<double?> standardDeviation({String? as}) => Agg._single(
-      _AggPart.over(this, Derived.standardDeviation, null),
+  Agg<double?> standardDeviation({String? as}) => Agg.single(
+      AggPart.over(this, Derived.standardDeviation, null),
       Column.doubles(as ?? '${name}_sd').nullable);
 
   /// The middle value, or the mean of the two middle values when there is
@@ -760,56 +776,56 @@ extension NumberAggregations on Expr<num?> {
   /// Found without sorting each time it is asked. Tracked with
   /// [DataFrame.track], it is kept in two heaps instead: every add, delete
   /// and edit costs about `log n`, and reading it costs nothing.
-  Agg<double?> median({String? as}) => Agg._single(
-      _AggPart(this, _median, null),
+  Agg<double?> median({String? as}) => Agg.single(
+      AggPart(this, medianAggregation, null),
       Column.doubles(as ?? '${name}_median').nullable);
 }
 
 /// Aggregations for expressions of any type.
 extension Aggregations<T> on Expr<T> {
   /// How many rows hold a value.
-  Agg<int> count({String? as}) => Agg._single(
-      _AggPart(this, Monoids.count, null), Column.ints(as ?? '${name}_count'));
+  Agg<int> count({String? as}) => Agg.single(
+      AggPart(this, Monoids.count, null), Column.ints(as ?? '${name}_count'));
 
   /// The first value, in row order, or `null` when there are none.
-  Agg<T?> first({String? as}) => Agg._single(
-      _AggPart(this, Monoids.first<Object>(), _Kernel.first),
+  Agg<T?> first({String? as}) => Agg.single(
+      AggPart(this, Monoids.first<Object>(), Kernel.first),
       _resultLike(this, as ?? '${name}_first'));
 
   /// The last value, in row order, or `null` when there are none.
-  Agg<T?> last({String? as}) => Agg._single(
-      _AggPart(this, Monoids.last<Object>(), _Kernel.last),
+  Agg<T?> last({String? as}) => Agg.single(
+      AggPart(this, Monoids.last<Object>(), Kernel.last),
       _resultLike(this, as ?? '${name}_last'));
 }
 
 /// Aggregations for expressions whose values can be ordered.
 extension OrderedAggregations<T extends Comparable<Object>?> on Expr<T> {
   /// The smallest value, or `null` when there are none.
-  Agg<T?> min({String? as}) => _extreme(_Kernel.min, as ?? '${name}_min');
+  Agg<T?> min({String? as}) => _extreme(Kernel.min, as ?? '${name}_min');
 
   /// The largest value, or `null` when there are none.
-  Agg<T?> max({String? as}) => _extreme(_Kernel.max, as ?? '${name}_max');
+  Agg<T?> max({String? as}) => _extreme(Kernel.max, as ?? '${name}_max');
 
-  Agg<T?> _extreme(_Kernel kernel, String name) {
-    final monoid = kernel == _Kernel.min
+  Agg<T?> _extreme(Kernel kernel, String name) {
+    final monoid = kernel == Kernel.min
         ? Monoids.min<Comparable<Object>>()
         : Monoids.max<Comparable<Object>>();
     final into = _resultLike(this, name);
-    if (!_kind.isTemporal) {
-      return Agg._single(_AggPart(this, monoid, kernel), into);
+    if (!resultKind.isTemporal) {
+      return Agg.single(AggPart(this, monoid, kernel), into);
     }
     // dates and times compare as their stored ints, on the typed paths
-    final kind = _kind;
-    return Agg._([_AggPart(_Raw<int?>(this), monoid, kernel)], (results) {
+    final kind = resultKind;
+    return Agg.internal([AggPart(Raw<int?>(this), monoid, kernel)], (results) {
       final raw = results[0];
-      return raw == null ? null : _decodeTime(kind, raw as int) as T?;
+      return raw == null ? null : decodeTime(kind, raw as int) as T?;
     }, into);
   }
 }
 
 /// A result column storing values like [source].
 Column<T?> _resultLike<T>(Expr<T> source, String name) =>
-    Column<T?>._(name, source._kind, source._nullable);
+    Column<T?>.internal(name, source.resultKind, source.resultNullable);
 
 /// Applies an [Aggregation] to an expression.
 extension AggregationOver<V, R> on Aggregation<V, R> {
@@ -825,7 +841,7 @@ extension AggregationOver<V, R> on Aggregation<V, R> {
   /// ]);
   /// ```
   Agg<R> over(Expr<V?> source, {Column<R>? into}) =>
-      Agg._([_AggPart.over(source, this, null)], null, into);
+      Agg.internal([AggPart.over(source, this, null)], null, into);
 }
 
 /// Formulas over whole-number aggregations, such as `x.max() - x.min()`.
@@ -872,8 +888,8 @@ num _divide(num a, num b) => a / b;
 
 Agg<int?> _wholeFormula(
     Agg<int?> left, Object right, String symbol, num Function(num, num) op) {
-  final into = Column<int?>._(
-      '${left._label} $symbol ${_labelOf(right)}', ColumnKind.longs, true);
+  final into = Column<int?>.internal(
+      '${left.label} $symbol ${_labelOf(right)}', ColumnKind.longs, true);
   return switch (right) {
     final int number =>
       left.map((a) => a == null ? null : op(a, number) as int, into: into),
@@ -888,7 +904,7 @@ Agg<int?> _wholeFormula(
 Agg<double?> _decimalFormula(
     Agg<num?> left, Object right, String symbol, num Function(num, num) op) {
   final into =
-      Column.doubles('${left._label} $symbol ${_labelOf(right)}').nullable;
+      Column.doubles('${left.label} $symbol ${_labelOf(right)}').nullable;
   return switch (right) {
     final num number =>
       left.map((a) => a == null ? null : op(a, number).toDouble(), into: into),
@@ -901,4 +917,446 @@ Agg<double?> _decimalFormula(
 }
 
 String _labelOf(Object operand) =>
-    operand is Agg<Object?> ? operand._label : '$operand';
+    operand is Agg<Object?> ? operand.label : '$operand';
+
+/// A typed handle to a column; the compiler checks every value against [T].
+///
+/// ```dart
+/// final age = Column.ints('age');
+/// final email = Column.strings('email').nullable; // Column<String?>
+/// ```
+///
+/// Handles compare equal when their name, kind and nullability match.
+///
+/// A column is also an [Expr], so it filters, aggregates and does
+/// arithmetic directly: `age.gt(30)`, `salary.sum()`, `price * qty`.
+final class Column<T> extends Expr<T> {
+  /// The column name.
+  @override
+  final String name;
+
+  /// How the column stores its values.
+  final ColumnKind kind;
+
+  /// Whether rows may hold no value.
+  final bool isNullable;
+
+  const Column.internal(this.name, this.kind, this.isNullable);
+
+  /// A column of 32-bit whole numbers (about ±2.1 billion).
+  static Column<int> ints(String name) =>
+      Column.internal(_checkName(name), ColumnKind.ints, false);
+
+  /// A column of 64-bit whole numbers, for timestamps and large ids.
+  static Column<int> longs(String name) =>
+      Column.internal(_checkName(name), ColumnKind.longs, false);
+
+  /// A column of 32-bit decimals (about 7 significant digits).
+  static Column<double> floats(String name) =>
+      Column.internal(_checkName(name), ColumnKind.floats, false);
+
+  /// A column of full-precision 64-bit decimals.
+  static Column<double> doubles(String name) =>
+      Column.internal(_checkName(name), ColumnKind.doubles, false);
+
+  /// A column of text.
+  static Column<String> strings(String name) =>
+      Column.internal(_checkName(name), ColumnKind.strings, false);
+
+  /// A column of true/false flags.
+  static Column<bool> bools(String name) =>
+      Column.internal(_checkName(name), ColumnKind.bools, false);
+
+  /// A column of raw binary values, such as hashes, ids or small files.
+  ///
+  /// Values compare byte by byte: filters, grouping, joins and sorting
+  /// work on the exact bytes. Totals and averages do not apply.
+  static Column<Uint8List> bytes(String name) =>
+      Column.internal(_checkName(name), ColumnKind.bytes, false);
+
+  /// A column of instants in time, exact to the microsecond.
+  ///
+  /// Any [DateTime] can be stored, local or UTC: the instant is kept, and
+  /// values read back in UTC. Use `.local` on the column to read parts or
+  /// format in the device's time zone.
+  static Column<DateTime> dateTimes(String name) =>
+      Column.internal(_checkName(name), ColumnKind.dateTimes, false);
+
+  /// A column of calendar dates, such as birthdays or due dates.
+  ///
+  /// Store a [DateTime] with no time of day, like `DateTime(2024, 3, 10)`;
+  /// its date is kept as written. Values read back as UTC midnight. A
+  /// value with a time of day is rejected rather than cut short.
+  static Column<DateTime> dates(String name) =>
+      Column.internal(_checkName(name), ColumnKind.dates, false);
+
+  /// A column of lengths of time, exact to the microsecond.
+  static Column<Duration> durations(String name) =>
+      Column.internal(_checkName(name), ColumnKind.durations, false);
+
+  /// The same column, allowing rows without a value.
+  Column<T?> get nullable => Column<T?>.internal(name, kind, true);
+
+  /// A handle of the same type for a column called [name], such as one
+  /// renamed by [DataFrame.join].
+  Column<T> named(String name) =>
+      Column<T>.internal(_checkName(name), kind, isNullable);
+
+  /// Pairs this column with its [values] for [DataFrame.of].
+  ColumnData<T> of(List<T> values) => ColumnData.internal(this, values);
+
+  @override
+  Column<T> get column => this;
+
+  @override
+  ColumnKind get resultKind => kind;
+
+  @override
+  bool get resultNullable => isNullable;
+
+  @override
+  Iterable<Column<Object?>> get columns => [this];
+
+  @override
+  Series<Object?> series(FrameSegment chunk) => chunk.columns[name]!;
+
+  @override
+  Object? valueAt(FrameSegment chunk, int row) =>
+      chunk.columns[name]!.valueAt(row);
+
+  @override
+  bool operator ==(Object other) =>
+      other is Column &&
+      other.name == name &&
+      other.kind == kind &&
+      other.isNullable == isNullable;
+
+  @override
+  int get hashCode => Object.hash(name, kind, isNullable);
+
+  @override
+  String toString() => '$name: ${kind.label}${isNullable ? '?' : ''}';
+
+  static String _checkName(String name) {
+    if (name.isEmpty) throw ArgumentError('Column names must not be empty');
+    return name;
+  }
+}
+
+/// Temporal values seen as their stored ints: microseconds for instants
+/// and durations, days for dates.
+final class Raw<T> extends Expr<T> {
+  final Expr<Object?> source;
+
+  Raw(this.source);
+
+  @override
+  String get name => source.name;
+
+  @override
+  ColumnKind get resultKind => storageKind(source.resultKind);
+
+  @override
+  bool get resultNullable => source.resultNullable;
+
+  @override
+  Iterable<Column<Object?>> get columns => source.columns;
+
+  @override
+  Series<Object?> series(FrameSegment chunk) => untag(source.series(chunk));
+
+  @override
+  Object? valueAt(FrameSegment chunk, int row) {
+    final value = source.valueAt(chunk, row);
+    return value == null ? null : encodeTime(source.resultKind, value);
+  }
+
+  @override
+  bool operator ==(Object other) => other is Raw && other.source == source;
+
+  @override
+  int get hashCode => Object.hash(Raw, source);
+
+  @override
+  String toString() => 'raw($source)';
+}
+
+/// Whole numbers read as temporal values of [kind], in stored form.
+final class AsTime<T> extends Expr<T> {
+  final Expr<Object?> inner;
+  final ColumnKind kind;
+
+  AsTime(this.inner, this.kind);
+
+  @override
+  String get name => inner.name;
+
+  @override
+  ColumnKind get resultKind => kind;
+
+  @override
+  bool get resultNullable => inner.resultNullable;
+
+  @override
+  Iterable<Column<Object?>> get columns => inner.columns;
+
+  @override
+  Series<Object?> series(FrameSegment chunk) {
+    final series = inner.series(chunk);
+    if (kind == ColumnKind.dates && series is LongSeries) {
+      return retag(
+          kind,
+          IntSeries(series.name,
+              IntTensor.wrap(Int32List.fromList(wholeValues(series))),
+              nulls: series.nulls));
+    }
+    if (kind != ColumnKind.dates && series is IntSeries) {
+      return retag(
+          kind,
+          LongSeries(series.name,
+              LongTensor.wrap(Int64List.fromList(wholeValues(series))),
+              nulls: series.nulls));
+    }
+    return retag(kind, series);
+  }
+
+  @override
+  Object? valueAt(FrameSegment chunk, int row) {
+    final value = inner.valueAt(chunk, row);
+    return value == null ? null : decodeTime(kind, value as int);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is AsTime && other.inner == inner && other.kind == kind;
+
+  @override
+  int get hashCode => Object.hash(AsTime, inner, kind);
+
+  @override
+  String toString() => '$inner as ${kind.label}';
+}
+
+/// A value computed from each row of a date, time or text expression.
+///
+/// [slow] works on the value as read in the zone; [fast], when given,
+/// works on the stored microseconds (shifted into a fixed zone) and gives
+/// the result in stored form, with no objects made per row.
+final class TimeMap<T> extends Expr<T> {
+  final Expr<Object?> source;
+  final String part;
+  final ColumnKind kind;
+  final Zone zone;
+  final Object? Function(Object value) slow;
+  final int Function(int micros)? fast;
+  final bool mayFail;
+
+  // what the computation is, for equality: same part, same arguments
+  final Object key;
+
+  TimeMap(this.source, this.part, this.kind, this.zone, this.slow,
+      {this.fast, this.mayFail = false, Object? key})
+      : key = key ?? part;
+
+  @override
+  String get name => '${source.name}_$part';
+
+  @override
+  ColumnKind get resultKind => kind;
+
+  @override
+  bool get resultNullable => source.resultNullable || mayFail;
+
+  @override
+  Iterable<Column<Object?>> get columns => source.columns;
+
+  bool get _datesIn => source.resultKind == ColumnKind.dates;
+
+  int get _shift => switch (zone) {
+        Offset(:final micros) when !_datesIn => micros,
+        _ => 0,
+      };
+
+  /// [value] as read in this zone.
+  Object _inZone(Object value) {
+    if (value is! DateTime || _datesIn) return value;
+    return switch (zone) {
+      Utc() => value,
+      Offset(:final micros) => DateTime.fromMicrosecondsSinceEpoch(
+          value.microsecondsSinceEpoch + micros,
+          isUtc: true),
+      Local() => value.toLocal(),
+    };
+  }
+
+  /// A computed instant in this zone's reckoning, as a true instant.
+  Object? _fromZone(Object? value) {
+    if (value is! DateTime || kind != ColumnKind.dateTimes) return value;
+    if (zone case Offset(:final micros) when !_datesIn) {
+      return DateTime.fromMicrosecondsSinceEpoch(
+          value.microsecondsSinceEpoch - micros,
+          isUtc: true);
+    }
+    return value;
+  }
+
+  Object? _compute(Object? value) => value == null
+      ? null
+      : normalizeTime(kind, _fromZone(slow(_inZone(value))));
+
+  @override
+  Object? valueAt(FrameSegment chunk, int row) =>
+      _compute(source.valueAt(chunk, row));
+
+  @override
+  Series<Object?> series(FrameSegment chunk) {
+    final series = source.series(chunk);
+    final fast = this.fast;
+    if (fast != null && zone is! Local && source.resultKind.isTemporal) {
+      return _fastSeries(series, fast);
+    }
+    return seriesOf(name, kind, [
+      for (var row = 0; row < series.length; row++)
+        _compute(series.valueAt(row)),
+    ]);
+  }
+
+  Series<Object?> _fastSeries(Series<Object?> series, int Function(int) fast) {
+    final raw = wholeValues(untag(series));
+    final nulls = series.nulls;
+    final scale = _datesIn ? microsPerDay : 1;
+    final shift = _shift;
+    final unshift = kind == ColumnKind.dateTimes ? shift : 0;
+    final length = raw.length;
+    if (storageKind(kind) == ColumnKind.ints) {
+      final out = Int32List(length);
+      for (var i = 0; i < length; i++) {
+        if (nulls != null && nulls[i]) continue;
+        out[i] = fast(raw[i] * scale + shift);
+      }
+      return retag(kind, IntSeries(name, IntTensor.wrap(out), nulls: nulls));
+    }
+    final out = Int64List(length);
+    for (var i = 0; i < length; i++) {
+      if (nulls != null && nulls[i]) continue;
+      out[i] = fast(raw[i] * scale + shift) - unshift;
+    }
+    return retag(kind, LongSeries(name, LongTensor.wrap(out), nulls: nulls));
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is TimeMap &&
+      other.source == source &&
+      other.key == key &&
+      other.zone == zone &&
+      other.kind == kind;
+
+  @override
+  int get hashCode => Object.hash(TimeMap, source, key, zone, kind);
+
+  @override
+  String toString() => '$source.$part';
+}
+
+/// An aggregation over a column or expression, such as `salary.sum()`,
+/// with a typed [column] for reading its result from a grouped frame.
+///
+/// Build one from an expression's methods (`count`, `sum`, `mean`, `min`,
+/// `max`, `first`, `last`, `variance`, `standardDeviation`), from your own
+/// [Monoid] or [Derived] aggregation with [AggregationOver.over], or count
+/// rows with [Agg.count]. Use it with [DataFrame.compute],
+/// [DataFrame.track], [GroupBy.agg] and [GroupBy.live].
+///
+/// Aggs combine into typed formulas with arithmetic, [map] and [zip]. A
+/// formula keeps no state of its own: each agg inside it is computed, or
+/// tracked, once and shared, and the formula runs when the result is read.
+///
+/// ```dart
+/// final margin = (revenue.sum() - cost.sum()) / revenue.sum();
+/// frame.compute(margin);
+/// frame.groupBy([region]).live([margin.named('margin')]);
+/// ```
+///
+/// Built-in results are named `source_op` (for example `age_mean`) unless
+/// `as` is given. Missing values are skipped, and every group is folded in
+/// row order, so monoids that care about order are well defined.
+final class Agg<T> implements Trackable {
+  // the aggregations this result is computed from
+  final List<AggPart> parts;
+
+  // turns the parts' results into this result; null for a single part
+  final T Function(List<Object?> results)? _formula;
+
+  final Column<T>? resultColumn;
+
+  Agg.internal(this.parts, this._formula, this.resultColumn);
+
+  Agg.single(AggPart part, Column<T> column)
+      : this.internal([part], null, column);
+
+  /// The number of rows; in a group, the rows in each group.
+  static Agg<int> count({String as = 'count'}) => Agg.single(
+      const AggPart(null, Monoids.count, Kernel.count), Column.ints(as));
+
+  /// The result column; use it to read a grouped frame.
+  ///
+  /// Throws for an agg made by [AggregationOver.over], [map] or [zip]
+  /// without an `into` column.
+  Column<T> get column =>
+      resultColumn ??
+      (throw StateError('This agg has no result column; give one with into:'));
+
+  /// The same agg with its result column called [name].
+  Agg<T> named(String name) {
+    final column = this.column;
+    return Agg.internal(this.parts, _formula,
+        Column<T>.internal(name, column.kind, column.isNullable));
+  }
+
+  /// A formula turning this result into another, kept as current as this
+  /// one.
+  ///
+  /// ```dart
+  /// final spread = price.variance().map((v) => v == null ? null : sqrt(v));
+  /// ```
+  Agg<R> map<R>(R Function(T value) formula, {Column<R>? into}) =>
+      Agg.internal(this.parts, (results) => formula(finish(results)), into);
+
+  /// A formula over this result and [other]'s.
+  ///
+  /// ```dart
+  /// final share = sales.sum().zip(Agg.count(), (total, rows) => total / rows);
+  /// ```
+  Agg<R> zip<U, R>(Agg<U> other, R Function(T a, U b) formula,
+      {Column<R>? into}) {
+    final split = this.parts.length;
+    return Agg.internal(
+      [...this.parts, ...other.parts],
+      (results) => formula(finish(results.sublist(0, split)),
+          other.finish(results.sublist(split))),
+      into,
+    );
+  }
+
+  /// This result from its parts' [results], in the order of [parts].
+  T finish(List<Object?> results) {
+    final formula = _formula;
+    return formula == null ? results[0] as T : formula(results);
+  }
+
+  /// One result per group, given each part's per-group [results].
+  List<Object?> perGroup(Map<AggPart, List<Object?>> results, int groups) {
+    if (_formula == null) return results[this.parts.single]!;
+    final columns = [for (final part in this.parts) results[part]!];
+    return [
+      for (var group = 0; group < groups; group++)
+        finish([for (final column in columns) column[group]]),
+    ];
+  }
+
+  String get label => resultColumn?.name ?? 'agg';
+
+  @override
+  String toString() => 'Agg($label)';
+}

@@ -1,4 +1,6 @@
-part of 'data_frame.dart';
+import 'dart:math' as math;
+import 'expr.dart';
+import 'monoid.dart';
 
 /// An aggregation computed from other aggregations' results, such as a mean
 /// from a sum and a count.

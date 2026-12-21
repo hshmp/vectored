@@ -1,4 +1,13 @@
-part of 'data_frame.dart';
+import 'bitset.dart';
+import 'mirror_segment_tree.dart';
+import 'series.dart';
+import 'accurate_sum.dart';
+import 'derived.dart';
+import 'expr.dart';
+import 'median.dart';
+import 'monoid.dart';
+import 'tracker.dart';
+import 'data_frame.dart';
 
 /// An aggregation over any range of rows, kept current as the table
 /// changes; made by [DataFrame.ranges].
@@ -33,12 +42,12 @@ final class RangeTotals<T> {
   int _layout = -1;
   bool _closed = false;
 
-  RangeTotals._(this._frame, this._agg) : _monoids = _monoidsIn(_agg);
+  RangeTotals.internal(this._frame, this._agg) : _monoids = _monoidsIn(_agg);
 
   static List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoidsIn(
       Agg<Object?> agg) {
     final monoids = <(Expr<Object?>, Monoid<Object?, Object?, Object?>)>{};
-    for (final part in agg._parts) {
+    for (final part in agg.parts) {
       final source = part.source;
       if (source == null) continue;
       switch (part.aggregation) {
@@ -48,7 +57,7 @@ final class RangeTotals<T> {
           for (final monoid in derived.parts) {
             monoids.add((source, monoid));
           }
-        case _MedianAggregation():
+        case MedianAggregation():
           // halves of a range share no partial result a median could use
           throw ArgumentError.value(
               agg,
@@ -71,8 +80,8 @@ final class RangeTotals<T> {
     if (first > last) {
       return _finish(0, [for (final (_, m) in _monoids) m.identity]);
     }
-    final start = _frame._locationAt(first);
-    final end = _frame._locationAt(last);
+    final start = _frame.locationAt(first);
+    final end = _frame.locationAt(last);
     final states = <Object?>[];
     for (var m = 0; m < _monoids.length; m++) {
       final (source, monoid) = _monoids[m];
@@ -92,7 +101,7 @@ final class RangeTotals<T> {
   /// are. Fewer come back when there are fewer rows than [count].
   List<T> buckets(int count) {
     RangeError.checkNotNegative(count, 'count');
-    _frame._flushPending();
+    _frame.flushPending();
     final rows = _frame.length;
     final parts = count < rows ? count : rows;
     return [
@@ -104,12 +113,12 @@ final class RangeTotals<T> {
   /// Stops keeping these ranges current; reading them afterwards throws.
   void close() {
     _closed = true;
-    _frame._rangeTotals.remove(this);
+    _frame.rangeTotals.remove(this);
   }
 
   T _finish(int rows, List<Object?> states) {
     final results = <Object?>[];
-    for (final part in _agg._parts) {
+    for (final part in _agg.parts) {
       final source = part.source;
       if (source == null) {
         results.add(rows);
@@ -127,7 +136,7 @@ final class RangeTotals<T> {
         _ => throw StateError('unreachable'),
       });
     }
-    return _agg._finish(results);
+    return _agg.finish(results);
   }
 
   Object? _rangeState(
@@ -136,11 +145,11 @@ final class RangeTotals<T> {
       Monoid<Object?, Object?, Object?> monoid,
       ({int chunk, int row}) start,
       ({int chunk, int row}) end) {
-    final chunks = _frame._chunks;
+    final chunks = _frame.chunks;
     Object? rows(int chunk, int from, int to) {
       final segment = chunks[chunk];
-      return _foldRows(monoid, source._series(segment),
-          _frame._deleted[segment.id], from, to);
+      return _foldRows(
+          monoid, source.series(segment), _frame.deleted[segment.id], from, to);
     }
 
     if (start.chunk == end.chunk) return rows(start.chunk, start.row, end.row);
@@ -153,10 +162,10 @@ final class RangeTotals<T> {
   /// The trees, built on the first read or after a compaction.
   List<MirrorSegmentTree<Object?>> _sync() {
     if (_closed) throw StateError('These range totals were closed');
-    _frame._flushPending();
+    _frame.flushPending();
     final trees = _trees;
-    if (trees != null && _layout == _frame._layout) return trees;
-    _layout = _frame._layout;
+    if (trees != null && _layout == _frame.layout) return trees;
+    _layout = _frame.layout;
     return _trees = [
       for (final (source, monoid) in _monoids)
         MirrorSegmentTree<Object?>(
@@ -164,21 +173,21 @@ final class RangeTotals<T> {
           combine: monoid.combine,
           commutative: monoid is CommMonoid<Object?, Object?, Object?>,
           leaves: [
-            for (final chunk in _frame._chunks) _leaf(chunk, source, monoid)
+            for (final chunk in _frame.chunks) _leaf(chunk, source, monoid)
           ],
         ),
     ];
   }
 
-  Object? _leaf(_FrameSegment chunk, Expr<Object?> source,
+  Object? _leaf(FrameSegment chunk, Expr<Object?> source,
           Monoid<Object?, Object?, Object?> monoid) =>
-      _foldRows(monoid, source._series(chunk), _frame._deleted[chunk.id], 0,
+      _foldRows(monoid, source.series(chunk), _frame.deleted[chunk.id], 0,
           chunk.length - 1);
 
-  bool get _warm => _trees != null && _layout == _frame._layout;
+  bool get _warm => _trees != null && _layout == _frame.layout;
 
   /// Notes a chunk the frame just added at the end.
-  void _onChunkAdded(_FrameSegment chunk) {
+  void onChunkAdded(FrameSegment chunk) {
     if (!_warm) return;
     for (var m = 0; m < _monoids.length; m++) {
       final (source, monoid) = _monoids[m];
@@ -187,17 +196,17 @@ final class RangeTotals<T> {
   }
 
   /// Notes that a row of [chunk] was deleted or edited.
-  void _onChunkChanged(_FrameSegment chunk) {
+  void onChunkChanged(FrameSegment chunk) {
     if (!_warm) return;
-    final position = _frame._chunkPosition(chunk.id);
+    final position = _frame.chunkPosition(chunk.id);
     for (var m = 0; m < _monoids.length; m++) {
       final (source, monoid) = _monoids[m];
       _trees![m][position] = _leaf(chunk, source, monoid);
     }
   }
 
-  bool _uses(String column) =>
-      _agg._parts.any((part) => part.source?._uses(column) ?? false);
+  bool uses(String column) =>
+      _agg.parts.any((part) => part.source?.uses(column) ?? false);
 }
 
 /// Folds rows [from] to [to] of [series], both included, skipping missing
@@ -207,33 +216,33 @@ final class RangeTotals<T> {
 /// max compare with `compareTo`, as the monoids do.
 Object? _foldRows(Monoid<Object?, Object?, Object?> monoid,
     Series<Object?> series, Bitset? deleted, int from, int to) {
-  if (monoid is _Builtin &&
+  if (monoid is Builtin &&
       (series is IntSeries ||
           series is LongSeries ||
           series is FloatSeries ||
           series is DoubleSeries)) {
-    final skip = _rowsLeftOut(series, deleted);
-    switch ((monoid as _Builtin).kernel) {
-      case _Kernel.count:
+    final skip = rowsLeftOut(series, deleted);
+    switch ((monoid as Builtin).kernel) {
+      case Kernel.count:
         var count = 0;
         for (var row = from; row <= to; row++) {
           if (skip == null || !skip[row]) count++;
         }
         return count;
-      case _Kernel.sum:
+      case Kernel.sum:
         return switch (series) {
           IntSeries(:final tensor) =>
-            _sumWhole(tensor.buffer, tensor.offset, deleted, from, to),
+            sumWhole(tensor.buffer, tensor.offset, deleted, from, to),
           LongSeries(:final tensor) =>
-            _sumWhole(tensor.buffer, tensor.offset, deleted, from, to),
+            sumWhole(tensor.buffer, tensor.offset, deleted, from, to),
           FloatSeries(:final tensor) =>
-            _sumDecimal(tensor.buffer, tensor.offset, deleted, from, to),
+            sumDecimal(tensor.buffer, tensor.offset, deleted, from, to),
           DoubleSeries(:final tensor) =>
-            _sumDecimal(tensor.buffer, tensor.offset, deleted, from, to),
+            sumDecimal(tensor.buffer, tensor.offset, deleted, from, to),
           _ => throw StateError('Not a numeric series'),
         };
-      case _Kernel.min || _Kernel.max:
-        final lowest = (monoid as _Builtin).kernel == _Kernel.min;
+      case Kernel.min || Kernel.max:
+        final lowest = (monoid as Builtin).kernel == Kernel.min;
         return switch (series) {
           IntSeries(:final tensor) =>
             _pickWhole(tensor.buffer, tensor.offset, skip, from, to, lowest),
@@ -260,7 +269,7 @@ Object? _foldRows(Monoid<Object?, Object?, Object?> monoid,
 
 // missing rows hold a zero placeholder, so sums skip only deleted rows
 
-int _sumWhole(List<int> data, int offset, Bitset? deleted, int from, int to) {
+int sumWhole(List<int> data, int offset, Bitset? deleted, int from, int to) {
   var sum = 0;
   for (var row = from; row <= to; row++) {
     if (deleted == null || !deleted[row]) sum += data[offset + row];
@@ -269,7 +278,7 @@ int _sumWhole(List<int> data, int offset, Bitset? deleted, int from, int to) {
 }
 
 /// A decimal sum's state: the total and the rounding error it dropped.
-DecimalTotal _sumDecimal(
+DecimalTotal sumDecimal(
     List<double> data, int offset, Bitset? deleted, int from, int to) {
   var sum = 0.0;
   var error = 0.0;
@@ -277,7 +286,7 @@ DecimalTotal _sumDecimal(
     if (deleted != null && deleted[row]) continue;
     final value = data[offset + row];
     final total = sum + value;
-    error += _lostAdding(sum, value, total);
+    error += lostAdding(sum, value, total);
     sum = total;
   }
   return (sum: sum, error: error);

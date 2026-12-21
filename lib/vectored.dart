@@ -13,7 +13,69 @@ export 'src/parallel/pool.dart' show WorkerPool;
 export 'src/series.dart';
 export 'src/text_series.dart';
 export 'src/bitset.dart';
-export 'src/data_frame.dart';
+export 'src/accurate_sum.dart' show DecimalTotal;
+export 'src/condition.dart'
+    show
+        Condition,
+        Conditions,
+        FlagConditions,
+        NumberConditions,
+        TextConditions;
+export 'src/data_frame.dart'
+    show DataFrame, DataFrameColumn, DataFrameView, DataFrameViewColumn;
+export 'src/derived.dart' show Derived;
+export 'src/expr.dart'
+    show
+        Agg,
+        AggregationOver,
+        Aggregations,
+        Choices,
+        Column,
+        DecimalAggArithmetic,
+        DecimalExpressions,
+        Expr,
+        Fallbacks,
+        NumberAggregations,
+        OrderedAggregations,
+        Trackable,
+        WholeAggArithmetic,
+        WholeExpressions;
+export 'src/group_by.dart' show GroupBy;
+export 'src/index.dart' show SortedIndex;
+export 'src/join.dart' show Keep, Lookups, SetLogic;
+export 'src/live_group_by.dart' show LiveGroupBy;
+export 'src/monoid.dart'
+    show
+        Aggregation,
+        CommGroup,
+        CommMonoid,
+        Monoid,
+        MonoidLawError,
+        Monoids,
+        Selective;
+export 'src/range_totals.dart' show RangeTotals;
+export 'src/schema.dart' show ColumnData, ColumnKind, RowBuilder, Schema;
+export 'src/sort.dart' show SortKey;
+export 'src/time.dart'
+    show
+        DateTimeExpressions,
+        DateTimeFormat,
+        DurationConditions,
+        DurationExpressions,
+        TextTimeExpressions,
+        TimeAggArithmetic,
+        TimeConditions,
+        TimeUnit,
+        WholeTimeExpressions,
+        ZonedTime;
+export 'src/vectored_file.dart'
+    show
+        VectoredFile,
+        VectoredFiles,
+        VectoredFollower,
+        VectoredStream,
+        VectoredWriter;
+export 'src/write_arrow.dart' show ArrowFiles;
 export 'src/simd_ops.dart';
 export 'src/running_median.dart' show RunningMedian;
 export 'src/sliding_window.dart';

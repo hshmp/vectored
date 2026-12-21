@@ -1,15 +1,21 @@
-part of 'data_frame.dart';
+import 'series.dart';
+import 'condition.dart';
+import 'group_by.dart';
+import 'derived.dart';
+import 'expr.dart';
+import 'monoid.dart';
+import 'schema.dart';
 
 // storage
 
 const int _microsPerSecond = 1000000;
 const int _microsPerMinute = 60 * _microsPerSecond;
 const int _microsPerHour = 60 * _microsPerMinute;
-const int _microsPerDay = 24 * _microsPerHour;
+const int microsPerDay = 24 * _microsPerHour;
 
 /// The stored int for a temporal [value] in a column of [kind]; stored
 /// ints pass straight through.
-int _encodeTime(ColumnKind kind, Object value) {
+int encodeTime(ColumnKind kind, Object value) {
   if (value is int) return value;
   return switch (kind) {
     ColumnKind.dateTimes => (value as DateTime).microsecondsSinceEpoch,
@@ -26,7 +32,7 @@ int _encodeTime(ColumnKind kind, Object value) {
 }
 
 /// The value read back for stored [raw] in a column of [kind].
-Object _decodeTime(ColumnKind kind, int raw) => switch (kind) {
+Object decodeTime(ColumnKind kind, int raw) => switch (kind) {
       ColumnKind.dateTimes => DateTimeSeries.decode(raw),
       ColumnKind.dates => DateSeries.decode(raw),
       ColumnKind.durations => DurationSeries.decode(raw),
@@ -35,17 +41,17 @@ Object _decodeTime(ColumnKind kind, int raw) => switch (kind) {
 
 /// [value] as it reads back once stored in a column of [kind], so a
 /// computed value and a stored one compare equal.
-Object? _normalizeTime(ColumnKind kind, Object? value) =>
+Object? normalizeTime(ColumnKind kind, Object? value) =>
     value == null || !kind.isTemporal
         ? value
-        : _decodeTime(kind, _encodeTime(kind, value));
+        : decodeTime(kind, encodeTime(kind, value));
 
 int _floorDiv(int a, int b) => (a - a % b) ~/ b;
 
 // calendar arithmetic on day numbers, from Howard Hinnant's algorithms
 
 /// Days since 1970-01-01 for a proleptic Gregorian date.
-int _daysFromCivil(int year, int month, int day) {
+int daysFromCivil(int year, int month, int day) {
   final y = month <= 2 ? year - 1 : year;
   final era = (y >= 0 ? y : y - 399) ~/ 400;
   final yoe = y - era * 400;
@@ -67,10 +73,10 @@ int _daysFromCivil(int year, int month, int day) {
   return (yoe + era * 400 + (month <= 2 ? 1 : 0), month, day);
 }
 
-int _daysInMonth(int year, int month) =>
-    _daysFromCivil(
+int daysInMonth(int year, int month) =>
+    daysFromCivil(
         month == 12 ? year + 1 : year, month == 12 ? 1 : month + 1, 1) -
-    _daysFromCivil(year, month, 1);
+    daysFromCivil(year, month, 1);
 
 /// A unit of calendar or clock time.
 enum TimeUnit {
@@ -79,10 +85,10 @@ enum TimeUnit {
   second(_microsPerSecond),
   minute(_microsPerMinute),
   hour(_microsPerHour),
-  day(_microsPerDay),
+  day(microsPerDay),
 
   /// Weeks start on Monday.
-  week(7 * _microsPerDay),
+  week(7 * microsPerDay),
   month(null),
   quarter(null),
   year(null);
@@ -96,124 +102,31 @@ enum TimeUnit {
 
 // expression nodes
 
-/// Temporal values seen as their stored ints: microseconds for instants
-/// and durations, days for dates.
-final class _Raw<T> extends Expr<T> {
-  final Expr<Object?> source;
-
-  _Raw(this.source);
-
-  @override
-  String get name => source.name;
-
-  @override
-  ColumnKind get _kind => _storageKind(source._kind);
-
-  @override
-  bool get _nullable => source._nullable;
-
-  @override
-  Iterable<Column<Object?>> get _columns => source._columns;
-
-  @override
-  Series<Object?> _series(_FrameSegment chunk) => _untag(source._series(chunk));
-
-  @override
-  Object? _valueAt(_FrameSegment chunk, int row) {
-    final value = source._valueAt(chunk, row);
-    return value == null ? null : _encodeTime(source._kind, value);
-  }
-
-  @override
-  bool operator ==(Object other) => other is _Raw && other.source == source;
-
-  @override
-  int get hashCode => Object.hash(_Raw, source);
-
-  @override
-  String toString() => 'raw($source)';
-}
-
-/// Whole numbers read as temporal values of [kind], in stored form.
-final class _AsTime<T> extends Expr<T> {
-  final Expr<Object?> inner;
-  final ColumnKind kind;
-
-  _AsTime(this.inner, this.kind);
-
-  @override
-  String get name => inner.name;
-
-  @override
-  ColumnKind get _kind => kind;
-
-  @override
-  bool get _nullable => inner._nullable;
-
-  @override
-  Iterable<Column<Object?>> get _columns => inner._columns;
-
-  @override
-  Series<Object?> _series(_FrameSegment chunk) {
-    final series = inner._series(chunk);
-    if (kind == ColumnKind.dates && series is LongSeries) {
-      return _retag(
-          kind,
-          IntSeries(series.name,
-              IntTensor.wrap(Int32List.fromList(_wholeValues(series))),
-              nulls: series.nulls));
-    }
-    if (kind != ColumnKind.dates && series is IntSeries) {
-      return _retag(
-          kind,
-          LongSeries(series.name,
-              LongTensor.wrap(Int64List.fromList(_wholeValues(series))),
-              nulls: series.nulls));
-    }
-    return _retag(kind, series);
-  }
-
-  @override
-  Object? _valueAt(_FrameSegment chunk, int row) {
-    final value = inner._valueAt(chunk, row);
-    return value == null ? null : _decodeTime(kind, value as int);
-  }
-
-  @override
-  bool operator ==(Object other) =>
-      other is _AsTime && other.inner == inner && other.kind == kind;
-
-  @override
-  int get hashCode => Object.hash(_AsTime, inner, kind);
-
-  @override
-  String toString() => '$inner as ${kind.label}';
-}
-
 /// Microseconds since the epoch for an instant or date expression.
-Expr<int?> _microsOf(Expr<Object?> source) => source._kind == ColumnKind.dates
-    ? _Raw<int?>(source) * _microsPerDay
-    : _Raw<int?>(source);
+Expr<int?> _microsOf(Expr<Object?> source) =>
+    source.resultKind == ColumnKind.dates
+        ? Raw<int?>(source) * microsPerDay
+        : Raw<int?>(source);
 
 /// How a [ZonedTime] reads its instants.
-sealed class _Zone {
-  const _Zone();
+sealed class Zone {
+  const Zone();
 }
 
-final class _Utc extends _Zone {
-  const _Utc();
+final class Utc extends Zone {
+  const Utc();
 
   @override
   String toString() => 'utc';
 }
 
-final class _Offset extends _Zone {
+final class Offset extends Zone {
   final int micros;
 
-  const _Offset(this.micros);
+  const Offset(this.micros);
 
   @override
-  bool operator ==(Object other) => other is _Offset && other.micros == micros;
+  bool operator ==(Object other) => other is Offset && other.micros == micros;
 
   @override
   int get hashCode => micros.hashCode;
@@ -222,138 +135,16 @@ final class _Offset extends _Zone {
   String toString() => 'offset $micros';
 }
 
-final class _Local extends _Zone {
-  const _Local();
+final class Local extends Zone {
+  const Local();
 
   @override
   String toString() => 'local';
 }
 
-/// A value computed from each row of a date, time or text expression.
-///
-/// [slow] works on the value as read in the zone; [fast], when given,
-/// works on the stored microseconds (shifted into a fixed zone) and gives
-/// the result in stored form, with no objects made per row.
-final class _TimeMap<T> extends Expr<T> {
-  final Expr<Object?> source;
-  final String part;
-  final ColumnKind kind;
-  final _Zone zone;
-  final Object? Function(Object value) slow;
-  final int Function(int micros)? fast;
-  final bool mayFail;
-
-  // what the computation is, for equality: same part, same arguments
-  final Object key;
-
-  _TimeMap(this.source, this.part, this.kind, this.zone, this.slow,
-      {this.fast, this.mayFail = false, Object? key})
-      : key = key ?? part;
-
-  @override
-  String get name => '${source.name}_$part';
-
-  @override
-  ColumnKind get _kind => kind;
-
-  @override
-  bool get _nullable => source._nullable || mayFail;
-
-  @override
-  Iterable<Column<Object?>> get _columns => source._columns;
-
-  bool get _datesIn => source._kind == ColumnKind.dates;
-
-  int get _shift => switch (zone) {
-        _Offset(:final micros) when !_datesIn => micros,
-        _ => 0,
-      };
-
-  /// [value] as read in this zone.
-  Object _inZone(Object value) {
-    if (value is! DateTime || _datesIn) return value;
-    return switch (zone) {
-      _Utc() => value,
-      _Offset(:final micros) => DateTime.fromMicrosecondsSinceEpoch(
-          value.microsecondsSinceEpoch + micros,
-          isUtc: true),
-      _Local() => value.toLocal(),
-    };
-  }
-
-  /// A computed instant in this zone's reckoning, as a true instant.
-  Object? _fromZone(Object? value) {
-    if (value is! DateTime || kind != ColumnKind.dateTimes) return value;
-    if (zone case _Offset(:final micros) when !_datesIn) {
-      return DateTime.fromMicrosecondsSinceEpoch(
-          value.microsecondsSinceEpoch - micros,
-          isUtc: true);
-    }
-    return value;
-  }
-
-  Object? _compute(Object? value) => value == null
-      ? null
-      : _normalizeTime(kind, _fromZone(slow(_inZone(value))));
-
-  @override
-  Object? _valueAt(_FrameSegment chunk, int row) =>
-      _compute(source._valueAt(chunk, row));
-
-  @override
-  Series<Object?> _series(_FrameSegment chunk) {
-    final series = source._series(chunk);
-    final fast = this.fast;
-    if (fast != null && zone is! _Local && source._kind.isTemporal) {
-      return _fastSeries(series, fast);
-    }
-    return _seriesOf(name, kind, [
-      for (var row = 0; row < series.length; row++)
-        _compute(series.valueAt(row)),
-    ]);
-  }
-
-  Series<Object?> _fastSeries(Series<Object?> series, int Function(int) fast) {
-    final raw = _wholeValues(_untag(series));
-    final nulls = series.nulls;
-    final scale = _datesIn ? _microsPerDay : 1;
-    final shift = _shift;
-    final unshift = kind == ColumnKind.dateTimes ? shift : 0;
-    final length = raw.length;
-    if (_storageKind(kind) == ColumnKind.ints) {
-      final out = Int32List(length);
-      for (var i = 0; i < length; i++) {
-        if (nulls != null && nulls[i]) continue;
-        out[i] = fast(raw[i] * scale + shift);
-      }
-      return _retag(kind, IntSeries(name, IntTensor.wrap(out), nulls: nulls));
-    }
-    final out = Int64List(length);
-    for (var i = 0; i < length; i++) {
-      if (nulls != null && nulls[i]) continue;
-      out[i] = fast(raw[i] * scale + shift) - unshift;
-    }
-    return _retag(kind, LongSeries(name, LongTensor.wrap(out), nulls: nulls));
-  }
-
-  @override
-  bool operator ==(Object other) =>
-      other is _TimeMap &&
-      other.source == source &&
-      other.key == key &&
-      other.zone == zone &&
-      other.kind == kind;
-
-  @override
-  int get hashCode => Object.hash(_TimeMap, source, key, zone, kind);
-
-  @override
-  String toString() => '$source.$part';
-}
-
 // fast parts of stored microseconds, in UTC
 
-int _dayOf(int micros) => _floorDiv(micros, _microsPerDay);
+int _dayOf(int micros) => _floorDiv(micros, microsPerDay);
 
 int _yearOf(int micros) => _civilFromDays(_dayOf(micros)).$1;
 
@@ -364,9 +155,9 @@ int _weekdayOf(int days) => (days % 7 + 3) % 7 + 1;
 int _startOfDays(TimeUnit unit, int days) {
   final (year, month, _) = _civilFromDays(days);
   return switch (unit) {
-    TimeUnit.year => _daysFromCivil(year, 1, 1),
-    TimeUnit.quarter => _daysFromCivil(year, (month - 1) ~/ 3 * 3 + 1, 1),
-    TimeUnit.month => _daysFromCivil(year, month, 1),
+    TimeUnit.year => daysFromCivil(year, 1, 1),
+    TimeUnit.quarter => daysFromCivil(year, (month - 1) ~/ 3 * 3 + 1, 1),
+    TimeUnit.month => daysFromCivil(year, month, 1),
     TimeUnit.week => days - (_weekdayOf(days) - 1),
     _ => days,
   };
@@ -377,8 +168,8 @@ int _addMonthsDays(int days, int months) {
   final total = year * 12 + (month - 1) + months;
   final newYear = _floorDiv(total, 12);
   final newMonth = total % 12 + 1;
-  final last = _daysInMonth(newYear, newMonth);
-  return _daysFromCivil(newYear, newMonth, day < last ? day : last);
+  final last = daysInMonth(newYear, newMonth);
+  return daysFromCivil(newYear, newMonth, day < last ? day : last);
 }
 
 /// The parts of a date-time column or expression, read in one time zone.
@@ -394,13 +185,13 @@ int _addMonthsDays(int days, int months) {
 /// ```
 final class ZonedTime {
   final Expr<DateTime?> _source;
-  final _Zone _zone;
+  final Zone _zone;
 
   const ZonedTime._(this._source, this._zone);
 
   Expr<int?> _part(String name, int Function(DateTime value) slow,
           int Function(int micros) fast) =>
-      _TimeMap<int?>(_source, name, ColumnKind.longs, _zone,
+      TimeMap<int?>(_source, name, ColumnKind.longs, _zone,
           (value) => slow(value as DateTime),
           fast: fast);
 
@@ -426,16 +217,16 @@ final class ZonedTime {
   Expr<int?> get dayOfYear => _part(
           'dayOfYear',
           (v) =>
-              _daysFromCivil(v.year, v.month, v.day) -
-              _daysFromCivil(v.year, 1, 1) +
+              daysFromCivil(v.year, v.month, v.day) -
+              daysFromCivil(v.year, 1, 1) +
               1, (m) {
         final days = _dayOf(m);
-        return days - _daysFromCivil(_civilFromDays(days).$1, 1, 1) + 1;
+        return days - daysFromCivil(_civilFromDays(days).$1, 1, 1) + 1;
       });
 
   /// The hour, 0 to 23.
-  Expr<int?> get hour => _part(
-      'hour', (v) => v.hour, (m) => (m % _microsPerDay) ~/ _microsPerHour);
+  Expr<int?> get hour =>
+      _part('hour', (v) => v.hour, (m) => (m % microsPerDay) ~/ _microsPerHour);
 
   /// The minute, 0 to 59.
   Expr<int?> get minute => _part('minute', (v) => v.minute,
@@ -453,7 +244,7 @@ final class ZonedTime {
   ///
   /// The natural key for grouping by day: `frame.groupBy([at.local.date])`.
   Expr<DateTime?> get date =>
-      _TimeMap<DateTime?>(_source, 'date', ColumnKind.dates, _zone, (value) {
+      TimeMap<DateTime?>(_source, 'date', ColumnKind.dates, _zone, (value) {
         final v = value as DateTime;
         return DateTime.utc(v.year, v.month, v.day);
       }, fast: _dayOf);
@@ -468,15 +259,15 @@ final class ZonedTime {
   /// ```
   Expr<DateTime?> startOf(TimeUnit unit) {
     if (unit._isCalendar) {
-      return _TimeMap<DateTime?>(
+      return TimeMap<DateTime?>(
           _source, 'startOf_${unit.name}', ColumnKind.dates, _zone, (value) {
         final v = value as DateTime;
         return DateSeries.decode(
-            _startOfDays(unit, _daysFromCivil(v.year, v.month, v.day)));
+            _startOfDays(unit, daysFromCivil(v.year, v.month, v.day)));
       }, fast: (m) => _startOfDays(unit, _dayOf(m)));
     }
     final step = unit._micros!;
-    return _TimeMap<DateTime?>(
+    return TimeMap<DateTime?>(
         _source, 'startOf_${unit.name}', ColumnKind.dateTimes, _zone, (value) {
       final v = value as DateTime;
       if (unit == TimeUnit.hour) {
@@ -498,13 +289,13 @@ final class ZonedTime {
   /// month move back to its last day, so January 31 plus one month is
   /// the end of February.
   Expr<DateTime?> addMonths(int months) {
-    final kind = _source._kind == ColumnKind.dates
+    final kind = _source.resultKind == ColumnKind.dates
         ? ColumnKind.dates
         : ColumnKind.dateTimes;
-    return _TimeMap<DateTime?>(_source, 'addMonths', kind, _zone, (value) {
+    return TimeMap<DateTime?>(_source, 'addMonths', kind, _zone, (value) {
       final v = value as DateTime;
       final days =
-          _addMonthsDays(_daysFromCivil(v.year, v.month, v.day), months);
+          _addMonthsDays(daysFromCivil(v.year, v.month, v.day), months);
       final (y, m, d) = _civilFromDays(days);
       return v.isUtc
           ? DateTime.utc(
@@ -516,7 +307,7 @@ final class ZonedTime {
       final moved = _addMonthsDays(days, months);
       return kind == ColumnKind.dates
           ? moved
-          : moved * _microsPerDay + (m - days * _microsPerDay);
+          : moved * microsPerDay + (m - days * microsPerDay);
     }, key: ('addMonths', months));
   }
 
@@ -531,15 +322,15 @@ final class ZonedTime {
   /// at.local.format('EEE d MMM, HH:mm'); // Mon 11 Mar, 09:30
   /// ```
   Expr<String?> format([String? pattern]) {
-    final dates = _source._kind == ColumnKind.dates;
+    final dates = _source.resultKind == ColumnKind.dates;
     final format = pattern == null
         ? (dates ? DateTimeFormat._isoDate : DateTimeFormat.iso)
         : DateTimeFormat(pattern);
     final offset = switch (_zone) {
-      _Offset(:final micros) => Duration(microseconds: micros),
+      Offset(:final micros) => Duration(microseconds: micros),
       _ => null,
     };
-    return _TimeMap<String?>(
+    return TimeMap<String?>(
         _source,
         'format',
         ColumnKind.strings,
@@ -553,14 +344,14 @@ final class ZonedTime {
 /// Dates and times: parts, rounding, arithmetic and formatting, read in
 /// UTC. Use [local] or [atOffset] to read them in another time zone.
 extension DateTimeExpressions on Expr<DateTime?> {
-  ZonedTime get _utc => ZonedTime._(this, const _Utc());
+  ZonedTime get _utc => ZonedTime._(this, const Utc());
 
   /// The parts of these values, read in the device's time zone.
-  ZonedTime get local => ZonedTime._(this, const _Local());
+  ZonedTime get local => ZonedTime._(this, const Local());
 
   /// The parts of these values, read at a fixed [offset] from UTC.
   ZonedTime atOffset(Duration offset) =>
-      ZonedTime._(this, _Offset(offset.inMicroseconds));
+      ZonedTime._(this, Offset(offset.inMicroseconds));
 
   /// The year, in UTC.
   Expr<int?> get year => _utc.year;
@@ -634,41 +425,42 @@ extension DateTimeExpressions on Expr<DateTime?> {
   /// ```
   Expr<Duration?> difference(Object other) {
     final Expr<int?> right = switch (other) {
-      final DateTime value => _microsOf(this) - _microsOfValue(_kind, value),
+      final DateTime value =>
+        _microsOf(this) - _microsOfValue(resultKind, value),
       final Expr<DateTime?> expr when _sameTimeKind(this, expr) =>
         _microsOf(this) - _microsOf(expr),
       _ => throw ArgumentError.value('$other', 'other',
-          'Expected a DateTime or a ${_kind.label} expression'),
+          'Expected a DateTime or a ${resultKind.label} expression'),
     };
-    return _AsTime<Duration?>(right, ColumnKind.durations);
+    return AsTime<Duration?>(right, ColumnKind.durations);
   }
 }
 
 int _microsOfValue(ColumnKind kind, DateTime value) => kind == ColumnKind.dates
-    ? _encodeTime(kind, value) * _microsPerDay
+    ? encodeTime(kind, value) * microsPerDay
     : value.microsecondsSinceEpoch;
 
 bool _sameTimeKind(Expr<Object?> a, Expr<Object?> b) {
-  if (a._kind == b._kind) return true;
+  if (a.resultKind == b.resultKind) return true;
   throw ArgumentError.value(
       '$b',
       'other',
-      'Cannot mix ${a._kind.label} and ${b._kind.label} values; '
+      'Cannot mix ${a.resultKind.label} and ${b.resultKind.label} values; '
           'use .date to turn date-times into dates');
 }
 
 Expr<DateTime?> _shiftBy(Expr<DateTime?> source, Object duration, int sign) {
   if (duration is Duration) {
     final micros = duration.inMicroseconds * sign;
-    if (source._kind == ColumnKind.dates && micros % _microsPerDay == 0) {
-      return _AsTime(
-          _Raw<int?>(source) + micros ~/ _microsPerDay, ColumnKind.dates);
+    if (source.resultKind == ColumnKind.dates && micros % microsPerDay == 0) {
+      return AsTime(
+          Raw<int?>(source) + micros ~/ microsPerDay, ColumnKind.dates);
     }
-    return _AsTime(_microsOf(source) + micros, ColumnKind.dateTimes);
+    return AsTime(_microsOf(source) + micros, ColumnKind.dateTimes);
   }
   if (duration is Expr<Duration?>) {
-    final raw = _Raw<int?>(duration);
-    return _AsTime(sign > 0 ? _microsOf(source) + raw : _microsOf(source) - raw,
+    final raw = Raw<int?>(duration);
+    return AsTime(sign > 0 ? _microsOf(source) + raw : _microsOf(source) - raw,
         ColumnKind.dateTimes);
   }
   throw ArgumentError.value(
@@ -677,33 +469,33 @@ Expr<DateTime?> _shiftBy(Expr<DateTime?> source, Object duration, int sign) {
 
 /// Arithmetic and totals for durations, as in [Duration].
 extension DurationExpressions on Expr<Duration?> {
-  Expr<int?> get _micros => _Raw<int?>(this);
+  Expr<int?> get _micros => Raw<int?>(this);
 
   /// This plus [other], a [Duration] or a duration expression.
   Expr<Duration?> operator +(Object other) =>
-      _AsTime(_micros + _durationMicros(other), ColumnKind.durations);
+      AsTime(_micros + _durationMicros(other), ColumnKind.durations);
 
   /// This minus [other], a [Duration] or a duration expression.
   Expr<Duration?> operator -(Object other) =>
-      _AsTime(_micros - _durationMicros(other), ColumnKind.durations);
+      AsTime(_micros - _durationMicros(other), ColumnKind.durations);
 
   /// This [factor] times over.
   Expr<Duration?> operator *(int factor) =>
-      _AsTime(_micros * factor, ColumnKind.durations);
+      AsTime(_micros * factor, ColumnKind.durations);
 
   /// This split into [quotient] parts, rounded toward zero as in
   /// [Duration].
   Expr<Duration?> operator ~/(int quotient) =>
-      _AsTime(_micros ~/ quotient, ColumnKind.durations);
+      AsTime(_micros ~/ quotient, ColumnKind.durations);
 
   /// The negated duration.
-  Expr<Duration?> operator -() => _AsTime(-_micros, ColumnKind.durations);
+  Expr<Duration?> operator -() => AsTime(-_micros, ColumnKind.durations);
 
   /// The length without its sign.
-  Expr<Duration?> abs() => _AsTime(_micros.abs(), ColumnKind.durations);
+  Expr<Duration?> abs() => AsTime(_micros.abs(), ColumnKind.durations);
 
   /// Whole days, rounded toward zero as in [Duration.inDays].
-  Expr<int?> get inDays => _micros ~/ _microsPerDay;
+  Expr<int?> get inDays => _micros ~/ microsPerDay;
 
   /// Whole hours, rounded toward zero.
   Expr<int?> get inHours => _micros ~/ _microsPerHour;
@@ -721,15 +513,16 @@ extension DurationExpressions on Expr<Duration?> {
   Expr<int?> get inMicroseconds => _micros + 0;
 
   /// The total length, exact to the microsecond.
-  Agg<Duration> sum({String? as}) => Agg._(
-        [_AggPart(_micros, Monoids.wholeSum, _Kernel.sum)],
+  Agg<Duration> sum({String? as}) => Agg.internal(
+        [AggPart(_micros, Monoids.wholeSum, Kernel.sum)],
         (results) => Duration(microseconds: results[0] as int),
-        Column<Duration>._(as ?? '${name}_sum', ColumnKind.durations, false),
+        Column<Duration>.internal(
+            as ?? '${name}_sum', ColumnKind.durations, false),
       );
 
   /// The average length, or `null` when there are none.
-  Agg<Duration?> mean({String? as}) => Agg._(
-        [_AggPart.over(_micros, Derived.mean, _Kernel.mean)],
+  Agg<Duration?> mean({String? as}) => Agg.internal(
+        [AggPart.over(_micros, Derived.mean, Kernel.mean)],
         (results) {
           final mean = results[0] as double?;
           return mean == null ? null : Duration(microseconds: mean.round());
@@ -740,7 +533,7 @@ extension DurationExpressions on Expr<Duration?> {
 
 Object _durationMicros(Object other) => switch (other) {
       final Duration value => value.inMicroseconds,
-      final Expr<Duration?> expr => _Raw<int?>(expr),
+      final Expr<Duration?> expr => Raw<int?>(expr),
       _ => throw ArgumentError.value(
           other, 'other', 'Expected a Duration or a duration expression'),
     };
@@ -754,11 +547,11 @@ extension WholeTimeExpressions on Expr<int?> {
   /// final at = unixSeconds.toDateTime(TimeUnit.second);
   /// ```
   Expr<DateTime?> toDateTime(TimeUnit unit) =>
-      _AsTime(this * _fixedMicros(unit), ColumnKind.dateTimes);
+      AsTime(this * _fixedMicros(unit), ColumnKind.dateTimes);
 
   /// These numbers as durations of [unit]s.
   Expr<Duration?> toDuration(TimeUnit unit) =>
-      _AsTime(this * _fixedMicros(unit), ColumnKind.durations);
+      AsTime(this * _fixedMicros(unit), ColumnKind.durations);
 }
 
 int _fixedMicros(TimeUnit unit) =>
@@ -782,8 +575,8 @@ extension TextTimeExpressions on Expr<String?> {
   Expr<DateTime?> toDateTime(
       {List<String> formats = const [], bool local = false}) {
     final parsers = _parsers(formats);
-    return _TimeMap<DateTime?>(
-        this, 'dateTime', ColumnKind.dateTimes, const _Utc(), (value) {
+    return TimeMap<DateTime?>(
+        this, 'dateTime', ColumnKind.dateTimes, const Utc(), (value) {
       for (final parser in parsers) {
         final fields = parser._parse(value as String);
         if (fields != null) return fields.instant(local: local);
@@ -799,7 +592,7 @@ extension TextTimeExpressions on Expr<String?> {
   /// Text that fits no format gives a missing value.
   Expr<DateTime?> toDate({List<String> formats = const []}) {
     final parsers = _parsers(formats);
-    return _TimeMap<DateTime?>(this, 'date', ColumnKind.dates, const _Utc(),
+    return TimeMap<DateTime?>(this, 'date', ColumnKind.dates, const Utc(),
         (value) {
       for (final parser in parsers) {
         final fields = parser._parse(value as String);
@@ -818,33 +611,33 @@ List<DateTimeFormat> _parsers(List<String> formats) => formats.isEmpty
 
 // conditions
 
-Condition _compareTime(Expr<Object?> left, _Compare op, Object right) {
-  if (right is Expr<Object?> && right._kind.isTemporal) {
+Condition _compareTime(Expr<Object?> left, Compare op, Object right) {
+  if (right is Expr<Object?> && right.resultKind.isTemporal) {
     _sameTimeKind(left, right);
-    return _PairCompareCondition(_Raw<int?>(left), op, _Raw<int?>(right));
+    return PairCompareCondition(Raw<int?>(left), op, Raw<int?>(right));
   }
   if (right is DateTime || right is Duration) {
-    return _CompareCondition(
-        _Raw<int?>(left), op, _encodeTime(left._kind, right));
+    return CompareCondition(
+        Raw<int?>(left), op, encodeTime(left.resultKind, right));
   }
   throw ArgumentError.value(right, 'other',
-      'Compare ${left._kind.label} values with the same kind of value');
+      'Compare ${left.resultKind.label} values with the same kind of value');
 }
 
 /// Comparisons for dates and times, by moment for instants and by day for
 /// dates. Each takes a [DateTime] or an expression of the same kind.
 extension TimeConditions on Expr<DateTime?> {
   /// Rows after [other].
-  Condition gt(Object other) => _compareTime(this, _Compare.gt, other);
+  Condition gt(Object other) => _compareTime(this, Compare.gt, other);
 
   /// Rows at or after [other].
-  Condition gte(Object other) => _compareTime(this, _Compare.gte, other);
+  Condition gte(Object other) => _compareTime(this, Compare.gte, other);
 
   /// Rows before [other].
-  Condition lt(Object other) => _compareTime(this, _Compare.lt, other);
+  Condition lt(Object other) => _compareTime(this, Compare.lt, other);
 
   /// Rows at or before [other].
-  Condition lte(Object other) => _compareTime(this, _Compare.lte, other);
+  Condition lte(Object other) => _compareTime(this, Compare.lte, other);
 
   /// Rows after [other]; the same as [gt].
   Condition operator >(Object other) => gt(other);
@@ -872,16 +665,16 @@ extension TimeConditions on Expr<DateTime?> {
 /// expression.
 extension DurationConditions on Expr<Duration?> {
   /// Rows longer than [other].
-  Condition gt(Object other) => _compareTime(this, _Compare.gt, other);
+  Condition gt(Object other) => _compareTime(this, Compare.gt, other);
 
   /// Rows at least [other].
-  Condition gte(Object other) => _compareTime(this, _Compare.gte, other);
+  Condition gte(Object other) => _compareTime(this, Compare.gte, other);
 
   /// Rows shorter than [other].
-  Condition lt(Object other) => _compareTime(this, _Compare.lt, other);
+  Condition lt(Object other) => _compareTime(this, Compare.lt, other);
 
   /// Rows at most [other].
-  Condition lte(Object other) => _compareTime(this, _Compare.lte, other);
+  Condition lte(Object other) => _compareTime(this, Compare.lte, other);
 
   /// Rows longer than [other]; the same as [gt].
   Condition operator >(Object other) => gt(other);
@@ -910,7 +703,7 @@ extension TimeAggArithmetic on Agg<DateTime?> {
   Agg<Duration?> difference(Agg<DateTime?> other) => zip(
         other,
         (a, b) => a == null || b == null ? null : a.difference(b),
-        into: Column.durations('$_label - ${other._label}').nullable,
+        into: Column.durations('$label - ${other.label}').nullable,
       );
 }
 
@@ -956,7 +749,7 @@ final class _Fields {
   /// Whether the fields name a real date and time, such as no February 30.
   bool get valid {
     if (month < 1 || month > 12 || day < 1) return false;
-    if (day > _daysInMonth(year, month)) return false;
+    if (day > daysInMonth(year, month)) return false;
     return hour < 24 && minute < 60 && second < 60;
   }
 

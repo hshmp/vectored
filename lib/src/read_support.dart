@@ -1,31 +1,44 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'double_tensor.dart';
+import 'float_tensor.dart';
+import 'int_tensor.dart';
+import 'long_tensor.dart';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
+import 'series.dart';
+import 'text_series.dart';
+import 'expr.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 /// Reading tables from files: what every reader shares.
 ///
 /// Readers write each column's values in their stored form straight into
-/// a [_ColumnSink], with no per-value objects, then [_frameOfSinks] cuts
+/// a [ColumnSink], with no per-value objects, then [frameOfSinks] cuts
 /// the columns into chunks.
 
 /// One column's values gathered while reading, in stored form: whole
 /// numbers, decimals, flags, or text as UTF-8 bytes with offsets. Dates
 /// are days since 1970, date-times and durations microseconds.
-sealed class _ColumnSink {
+sealed class ColumnSink {
   final Column<Object?> column;
   int length = 0;
 
   // one byte per row, 1 where missing; made at the first missing value
   Uint8List? _missing;
 
-  _ColumnSink(this.column);
+  ColumnSink(this.column);
 
-  factory _ColumnSink.of(Column<Object?> column) =>
-      switch (_storageKind(column.kind)) {
-        ColumnKind.ints => _IntSink(column),
-        ColumnKind.longs => _LongSink(column),
-        ColumnKind.floats => _FloatSink(column),
-        ColumnKind.doubles => _DoubleSink(column),
-        ColumnKind.strings || ColumnKind.bytes => _TextSink(column),
-        ColumnKind.bools => _FlagSink(column),
+  factory ColumnSink.of(Column<Object?> column) =>
+      switch (storageKind(column.kind)) {
+        ColumnKind.ints => IntSink(column),
+        ColumnKind.longs => LongSink(column),
+        ColumnKind.floats => FloatSink(column),
+        ColumnKind.doubles => DoubleSink(column),
+        ColumnKind.strings || ColumnKind.bytes => TextSink(column),
+        ColumnKind.bools => FlagSink(column),
         _ => throw StateError('No storage for ${column.kind}'),
       };
 
@@ -71,30 +84,30 @@ sealed class _ColumnSink {
 
   /// Adds a copy of [from]'s row [row], as a dictionary lookup does;
   /// [from] holds values this column can take without loss.
-  void addCopy(_ColumnSink from, int row) {
+  void addCopy(ColumnSink from, int row) {
     final missing = from._missing;
     if (missing != null && row < missing.length && missing[row] != 0) {
       addNull();
       return;
     }
     switch ((this, from)) {
-      case (final _IntSink to, final _IntSink from):
+      case (final IntSink to, final IntSink from):
         to.add(from._data[row]);
-      case (final _LongSink to, final _IntSink from):
+      case (final LongSink to, final IntSink from):
         to.add(from._data[row]);
-      case (final _LongSink to, final _LongSink from):
+      case (final LongSink to, final LongSink from):
         to.add(from._data[row]);
-      case (final _FloatSink to, final _FloatSink from):
+      case (final FloatSink to, final FloatSink from):
         to.add(from._data[row]);
-      case (final _DoubleSink to, final _FloatSink from):
+      case (final DoubleSink to, final FloatSink from):
         to.add(from._data[row]);
-      case (final _DoubleSink to, final _DoubleSink from):
+      case (final DoubleSink to, final DoubleSink from):
         to.add(from._data[row]);
-      case (final _DoubleSink to, final _IntSink from):
+      case (final DoubleSink to, final IntSink from):
         to.add(from._data[row].toDouble());
-      case (final _FlagSink to, final _FlagSink from):
+      case (final FlagSink to, final FlagSink from):
         to.add(from._data[row] != 0);
-      case (final _TextSink to, final _TextSink from):
+      case (final TextSink to, final TextSink from):
         to.addBytes(
             from._bytes, row == 0 ? 0 : from._ends[row - 1], from._ends[row]);
       default:
@@ -181,7 +194,7 @@ sealed class _ColumnSink {
         if (missing[row] != 0) (nulls ??= Bitset(end - start)).set(row - start);
       }
     }
-    return _retag(column.kind, _build(start, end, nulls));
+    return retag(column.kind, _build(start, end, nulls));
   }
 
   Series<Object?> _build(int start, int end, Bitset? nulls);
@@ -198,10 +211,10 @@ sealed class _ColumnSink {
       Uint8List(size)..setRange(0, list.length, list);
 }
 
-final class _IntSink extends _ColumnSink {
+final class IntSink extends ColumnSink {
   Int32List _data = Int32List(0);
 
-  _IntSink(super.column);
+  IntSink(super.column);
 
   @override
   int get _capacity => _data.length;
@@ -219,7 +232,7 @@ final class _IntSink extends _ColumnSink {
   }
 
   void _grow() {
-    _data = Int32List(_ColumnSink._next(_data.length, length + 1))
+    _data = Int32List(ColumnSink._next(_data.length, length + 1))
       ..setRange(0, length, _data);
   }
 
@@ -242,7 +255,7 @@ final class _IntSink extends _ColumnSink {
   void addWholes(Int64List values, Uint8List? present, int count) {
     _markPage(present, count);
     if (length + count > _data.length) {
-      _data = Int32List(_ColumnSink._next(_data.length, length + count))
+      _data = Int32List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final data = _data;
@@ -270,7 +283,7 @@ final class _IntSink extends _ColumnSink {
   @override
   void _copy(Uint8List bytes, int start, int count) {
     if (length + count > _data.length) {
-      _data = Int32List(_ColumnSink._next(_data.length, length + count))
+      _data = Int32List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final values = (bytes.offsetInBytes + start) % 4 == 0
@@ -288,10 +301,10 @@ final class _IntSink extends _ColumnSink {
   }
 }
 
-final class _LongSink extends _ColumnSink {
+final class LongSink extends ColumnSink {
   Int64List _data = Int64List(0);
 
-  _LongSink(super.column);
+  LongSink(super.column);
 
   @override
   int get _capacity => _data.length;
@@ -303,7 +316,7 @@ final class _LongSink extends _ColumnSink {
   }
 
   void _grow([int more = 1]) {
-    _data = Int64List(_ColumnSink._next(_data.length, length + more))
+    _data = Int64List(ColumnSink._next(_data.length, length + more))
       ..setRange(0, length, _data);
   }
 
@@ -343,7 +356,7 @@ final class _LongSink extends _ColumnSink {
   @override
   void _copy(Uint8List bytes, int start, int count) {
     if (length + count > _data.length) {
-      _data = Int64List(_ColumnSink._next(_data.length, length + count))
+      _data = Int64List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final values = (bytes.offsetInBytes + start) % 8 == 0
@@ -361,10 +374,10 @@ final class _LongSink extends _ColumnSink {
   }
 }
 
-final class _FloatSink extends _ColumnSink {
+final class FloatSink extends ColumnSink {
   Float32List _data = Float32List(0);
 
-  _FloatSink(super.column);
+  FloatSink(super.column);
 
   @override
   int get _capacity => _data.length;
@@ -372,7 +385,7 @@ final class _FloatSink extends _ColumnSink {
   @pragma('vm:prefer-inline')
   void add(double value) {
     if (length == _data.length) {
-      _data = Float32List(_ColumnSink._next(_data.length, length + 1))
+      _data = Float32List(ColumnSink._next(_data.length, length + 1))
         ..setRange(0, length, _data);
     }
     _data[length++] = value;
@@ -388,12 +401,12 @@ final class _FloatSink extends _ColumnSink {
     }
   }
 
-  /// Adds [count] rows from [values], as for [_LongSink.addWholes].
+  /// Adds [count] rows from [values], as for [LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addDecimals(Float64List values, Uint8List? present, int count) {
     _markPage(present, count);
     if (length + count > _data.length) {
-      _data = Float32List(_ColumnSink._next(_data.length, length + count))
+      _data = Float32List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final data = _data;
@@ -413,7 +426,7 @@ final class _FloatSink extends _ColumnSink {
   @override
   void _copy(Uint8List bytes, int start, int count) {
     if (length + count > _data.length) {
-      _data = Float32List(_ColumnSink._next(_data.length, length + count))
+      _data = Float32List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final values = (bytes.offsetInBytes + start) % 4 == 0
@@ -431,10 +444,10 @@ final class _FloatSink extends _ColumnSink {
   }
 }
 
-final class _DoubleSink extends _ColumnSink {
+final class DoubleSink extends ColumnSink {
   Float64List _data = Float64List(0);
 
-  _DoubleSink(super.column);
+  DoubleSink(super.column);
 
   @override
   int get _capacity => _data.length;
@@ -442,7 +455,7 @@ final class _DoubleSink extends _ColumnSink {
   @pragma('vm:prefer-inline')
   void add(double value) {
     if (length == _data.length) {
-      _data = Float64List(_ColumnSink._next(_data.length, length + 1))
+      _data = Float64List(ColumnSink._next(_data.length, length + 1))
         ..setRange(0, length, _data);
     }
     _data[length++] = value;
@@ -458,12 +471,12 @@ final class _DoubleSink extends _ColumnSink {
     }
   }
 
-  /// Adds [count] rows from [values], as for [_LongSink.addWholes].
+  /// Adds [count] rows from [values], as for [LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addDecimals(Float64List values, Uint8List? present, int count) {
     _markPage(present, count);
     if (length + count > _data.length) {
-      _data = Float64List(_ColumnSink._next(_data.length, length + count))
+      _data = Float64List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final data = _data;
@@ -479,12 +492,12 @@ final class _DoubleSink extends _ColumnSink {
   }
 
   /// Adds [count] rows of whole numbers as decimals, as for
-  /// [_LongSink.addWholes].
+  /// [LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addWholes(Int64List values, Uint8List? present, int count) {
     _markPage(present, count);
     if (length + count > _data.length) {
-      _data = Float64List(_ColumnSink._next(_data.length, length + count))
+      _data = Float64List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final data = _data;
@@ -505,7 +518,7 @@ final class _DoubleSink extends _ColumnSink {
   @override
   void _copy(Uint8List bytes, int start, int count) {
     if (length + count > _data.length) {
-      _data = Float64List(_ColumnSink._next(_data.length, length + count))
+      _data = Float64List(ColumnSink._next(_data.length, length + count))
         ..setRange(0, length, _data);
     }
     final values = (bytes.offsetInBytes + start) % 8 == 0
@@ -523,10 +536,10 @@ final class _DoubleSink extends _ColumnSink {
   }
 }
 
-final class _FlagSink extends _ColumnSink {
+final class FlagSink extends ColumnSink {
   Uint8List _data = Uint8List(0);
 
-  _FlagSink(super.column);
+  FlagSink(super.column);
 
   @override
   int get _capacity => _data.length;
@@ -534,8 +547,8 @@ final class _FlagSink extends _ColumnSink {
   @pragma('vm:prefer-inline')
   void add(bool value) {
     if (length == _data.length) {
-      _data = _ColumnSink._grown(
-          _data, _ColumnSink._next(_data.length, length + 1));
+      _data =
+          ColumnSink._grown(_data, ColumnSink._next(_data.length, length + 1));
     }
     _data[length++] = value ? 1 : 0;
   }
@@ -546,7 +559,7 @@ final class _FlagSink extends _ColumnSink {
   @override
   void reserve(int rows) {
     if (length + rows > _data.length) {
-      _data = _ColumnSink._grown(_data, length + rows);
+      _data = ColumnSink._grown(_data, length + rows);
     }
   }
 
@@ -557,8 +570,8 @@ final class _FlagSink extends _ColumnSink {
   void copyBits(Uint8List bytes, int start, int count, int validity) {
     if (validity >= 0) _markValidity(bytes, validity, count);
     if (length + count > _data.length) {
-      _data = _ColumnSink._grown(
-          _data, _ColumnSink._next(_data.length, length + count));
+      _data = ColumnSink._grown(
+          _data, ColumnSink._next(_data.length, length + count));
     }
     final data = _data;
     for (var i = 0; i < count; i++) {
@@ -568,13 +581,13 @@ final class _FlagSink extends _ColumnSink {
   }
 
   /// Adds [count] rows, each true where its value is not 0, as for
-  /// [_LongSink.addWholes].
+  /// [LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addWholes(Int64List values, Uint8List? present, int count) {
     _markPage(present, count);
     if (length + count > _data.length) {
-      _data = _ColumnSink._grown(
-          _data, _ColumnSink._next(_data.length, length + count));
+      _data = ColumnSink._grown(
+          _data, ColumnSink._next(_data.length, length + count));
     }
     final data = _data;
     var next = 0;
@@ -595,13 +608,13 @@ final class _FlagSink extends _ColumnSink {
   }
 }
 
-final class _TextSink extends _ColumnSink {
+final class TextSink extends ColumnSink {
   Uint8List _bytes = Uint8List(0);
   int _used = 0;
   // where each row's text ends; row r spans [_ends[r - 1], _ends[r])
   Int32List _ends = Int32List(0);
 
-  _TextSink(super.column);
+  TextSink(super.column);
 
   @override
   int get _capacity => _ends.length;
@@ -615,12 +628,12 @@ final class _TextSink extends _ColumnSink {
 
   void _room(int bytes) {
     if (length == _ends.length) {
-      _ends = Int32List(_ColumnSink._next(_ends.length, length + 1))
+      _ends = Int32List(ColumnSink._next(_ends.length, length + 1))
         ..setRange(0, length, _ends);
     }
     if (_used + bytes > _bytes.length) {
-      _bytes = _ColumnSink._grown(
-          _bytes, _ColumnSink._next(_bytes.length, _used + bytes));
+      _bytes = ColumnSink._grown(
+          _bytes, ColumnSink._next(_bytes.length, _used + bytes));
     }
   }
 
@@ -646,7 +659,7 @@ final class _TextSink extends _ColumnSink {
   }
 
   /// Adds [count] rows: `source[starts[k], ends[k])` for the k-th present
-  /// row, as for [_LongSink.addWholes].
+  /// row, as for [LongSink.addWholes].
   @pragma('vm:unsafe:no-bounds-checks')
   void addRanges(Uint8List source, Int32List starts, Int32List ends,
       Uint8List? present, int count) {
@@ -663,12 +676,12 @@ final class _TextSink extends _ColumnSink {
       bytes += ends[k] - starts[k];
     }
     if (length + count > _ends.length) {
-      _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
+      _ends = Int32List(ColumnSink._next(_ends.length, length + count))
         ..setRange(0, length, _ends);
     }
     if (_used + bytes > _bytes.length) {
-      _bytes = _ColumnSink._grown(
-          _bytes, _ColumnSink._next(_bytes.length, _used + bytes));
+      _bytes = ColumnSink._grown(
+          _bytes, ColumnSink._next(_bytes.length, _used + bytes));
     }
     final out = _bytes;
     final ends_ = _ends;
@@ -718,12 +731,12 @@ final class _TextSink extends _ColumnSink {
       previous = offset;
     }
     if (length + count > _ends.length) {
-      _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
+      _ends = Int32List(ColumnSink._next(_ends.length, length + count))
         ..setRange(0, length, _ends);
     }
     if (_used + last - first > _bytes.length) {
-      _bytes = _ColumnSink._grown(
-          _bytes, _ColumnSink._next(_bytes.length, _used + last - first));
+      _bytes = ColumnSink._grown(
+          _bytes, ColumnSink._next(_bytes.length, _used + last - first));
     }
     _bytes.setRange(_used, _used + last - first, bytes, dataAt + first);
     final shift = _used - first;
@@ -768,12 +781,12 @@ final class _TextSink extends _ColumnSink {
       total += size;
     }
     if (length + count > _ends.length) {
-      _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
+      _ends = Int32List(ColumnSink._next(_ends.length, length + count))
         ..setRange(0, length, _ends);
     }
     if (_used + total > _bytes.length) {
-      _bytes = _ColumnSink._grown(
-          _bytes, _ColumnSink._next(_bytes.length, _used + total));
+      _bytes = ColumnSink._grown(
+          _bytes, ColumnSink._next(_bytes.length, _used + total));
     }
     final out = _bytes;
     final ends = _ends;
@@ -833,7 +846,7 @@ final class _TextSink extends _ColumnSink {
 
 /// Refuses binary columns for a text format such as CSV or JSON, which
 /// has no way to write raw bytes.
-void _refuseBytes(List<Column<Object?>> columns, String format) {
+void refuseBytes(List<Column<Object?>> columns, String format) {
   for (final column in columns) {
     if (column.kind == ColumnKind.bytes) {
       throw ArgumentError.value(
@@ -846,13 +859,13 @@ void _refuseBytes(List<Column<Object?>> columns, String format) {
 }
 
 /// Values a sink holds per row in a slot of [_exportedSink] numbers.
-const int _exportSlots = 6;
+const int exportSlots = 6;
 
 /// Copies [sink]'s values into native memory nothing frees yet, and
 /// writes where they are into `table[at, at + _exportSlots)`: rows, the
 /// values and their byte length, the missing marks, and for text the
 /// byte count and row ends. For workers handing columns back.
-void _exportSink(_ColumnSink sink, Int64List table, int at) {
+void exportSink(ColumnSink sink, Int64List table, int at) {
   int copy(TypedData data, int bytes) {
     final address = native.allocateRaw(bytes);
     native
@@ -870,17 +883,17 @@ void _exportSink(_ColumnSink sink, Int64List table, int at) {
   table[at + 4] =
       missing == null ? 0 : (missing.length < rows ? missing.length : rows);
   switch (sink) {
-    case _IntSink(:final _data):
+    case IntSink(:final _data):
       table[at + 1] = copy(_data, rows * 4);
-    case _LongSink(:final _data):
+    case LongSink(:final _data):
       table[at + 1] = copy(_data, rows * 8);
-    case _FloatSink(:final _data):
+    case FloatSink(:final _data):
       table[at + 1] = copy(_data, rows * 4);
-    case _DoubleSink(:final _data):
+    case DoubleSink(:final _data):
       table[at + 1] = copy(_data, rows * 8);
-    case _FlagSink(:final _data):
+    case FlagSink(:final _data):
       table[at + 1] = copy(_data, rows);
-    case _TextSink(:final _bytes, :final _used, :final _ends):
+    case TextSink(:final _bytes, :final _used, :final _ends):
       table[at + 1] = copy(_bytes, _used);
       table[at + 2] = _used;
       table[at + 5] = copy(_ends, rows * 4);
@@ -889,8 +902,8 @@ void _exportSink(_ColumnSink sink, Int64List table, int at) {
 
 /// A sink for [column] holding the values a worker exported at
 /// `table[at]`, which it now owns.
-_ColumnSink _adoptSink(Column<Object?> column, Int64List table, int at) {
-  final sink = _ColumnSink.of(column);
+ColumnSink adoptSink(Column<Object?> column, Int64List table, int at) {
+  final sink = ColumnSink.of(column);
   final rows = table[at];
   Uint8List bytes(int address, int length) =>
       native.adoptBytes(address, length);
@@ -898,17 +911,17 @@ _ColumnSink _adoptSink(Column<Object?> column, Int64List table, int at) {
     sink._missing = bytes(table[at + 3], table[at + 4]);
   }
   switch (sink) {
-    case _IntSink():
+    case IntSink():
       sink._data = bytes(table[at + 1], rows * 4).buffer.asInt32List(0, rows);
-    case _LongSink():
+    case LongSink():
       sink._data = bytes(table[at + 1], rows * 8).buffer.asInt64List(0, rows);
-    case _FloatSink():
+    case FloatSink():
       sink._data = bytes(table[at + 1], rows * 4).buffer.asFloat32List(0, rows);
-    case _DoubleSink():
+    case DoubleSink():
       sink._data = bytes(table[at + 1], rows * 8).buffer.asFloat64List(0, rows);
-    case _FlagSink():
+    case FlagSink():
       sink._data = bytes(table[at + 1], rows);
-    case _TextSink():
+    case TextSink():
       sink._used = table[at + 2];
       sink._bytes = bytes(table[at + 1], sink._used);
       sink._ends = bytes(table[at + 5], rows * 4).buffer.asInt32List(0, rows);
@@ -919,8 +932,8 @@ _ColumnSink _adoptSink(Column<Object?> column, Int64List table, int at) {
 
 /// A frame of [parts], each one list of sinks per column in the same
 /// order, read one after another; each part's rows make their own chunks.
-DataFrame _frameOfParts(
-  List<List<_ColumnSink>> parts, {
+DataFrame frameOfParts(
+  List<List<ColumnSink>> parts, {
   required int chunkSize,
   Iterable<Column<num?>>? tracked,
   WorkerPool? workers,
@@ -948,21 +961,22 @@ DataFrame _frameOfParts(
 }
 
 /// A frame holding the values gathered in [sinks], cut into chunks.
-DataFrame _frameOfSinks(
-  List<_ColumnSink> sinks, {
+DataFrame frameOfSinks(
+  List<ColumnSink> sinks, {
   required int chunkSize,
   Iterable<Column<num?>>? tracked,
   WorkerPool? workers,
 }) =>
-    _frameOfParts([sinks],
+    frameOfParts([sinks],
         chunkSize: chunkSize, tracked: tracked, workers: workers);
 
-extension on DataFrame {
+extension _FrameAppends on DataFrame {
   /// Adds a chunk of complete [series], keeping running totals current.
   void _appendChunk(Map<String, Series<Object?>> series) {
-    _addChunk(series);
-    final chunk = _chunks.last;
-    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+    addChunk(series);
+    final chunk = chunks.last;
+    for (final MapEntry(key: source, value: tracking)
+        in this.tracking.entries) {
       tracking.addChunk(chunk, source, null);
     }
   }
@@ -978,7 +992,7 @@ final List<double> _powersOfTen = [
 ];
 
 /// The decimal [unscaled] × 10^-[scale] as the nearest double.
-double _decimalDouble(int unscaled, int scale) {
+double decimalDouble(int unscaled, int scale) {
   // both exact as doubles, so one division rounds once
   if (scale >= 0 && scale <= 22 && unscaled.abs() < 1 << 53) {
     return unscaled / _powersOfTen[scale];
@@ -987,19 +1001,19 @@ double _decimalDouble(int unscaled, int scale) {
 }
 
 /// The decimal [unscaled] × 10^-[scale] as the nearest double.
-double _bigDecimalDouble(BigInt unscaled, int scale) =>
+double bigDecimalDouble(BigInt unscaled, int scale) =>
     double.parse('${unscaled}e${-scale}');
 
 /// The decimal [unscaled] × 10^-[scale] as a whole number; throws a
 /// [FormatException] naming [column] when it has a fraction or is past
 /// the range of [Column.longs].
-int _decimalLong(int unscaled, int scale, String column) {
+int decimalLong(int unscaled, int scale, String column) {
   if (scale == 0) return unscaled;
-  return _bigDecimalLong(BigInt.from(unscaled), scale, column);
+  return bigDecimalLong(BigInt.from(unscaled), scale, column);
 }
 
-/// As [_decimalLong], for an unscaled value of any size.
-int _bigDecimalLong(BigInt unscaled, int scale, String column) {
+/// As [decimalLong], for an unscaled value of any size.
+int bigDecimalLong(BigInt unscaled, int scale, String column) {
   var value = unscaled;
   if (scale > 0) {
     final divisor = BigInt.from(10).pow(scale);
@@ -1020,8 +1034,7 @@ int _bigDecimalLong(BigInt unscaled, int scale, String column) {
 
 /// The two's complement whole number in the [width] bytes at
 /// `bytes[at]`, most significant first when [bigEndian], else last.
-BigInt _bigWhole(Uint8List bytes, int at, int width,
-    {required bool bigEndian}) {
+BigInt bigWhole(Uint8List bytes, int at, int width, {required bool bigEndian}) {
   var value = BigInt.zero;
   for (var i = 0; i < width; i++) {
     final byte = bytes[bigEndian ? at + i : at + width - 1 - i];
@@ -1032,9 +1045,8 @@ BigInt _bigWhole(Uint8List bytes, int at, int width,
 }
 
 /// The two's complement whole number in the [width] bytes at
-/// `bytes[at]`, as for [_bigWhole]: as an int when it fits, else `null`.
-int? _smallWhole(Uint8List bytes, int at, int width,
-    {required bool bigEndian}) {
+/// `bytes[at]`, as for [bigWhole]: as an int when it fits, else `null`.
+int? smallWhole(Uint8List bytes, int at, int width, {required bool bigEndian}) {
   if (width == 0) return 0;
   final top = bytes[bigEndian ? at : at + width - 1];
   final fill = top >= 0x80 ? 0xFF : 0;
@@ -1053,7 +1065,7 @@ int? _smallWhole(Uint8List bytes, int at, int width,
 }
 
 /// The half-precision float with [bits].
-double _halfFloat(int bits) {
+double halfFloat(int bits) {
   final sign = bits & 0x8000 != 0 ? -1.0 : 1.0;
   final exponent = (bits >> 10) & 0x1F;
   final fraction = bits & 0x3FF;

@@ -1,4 +1,11 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'bitset.dart';
+import 'text_series.dart';
+import 'expr.dart';
+import 'schema.dart';
+import 'sort.dart';
+import 'data_frame.dart';
 
 /// A sorted index over one column or expression, kept up to date as the
 /// frame changes.
@@ -40,7 +47,7 @@ final class SortedIndex<T> {
   // ties are put in row order explicitly
   bool _edited = false;
 
-  SortedIndex._(this._frame, this.source);
+  SortedIndex.internal(this._frame, this.source);
 
   /// Every indexed row in order, smallest first unless [descending].
   DataFrameView ordered({bool descending = false}) {
@@ -92,8 +99,8 @@ final class SortedIndex<T> {
 
   /// Brings the index up to date with the frame before a query.
   void _refresh() {
-    _frame._flushPending();
-    if (_layout != _frame._layout) {
+    _frame.flushPending();
+    if (_layout != _frame.layout) {
       _rebuild();
       return;
     }
@@ -114,13 +121,13 @@ final class SortedIndex<T> {
       _tail = _tail.live();
       _tailSorted = _tail.length;
     }
-    final deletes = _frame._deletedCount - _deletedBaseline;
+    final deletes = _frame.deletedCounter - _deletedBaseline;
     if (deletes > 64 && deletes * 4 > entries) {
       _main = _main.withoutDeleted(_frame);
       _fresh = _fresh.withoutDeleted(_frame);
       _tail = _tail.withoutDeleted(_frame);
       _tailSorted = _tail.length;
-      _deletedBaseline = _frame._deletedCount;
+      _deletedBaseline = _frame.deletedCounter;
     }
   }
 
@@ -178,23 +185,23 @@ final class SortedIndex<T> {
 
   /// Indexes every live row from scratch.
   void _rebuild() {
-    _frame._flushPending();
+    _frame.flushPending();
     final run = _Run();
-    for (final chunk in _frame._chunks) {
-      run.addChunk(chunk, source, _frame._deleted[chunk.id]);
+    for (final chunk in _frame.chunks) {
+      run.addChunk(chunk, source, _frame.deleted[chunk.id]);
     }
     _edited = false;
     _main = run.sorted(this);
     _fresh = _Run();
     _tail = _Run();
     _tailSorted = 0;
-    _layout = _frame._layout;
-    _deletedBaseline = _frame._deletedCount;
+    _layout = _frame.layout;
+    _deletedBaseline = _frame.deletedCounter;
   }
 
   /// Notes a chunk the frame just added.
-  void _onChunkAdded(_FrameSegment chunk) {
-    if (_layout != _frame._layout) return;
+  void onChunkAdded(FrameSegment chunk) {
+    if (_layout != _frame.layout) return;
     _tail.addChunk(chunk, source, null);
   }
 
@@ -202,10 +209,10 @@ final class SortedIndex<T> {
 
   /// Retires the entry for [row] of [chunk] before its value is edited,
   /// while the old value can still be read.
-  void _beforeEdit(_FrameSegment chunk, int row) {
-    if (_layout != _frame._layout) return;
+  void beforeEdit(FrameSegment chunk, int row) {
+    if (_layout != _frame.layout) return;
     _edited = true;
-    final value = source._valueAt(chunk, row);
+    final value = source.valueAt(chunk, row);
     if (value == null) return;
     if (_tail.length > _tailLimit) _settleTail();
     final probe = _probe(value);
@@ -224,12 +231,12 @@ final class SortedIndex<T> {
     final end = sorted ? _bound(run, probe, true) : run.length;
     if (sorted && end - start > 8) {
       // equal values sit in row order: find the row by its position
-      final chunk = _frame._chunkPosition(segment);
+      final chunk = _frame.chunkPosition(segment);
       var low = start;
       var high = end;
       while (low < high) {
         final middle = (low + high) >> 1;
-        final at = _frame._chunkPosition(run.segments[middle]);
+        final at = _frame.chunkPosition(run.segments[middle]);
         if (at < chunk || (at == chunk && run.rows[middle] < row)) {
           low = middle + 1;
         } else {
@@ -262,9 +269,9 @@ final class SortedIndex<T> {
   }
 
   /// Adds the entry for [row] of [chunk] after its value was edited.
-  void _afterEdit(_FrameSegment chunk, int row) {
-    if (_layout != _frame._layout) return;
-    final value = source._valueAt(chunk, row);
+  void afterEdit(FrameSegment chunk, int row) {
+    if (_layout != _frame.layout) return;
+    final value = source.valueAt(chunk, row);
     if (value == null) return;
     final tail = _tail.._reserve(_tail.length + 1);
     tail.keys[tail.length] = _probe(value).$1;
@@ -288,16 +295,16 @@ final class SortedIndex<T> {
     final keyA = a.keys[i];
     final keyB = b.keys[j];
     if (keyA != keyB) return keyA < keyB ? -1 : 1;
-    if (!source._kind.isPacked) return 0;
+    if (!source.resultKind.isPacked) return 0;
     final (bytesA, startA, endA) = _text(a, i);
     final (bytesB, startB, endB) = _text(b, j);
-    return _compareBytes(bytesA, startA, endA, bytesB, startB, endB);
+    return compareBytes(bytesA, startA, endA, bytesB, startB, endB);
   }
 
   /// Orders two entries by where their rows sit in the frame.
   int _comparePosition(_Run a, int i, _Run b, int j) {
-    final chunkA = _frame._chunkPosition(a.segments[i]);
-    final chunkB = _frame._chunkPosition(b.segments[j]);
+    final chunkA = _frame.chunkPosition(a.segments[i]);
+    final chunkB = _frame.chunkPosition(b.segments[j]);
     if (chunkA != chunkB) return chunkA < chunkB ? -1 : 1;
     return a.rows[i].compareTo(b.rows[j]);
   }
@@ -306,18 +313,18 @@ final class SortedIndex<T> {
   /// entry reads the text it had, not its row's current text.
   (Uint8List, int, int) _text(_Run run, int i) {
     if (run.deadText?[i] case final old?) return (old, 0, old.length);
-    final segment = _frame._segment(run.segments[i]);
-    final text = _packedOf(source._series(segment));
+    final segment = _frame.segment(run.segments[i]);
+    final text = packedOf(source.series(segment));
     final row = run.rows[i];
     return (text.bytes, text.offsets[row], text.offsets[row + 1]);
   }
 
   /// A query value as a key, plus its bytes for text tie-breaks.
   (int, Uint8List?) _probe(Object value) {
-    final key = _KeyCodec.of(source._kind, value);
+    final key = KeyCodec.of(source.resultKind, value);
     return (
       key,
-      switch (source._kind) {
+      switch (source.resultKind) {
         ColumnKind.strings => utf8.encode(value as String),
         ColumnKind.bytes => Uint8List.fromList(value as Uint8List),
         _ => null,
@@ -337,7 +344,7 @@ final class SortedIndex<T> {
           run.keys[middle] < key ? -1 : (run.keys[middle] > key ? 1 : 0);
       if (order == 0 && bytes != null) {
         final (text, start, end) = _text(run, middle);
-        order = _compareBytes(text, start, end, bytes, 0, bytes.length);
+        order = compareBytes(text, start, end, bytes, 0, bytes.length);
       }
       if (order < 0 || (after && order == 0)) {
         low = middle + 1;
@@ -353,19 +360,19 @@ final class SortedIndex<T> {
   ///
   /// Rows with equal values always come out in the order they were added,
   /// in both directions, matching [DataFrame.sort].
-  List<_RowPointer> _walk(
+  List<RowPointer> _walk(
       List<int> starts, List<int> ends, bool descending, int? limit) {
     final runs = _runs;
-    final out = <_RowPointer>[];
+    final out = <RowPointer>[];
     bool full() => limit != null && out.length >= limit;
 
     void emit(_Run run, int at) {
       if (run.dead?.contains(at) ?? false) return;
       final segmentId = run.segments[at];
       final row = run.rows[at];
-      final deleted = _frame._deleted[segmentId];
+      final deleted = _frame.deleted[segmentId];
       if (deleted != null && deleted[row]) return;
-      out.add(_RowPointer(_frame._segment(segmentId), row));
+      out.add(RowPointer(_frame.segment(segmentId), row));
     }
 
     // emits `[from[r], to[r])` of every run in ascending order; older runs
@@ -418,8 +425,8 @@ final class SortedIndex<T> {
     return out;
   }
 
-  DataFrameView _view(List<_RowPointer> rows) =>
-      DataFrameView._(_frame, _frame._schema, rows);
+  DataFrameView _view(List<RowPointer> rows) =>
+      DataFrameView.internal(_frame, _frame.schema, rows);
 }
 
 /// Index entries in parallel arrays: sort key, segment id and row.
@@ -442,10 +449,10 @@ final class _Run {
   _Run._(this.keys, this.segments, this.rows, this.length);
 
   /// Appends the live, non-null rows of [chunk].
-  void addChunk(_FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
-    final series = source._series(chunk);
+  void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
+    final series = source.series(chunk);
     final nulls = series.nulls;
-    final chunkKeys = _chunkKeys(series);
+    final chunkKeys = chunkKeysOf(series);
     _reserve(length + chunk.length);
     for (var row = 0; row < chunk.length; row++) {
       if (deleted != null && deleted[row]) continue;
@@ -522,8 +529,8 @@ final class _Run {
       identity[i] = i;
     }
     final view = Int64List.sublistView(keys, 0, length);
-    if (!index.source._kind.isPacked) {
-      return _permuted(_radixSort(identity, view));
+    if (!index.source.resultKind.isPacked) {
+      return _permuted(radixSort(identity, view));
     }
 
     // text: resolve each entry's chunk once, then radix-sort byte slices
@@ -532,12 +539,12 @@ final class _Run {
     final textOf = Int32List(length);
     for (var i = 0; i < length; i++) {
       textOf[i] = textIndex.putIfAbsent(segments[i], () {
-        final segment = index._frame._segment(segments[i]);
-        texts.add(_packedOf(index.source._series(segment)));
+        final segment = index._frame.segment(segments[i]);
+        texts.add(packedOf(index.source.series(segment)));
         return texts.length - 1;
       });
     }
-    final refiner = _TextRefiner(
+    final refiner = TextRefiner(
         texts, textOf, Int32List.sublistView(rows, 0, length),
         descending: false);
     return _permuted(refiner.sort(identity, view, null));
@@ -601,7 +608,7 @@ final class _Run {
     final out = _Run().._reserve(length);
     for (var i = 0; i < length; i++) {
       if (dead?.contains(i) ?? false) continue;
-      final deleted = frame._deleted[segments[i]];
+      final deleted = frame.deleted[segments[i]];
       if (deleted != null && deleted[rows[i]]) continue;
       out.keys[out.length] = keys[i];
       out.segments[out.length] = segments[i];

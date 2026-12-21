@@ -1,4 +1,13 @@
-part of 'data_frame.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'io/read_tuning.dart';
+import 'parallel/native.dart' as native;
+import 'parallel/pool.dart';
+import 'expr.dart';
+import 'read_csv.dart';
+import 'read_support.dart';
+import 'schema.dart';
+import 'data_frame.dart';
 
 // Reading JSON records straight from bytes into typed columns: a top-level
 // array of objects, or objects one after another as in JSON Lines. Each
@@ -6,7 +15,7 @@ part of 'data_frame.dart';
 // sinks as they are parsed, with no Dart object per value.
 
 /// Reads JSON [bytes] into a frame of [columns]; see [DataFrame.fromJson].
-DataFrame _readJson(
+DataFrame readJson(
   Uint8List bytes,
   List<Column<Object?>> columns, {
   required int chunkSize,
@@ -14,19 +23,19 @@ DataFrame _readJson(
   WorkerPool? workers,
 }) {
   if (columns.isEmpty) throw ArgumentError('Read at least one column');
-  _refuseBytes(columns, 'JSON');
+  refuseBytes(columns, 'JSON');
   if (workers != null &&
       !workers.isClosed &&
       bytes.length >= poolReadThreshold) {
     final parts = _readJsonPooled(bytes, columns, workers);
     if (parts != null) {
-      return _frameOfParts(parts,
+      return frameOfParts(parts,
           chunkSize: chunkSize, tracked: tracked, workers: workers);
     }
   }
   final reader = _JsonReader(bytes, columns);
   reader.readAll();
-  return _frameOfSinks(reader.sinks,
+  return frameOfSinks(reader.sinks,
       chunkSize: chunkSize, tracked: tracked, workers: workers);
 }
 
@@ -59,7 +68,7 @@ int _jsonRecordStart(Uint8List bytes, int at) {
 /// Records one after another in [bytes], read on [pool]: one list of
 /// sinks per worker, in order; `null` to read on one core instead, for a
 /// top-level array or when a worker fails.
-List<List<_ColumnSink>>? _readJsonPooled(
+List<List<ColumnSink>>? _readJsonPooled(
     Uint8List bytes, List<Column<Object?>> columns, WorkerPool pool) {
   var first = bytes.length >= 3 && bytes[0] == 0xEF ? 3 : 0;
   while (first < bytes.length && bytes[first] <= 0x20) {
@@ -72,7 +81,7 @@ List<List<_ColumnSink>>? _readJsonPooled(
       : bytes;
   final address = native.addressOf(shared)!;
   final parts = pool.size;
-  final slots = 2 + columns.length * _exportSlots;
+  final slots = 2 + columns.length * exportSlots;
   final table = native.ownedInt64(parts * slots);
   final tableAt = native.addressOf(table)!;
   try {
@@ -92,7 +101,7 @@ List<List<_ColumnSink>>? _readJsonPooled(
           out[i * slots] = from;
           out[i * slots + 1] = reader.pos;
           for (var c = 0; c < columns.length; c++) {
-            _exportSink(reader.sinks[c], out, i * slots + 2 + c * _exportSlots);
+            exportSink(reader.sinks[c], out, i * slots + 2 + c * exportSlots);
           }
         },
     ], keepAlive: [
@@ -106,7 +115,7 @@ List<List<_ColumnSink>>? _readJsonPooled(
     for (var i = 0; i < parts; i++)
       [
         for (var c = 0; c < columns.length; c++)
-          _adoptSink(columns[c], table, i * slots + 2 + c * _exportSlots),
+          adoptSink(columns[c], table, i * slots + 2 + c * exportSlots),
       ],
   ];
   return result;
@@ -114,7 +123,7 @@ List<List<_ColumnSink>>? _readJsonPooled(
 
 final class _JsonReader {
   final Uint8List bytes;
-  final List<_ColumnSink> sinks;
+  final List<ColumnSink> sinks;
   final List<ColumnKind> kinds;
   final List<Uint8List> names;
   final Uint8List _seen;
@@ -124,7 +133,7 @@ final class _JsonReader {
   Uint8List _scratch = Uint8List(64);
 
   _JsonReader(this.bytes, List<Column<Object?>> columns)
-      : sinks = [for (final column in columns) _ColumnSink.of(column)],
+      : sinks = [for (final column in columns) ColumnSink.of(column)],
         kinds = [for (final column in columns) column.kind],
         names = [for (final column in columns) utf8.encode(column.name)],
         _seen = Uint8List(columns.length) {
@@ -407,14 +416,14 @@ final class _JsonReader {
         }
         switch (kind) {
           case ColumnKind.strings:
-            (sink as _TextSink).addBytes(source, from, to);
+            (sink as TextSink).addBytes(source, from, to);
           case ColumnKind.dates:
-            (sink as _IntSink).add(_parseDate(source, from, to));
+            (sink as IntSink).add(parseDate(source, from, to));
           case ColumnKind.dateTimes:
-            (sink as _LongSink).add(_parseDateTime(source, from, to));
+            (sink as LongSink).add(parseDateTime(source, from, to));
           default:
             throw FormatException('Expected ${_kindName(kind)}, found the text '
-                '${_shown(source, from, to)}');
+                '${shown(source, from, to)}');
         }
         return;
       }
@@ -436,21 +445,21 @@ final class _JsonReader {
           case ColumnKind.ints || ColumnKind.longs || ColumnKind.durations:
             if (!whole) {
               throw FormatException(
-                  '${_shown(bytes, start, pos)} is not a whole number');
+                  '${shown(bytes, start, pos)} is not a whole number');
             }
-            final value = _parseWhole(bytes, start, pos);
-            if (sink is _IntSink) {
+            final value = parseWhole(bytes, start, pos);
+            if (sink is IntSink) {
               sink.add(value);
             } else {
-              (sink as _LongSink).add(value);
+              (sink as LongSink).add(value);
             }
           case ColumnKind.doubles:
-            (sink as _DoubleSink).add(_parseDecimal(bytes, start, pos));
+            (sink as DoubleSink).add(parseDecimal(bytes, start, pos));
           case ColumnKind.floats:
-            (sink as _FloatSink).add(_parseDecimal(bytes, start, pos));
+            (sink as FloatSink).add(parseDecimal(bytes, start, pos));
           default:
             throw FormatException('Expected ${_kindName(kind)}, found the '
-                'number ${_shown(bytes, start, pos)}');
+                'number ${shown(bytes, start, pos)}');
         }
         return;
       }
@@ -459,7 +468,7 @@ final class _JsonReader {
           throw FormatException('Expected ${_kindName(kind)}, found '
               '${byte == 0x74 ? 'true' : 'false'}');
         }
-        (sink as _FlagSink).add(byte == 0x74);
+        (sink as FlagSink).add(byte == 0x74);
         return;
       }
       if (_word('null')) {
