@@ -1279,6 +1279,10 @@ final class VectoredWriter {
   void close() {
     if (_closed) return;
     _closed = true;
+    // what the footer names reaches the disk before the footer does: a
+    // disk may store writes out of order, and a footer stored first would
+    // name blocks that are not there
+    _file.flush();
     _writer.finish();
     _file.flush();
     _file.close();
