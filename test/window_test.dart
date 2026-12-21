@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:test/test.dart';
@@ -170,4 +171,27 @@ void main() {
             by: Column.dateTimes('other')),
         throwsArgumentError);
   });
+
+  test('a windowed table checkpoints to its .vctr file and reopens', () {
+    final folder = Directory.systemTemp.createTempSync('vectored_window');
+    addTearDown(() => folder.deleteSync(recursive: true));
+    final path = '${folder.path}/feed.vctr';
+    final first = DataFrame.of([
+      team.of(['a', 'b']),
+      value.of([1, 2]),
+    ], chunkSize: 4);
+    File(path).writeAsBytesSync(first.toVectored());
+
+    final feed = VectoredFile.open(path)..keepLast(5);
+    for (var i = 3; i <= 20; i++) {
+      feed.add((r) => r
+        ..set(team, i.isEven ? 'a' : 'b')
+        ..set(value, i));
+      if (i % 6 == 0) feed.saveChanges(); // a checkpoint now and then
+    }
+    feed.saveChanges();
+    final reopened = VectoredFile.open(path);
+    expect(reopened.values(value), [16, 17, 18, 19, 20]);
+    expect(reopened.sum(value), feed.sum(value));
+  }, testOn: 'vm');
 }

@@ -10,11 +10,11 @@ import 'dart:typed_data';
 /// a + b;        // Vector([5.0, 7.0, 9.0])
 /// a * 2;        // Vector([2.0, 4.0, 6.0])
 /// a.dot(b);     // 32.0
-/// a.magnitude;  // the length of the arrow, √14
+/// a.length;     // the length of the arrow, √14
 /// ```
 ///
 /// Vectors never change: every operation gives a new one. Combining two
-/// vectors of different lengths throws. Scale with the number on the
+/// vectors of different [dimensions] throws. Scale with the number on the
 /// right, `a * 2`, as Dart's numbers cannot multiply a vector.
 final class Vector {
   final Float64List _values;
@@ -25,23 +25,24 @@ final class Vector {
   Vector(Iterable<num> values)
       : _values = Float64List.fromList([for (final v in values) v.toDouble()]);
 
-  /// A vector of [length] zeros.
-  Vector.zero(int length) : _values = Float64List(length);
+  /// A vector of [dimensions] zeros.
+  Vector.zero(int dimensions) : _values = Float64List(dimensions);
 
-  /// A vector of [length] copies of [value].
-  Vector.filled(int length, num value)
-      : _values = Float64List(length)..fillRange(0, length, value.toDouble());
+  /// A vector of [dimensions] copies of [value].
+  Vector.filled(int dimensions, num value)
+      : _values = Float64List(dimensions)
+          ..fillRange(0, dimensions, value.toDouble());
 
   /// How many numbers the vector holds.
-  int get length => _values.length;
+  int get dimensions => _values.length;
 
   /// The number at [index].
   double operator [](int index) => _values[index];
 
   /// This vector plus [other], number by number.
   Vector operator +(Vector other) {
-    _sameLength(other);
-    final out = Float64List(length);
+    _sameDimensions(other);
+    final out = Float64List(dimensions);
     for (var i = 0; i < out.length; i++) {
       out[i] = _values[i] + other._values[i];
     }
@@ -50,8 +51,8 @@ final class Vector {
 
   /// This vector minus [other], number by number.
   Vector operator -(Vector other) {
-    _sameLength(other);
-    final out = Float64List(length);
+    _sameDimensions(other);
+    final out = Float64List(dimensions);
     for (var i = 0; i < out.length; i++) {
       out[i] = _values[i] - other._values[i];
     }
@@ -60,7 +61,7 @@ final class Vector {
 
   /// This vector pointing the other way.
   Vector operator -() {
-    final out = Float64List(length);
+    final out = Float64List(dimensions);
     for (var i = 0; i < out.length; i++) {
       out[i] = -_values[i];
     }
@@ -70,7 +71,7 @@ final class Vector {
   /// This vector scaled by [factor].
   Vector operator *(num factor) {
     final f = factor.toDouble();
-    final out = Float64List(length);
+    final out = Float64List(dimensions);
     for (var i = 0; i < out.length; i++) {
       out[i] = _values[i] * f;
     }
@@ -80,7 +81,7 @@ final class Vector {
   /// This vector divided by [divisor].
   Vector operator /(num divisor) {
     final d = divisor.toDouble();
-    final out = Float64List(length);
+    final out = Float64List(dimensions);
     for (var i = 0; i < out.length; i++) {
       out[i] = _values[i] / d;
     }
@@ -89,7 +90,7 @@ final class Vector {
 
   /// The dot product: the sum of the numbers multiplied pairwise.
   double dot(Vector other) {
-    _sameLength(other);
+    _sameDimensions(other);
     var total = 0.0;
     for (var i = 0; i < _values.length; i++) {
       total += _values[i] * other._values[i];
@@ -99,32 +100,53 @@ final class Vector {
 
   /// The length of the arrow the vector draws: the square root of its dot
   /// product with itself.
-  double get magnitude => math.sqrt(dot(this));
+  double get length => math.sqrt(squaredLength);
 
-  /// The same direction with a magnitude of 1; throws for a zero vector.
+  /// The length multiplied by itself, with no square root taken: enough to
+  /// compare lengths, as longer vectors have larger squared lengths.
+  ///
+  /// ```dart
+  /// // which point is nearer, without two square roots
+  /// (p - a).squaredLength < (p - b).squaredLength;
+  /// ```
+  double get squaredLength => dot(this);
+
+  /// The same direction with a length of 1; throws for a zero vector.
   Vector get unit {
-    final size = magnitude;
+    final size = length;
     if (size == 0) throw StateError('A zero vector has no direction');
     return this / size;
   }
 
   /// How far the tip of [other] is from the tip of this vector.
-  double distanceTo(Vector other) => (this - other).magnitude;
+  double distanceTo(Vector other) => (this - other).length;
+
+  /// The shadow this vector casts on the line of [onto]: the part of it
+  /// pointing along [onto]. Throws when [onto] is a zero vector.
+  ///
+  /// ```dart
+  /// Vector([2, 3]).projectOnto(Vector([1, 0])); // Vector([2.0, 0.0])
+  /// ```
+  Vector projectOnto(Vector onto) {
+    final size = onto.squaredLength;
+    if (size == 0) throw StateError('A zero vector has no line to project on');
+    return onto * (dot(onto) / size);
+  }
 
   /// The numbers, as a new list.
   List<double> toList() => List<double>.of(_values);
 
-  void _sameLength(Vector other) {
-    if (other.length != length) {
+  void _sameDimensions(Vector other) {
+    if (other.dimensions != dimensions) {
       throw ArgumentError.value(other, 'other',
-          'Has ${other.length} numbers where this vector has $length');
+          'Has ${other.dimensions} numbers where this vector has $dimensions');
     }
   }
 
   @override
   bool operator ==(Object other) {
-    if (other is! Vector || other.length != length) return false;
-    for (var i = 0; i < length; i++) {
+    if (other is! Vector || other.dimensions != dimensions) return false;
+    for (var i = 0; i < dimensions; i++) {
       if (_values[i] != other._values[i]) return false;
     }
     return true;

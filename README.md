@@ -762,6 +762,7 @@ final b = Vector([4, 5, 6]);
 a + b;                    // Vector([5.0, 7.0, 9.0])
 a * 2;                    // Vector([2.0, 4.0, 6.0])
 a.dot(b);                 // 32.0
-Vector([3, 4]).magnitude; // 5.0
+Vector([3, 4]).length;    // 5.0
+Vector([2, 3]).projectOnto(Vector([1, 0])); // Vector([2.0, 0.0])
 ```
 

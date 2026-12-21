@@ -14,14 +14,19 @@ void main() {
       expect(-a, Vector([-1, -2, -3]));
       expect(a * 2, Vector([2, 4, 6]));
       expect(Vector([1, 2]) / 3, Vector([1 / 3, 2 / 3]));
-      expect(a.length, 3);
+      expect(a.dimensions, 3);
       expect(a[1], 2.0);
       expect(a.toList(), [1.0, 2.0, 3.0]);
     });
 
-    test('dot product, magnitude, unit and distance', () {
+    test('dot product, length, projection, unit and distance', () {
       expect(a.dot(b), 32.0);
-      expect(Vector([3, 4]).magnitude, 5.0);
+      expect(Vector([3, 4]).length, 5.0);
+      expect(Vector([3, 4]).squaredLength, 25.0);
+      expect(Vector([2, 3]).projectOnto(Vector([1, 0])), Vector([2, 0]));
+      expect(Vector([2, 2]).projectOnto(Vector([0, 5])), Vector([0, 2]));
+      expect(Vector([1, 1]).projectOnto(Vector([1, -1])), Vector([0, 0]));
+      expect(() => a.projectOnto(Vector.zero(3)), throwsStateError);
       expect(Vector([3, 4]).unit, Vector([0.6, 0.8]));
       expect(Vector([0, 0]).distanceTo(Vector([3, 4])), 5.0);
       expect(() => Vector.zero(2).unit, throwsStateError);
