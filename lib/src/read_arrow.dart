@@ -1,7 +1,7 @@
 part of 'data_frame.dart';
 
 // Reading Apache Arrow IPC data, the file format (Feather v2) and the
-// stream format, uncompressed. Flat columns of numbers, flags, text,
+// stream format, uncompressed or with LZ4 or Zstandard batches. Flat columns of numbers, flags, text,
 // dates, times and durations are read, including dictionary-encoded text
 // as written for categoricals. Metadata is FlatBuffers, read in place.
 
@@ -432,31 +432,102 @@ final class _ArrowReader {
 /// One record batch being read field by field, in schema order.
 final class _Batch {
   final _ArrowReader reader;
-  final _Flat flat;
-  final int body;
+  final _Flat flat; // the metadata
   final int length;
   final int nodes;
-  final int buffers;
   final int variadic; // counts of variadic buffers, per view field
   final int variadicCount;
+  // the bytes the buffers are in, the file's own unless the batch was
+  // compressed, with where each buffer starts and how long it is
+  final Uint8List source;
+  final _Flat values;
+  final Int64List starts;
+  final Int64List lengths;
   int node = 0;
   int buffer = 0;
   int view = 0;
 
-  _Batch._(this.reader, this.flat, this.body, this.length, this.nodes,
-      this.buffers, this.variadic, this.variadicCount);
+  _Batch._(this.reader, this.flat, this.length, this.nodes, this.variadic,
+      this.variadicCount, this.source, this.values, this.starts, this.lengths);
 
   factory _Batch(_ArrowReader reader, int header, int body) {
     final flat = reader.flat;
-    if (flat.tableOf(header, 3) != 0) {
-      throw const FormatException('Compressed Arrow data is not supported '
-          'yet; write it uncompressed');
-    }
     final (nodes, _) = flat.vectorOf(header, 1);
-    final (buffers, _) = flat.vectorOf(header, 2);
+    final (buffers, count) = flat.vectorOf(header, 2);
     final (variadic, variadicCount) = flat.vectorOf(header, 4);
-    return _Batch._(reader, flat, body, flat.int64Of(header, 0, 0), nodes,
-        buffers, variadic, variadicCount);
+    final starts = Int64List(count);
+    final lengths = Int64List(count);
+    for (var i = 0; i < count; i++) {
+      starts[i] = body + flat.i64(buffers + 16 * i);
+      lengths[i] = flat.i64(buffers + 16 * i + 8);
+      if (starts[i] < body ||
+          lengths[i] < 0 ||
+          starts[i] + lengths[i] > reader.bytes.length) {
+        throw const FormatException('An Arrow buffer runs past its body');
+      }
+    }
+    var source = reader.bytes;
+    var values = flat;
+    final compression = flat.tableOf(header, 3);
+    if (compression != 0) {
+      source = _decompressed(
+          reader.bytes, flat.uint8Of(compression, 0, 0), starts, lengths);
+      values = _Flat(source);
+    }
+    return _Batch._(reader, flat, flat.int64Of(header, 0, 0), nodes, variadic,
+        variadicCount, source, values, starts, lengths);
+  }
+
+  /// Every buffer of a compressed batch decompressed with [codec], 0 for
+  /// LZ4 frames and 1 for Zstandard, into one new list, each starting on
+  /// a multiple of 8; [starts] and [lengths] are moved to match.
+  static Uint8List _decompressed(
+      Uint8List bytes, int codec, Int64List starts, Int64List lengths) {
+    if (codec != 0 && codec != 1) {
+      throw FormatException('Arrow compression codec $codec is not supported');
+    }
+    final parts = <Uint8List>[];
+    var total = 0;
+    for (var i = 0; i < starts.length; i++) {
+      final start = starts[i];
+      final stored = lengths[i];
+      Uint8List part;
+      if (stored == 0) {
+        part = Uint8List(0);
+      } else {
+        // each buffer starts with its length uncompressed, or -1 when it
+        // was left as it is
+        if (stored < 8) {
+          throw const FormatException('An Arrow buffer is cut short');
+        }
+        final size = ByteData.sublistView(bytes, start, start + 8)
+            .getInt64(0, Endian.little);
+        if (size == -1) {
+          part = Uint8List.sublistView(bytes, start + 8, start + stored);
+        } else if (size < 0 || size > 1 << 40) {
+          throw const FormatException('An Arrow buffer is corrupt');
+        } else if (codec == 0) {
+          part = unlz4Frame(bytes, size, start + 8, start + stored);
+        } else {
+          part =
+              unzstd(Uint8List.sublistView(bytes, start + 8, start + stored));
+          if (part.length != size) {
+            throw const FormatException('An Arrow buffer is corrupt');
+          }
+        }
+      }
+      parts.add(part);
+      total += (part.length + 7) & ~7;
+    }
+    final out = Uint8List(total);
+    var at = 0;
+    for (var i = 0; i < parts.length; i++) {
+      out.setRange(at, at + parts[i].length, parts[i]);
+      starts[i] = at;
+      lengths[i] = parts[i].length;
+      at += (parts[i].length + 7) & ~7;
+    }
+    return out;
   }
 
   /// The next field node: its length and null count.
@@ -465,10 +536,13 @@ final class _Batch {
     return (flat.i64(at), flat.i64(at + 8));
   }
 
-  /// The next buffer: where it starts in the data, and its byte length.
+  /// The next buffer: where it starts in [source], and its byte length.
   (int, int) _buffer() {
-    final at = buffers + 16 * buffer++;
-    return (body + flat.i64(at), flat.i64(at + 8));
+    if (buffer >= starts.length) {
+      throw const FormatException('An Arrow batch has too few buffers');
+    }
+    final at = buffer++;
+    return (starts[at], lengths[at]);
   }
 
   int _variadicBuffers() =>
@@ -505,7 +579,7 @@ final class _Batch {
     bool missing(int row) =>
         nullCount > 0 &&
         validityLength > 0 &&
-        flat.u8(validity + (row >> 3)) & (1 << (row & 7)) == 0;
+        values.u8(validity + (row >> 3)) & (1 << (row & 7)) == 0;
     final t = field.typeTable;
 
     if (field.dictionaryId >= 0) {
@@ -515,7 +589,7 @@ final class _Batch {
         throw FormatException('Column ${field.name} uses a dictionary that '
             'never came');
       }
-      final (values, offsets) = dictionary;
+      final (words, offsets) = dictionary;
       final text = sink as _TextSink;
       final width = field.indexWidth;
       for (var row = 0; row < count; row++) {
@@ -524,12 +598,12 @@ final class _Batch {
           continue;
         }
         final index = switch (width) {
-          8 => flat.u8(indices + row),
-          16 => flat.u16(indices + row * 2),
-          64 => flat.i64(indices + row * 8),
-          _ => flat.u32(indices + row * 4),
+          8 => values.u8(indices + row),
+          16 => values.u16(indices + row * 2),
+          64 => values.i64(indices + row * 8),
+          _ => values.u32(indices + row * 4),
         };
-        text.addBytes(values, offsets[index], offsets[index + 1]);
+        text.addBytes(words, offsets[index], offsets[index + 1]);
       }
       return;
     }
@@ -550,12 +624,12 @@ final class _Batch {
     };
     if (direct) {
       final (data, _) = _buffer();
-      sink.copyStored(reader.bytes, data, count, validityAt);
+      sink.copyStored(source, data, count, validityAt);
       return;
     }
     if (field.type == _arrowBool && sink is _FlagSink) {
       final (data, _) = _buffer();
-      sink.copyBits(reader.bytes, data, count, validityAt);
+      sink.copyBits(source, data, count, validityAt);
       return;
     }
     if (field.type == _arrowUtf8View && sink is _TextSink) {
@@ -563,13 +637,13 @@ final class _Batch {
       final buffers = [
         for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
       ];
-      sink.copyViews(reader.bytes, views, buffers, count, validityAt);
+      sink.copyViews(source, views, buffers, count, validityAt);
       return;
     }
     if (field.type == _arrowUtf8 && sink is _TextSink) {
       final (offsets, _) = _buffer();
       final (data, _) = _buffer();
-      sink.copyText(reader.bytes, offsets, data, count, validityAt);
+      sink.copyText(source, offsets, data, count, validityAt);
       return;
     }
 
@@ -584,13 +658,13 @@ final class _Batch {
             continue;
           }
           final value = switch ((bits, signed)) {
-            (8, true) => flat.data.getInt8(data + row),
-            (8, false) => flat.u8(data + row),
-            (16, true) => flat.i16(data + row * 2),
-            (16, false) => flat.u16(data + row * 2),
-            (32, true) => flat.i32(data + row * 4),
-            (32, false) => flat.u32(data + row * 4),
-            _ => flat.i64(data + row * 8),
+            (8, true) => values.data.getInt8(data + row),
+            (8, false) => values.u8(data + row),
+            (16, true) => values.i16(data + row * 2),
+            (16, false) => values.u16(data + row * 2),
+            (32, true) => values.i32(data + row * 4),
+            (32, false) => values.u32(data + row * 4),
+            _ => values.i64(data + row * 8),
           };
           if (bits == 64 && !signed && value < 0) {
             throw FormatException('Column ${field.name} holds a value past '
@@ -607,8 +681,8 @@ final class _Batch {
             continue;
           }
           final value = single
-              ? flat.data.getFloat32(data + row * 4, Endian.little)
-              : flat.data.getFloat64(data + row * 8, Endian.little);
+              ? values.data.getFloat32(data + row * 4, Endian.little)
+              : values.data.getFloat64(data + row * 8, Endian.little);
           if (sink is _DoubleSink) {
             sink.add(value);
           } else {
@@ -623,24 +697,24 @@ final class _Batch {
             sink.addNull();
             continue;
           }
-          flags.add(flat.u8(data + (row >> 3)) & (1 << (row & 7)) != 0);
+          flags.add(values.u8(data + (row >> 3)) & (1 << (row & 7)) != 0);
         }
       case _arrowUtf8 || _arrowLargeUtf8:
         final (offsets, _) = _buffer();
         final (data, _) = _buffer();
         final large = field.type == _arrowLargeUtf8;
         final text = sink as _TextSink;
-        final source = reader.bytes;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
             continue;
           }
-          final start =
-              large ? flat.i64(offsets + row * 8) : flat.i32(offsets + row * 4);
+          final start = large
+              ? values.i64(offsets + row * 8)
+              : values.i32(offsets + row * 4);
           final end = large
-              ? flat.i64(offsets + row * 8 + 8)
-              : flat.i32(offsets + row * 4 + 4);
+              ? values.i64(offsets + row * 8 + 8)
+              : values.i32(offsets + row * 4 + 4);
           text.addBytes(source, data + start, data + end);
         }
       case _arrowUtf8View:
@@ -649,18 +723,17 @@ final class _Batch {
           for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
         ];
         final text = sink as _TextSink;
-        final source = reader.bytes;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
             sink.addNull();
             continue;
           }
           final at = views + row * 16;
-          final size = flat.i32(at);
+          final size = values.i32(at);
           if (size <= 12) {
             text.addBytes(source, at + 4, at + 4 + size);
           } else {
-            final start = dataBuffers[flat.i32(at + 8)] + flat.i32(at + 12);
+            final start = dataBuffers[values.i32(at + 8)] + values.i32(at + 12);
             text.addBytes(source, start, start + size);
           }
         }
@@ -673,8 +746,8 @@ final class _Batch {
             continue;
           }
           (sink as _IntSink).add(days
-              ? flat.i32(data + row * 4)
-              : _floorDivide(flat.i64(data + row * 8), 86400000));
+              ? values.i32(data + row * 4)
+              : _floorDivide(values.i64(data + row * 8), 86400000));
         }
       case _arrowTimestamp || _arrowDuration || _arrowTime:
         final (data, _) = _buffer();
@@ -688,7 +761,7 @@ final class _Batch {
             continue;
           }
           final raw =
-              wide ? flat.i64(data + row * 8) : flat.i32(data + row * 4);
+              wide ? values.i64(data + row * 8) : values.i32(data + row * 4);
           (sink as _LongSink).add(switch (unit) {
             0 => raw * 1000000,
             1 => raw * 1000,

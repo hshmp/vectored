@@ -320,7 +320,13 @@ void main() {
   });
 
   group('arrow', () {
-    for (final name in ['types.arrow', 'types_compat.arrow', 'types.arrows']) {
+    for (final name in [
+      'types.arrow',
+      'types_compat.arrow',
+      'types.arrows',
+      'types_lz4.arrow',
+      'types_zstd.arrow',
+    ]) {
       test('reads every column of $name', () {
         expectFixture(DataFrame.fromArrow(fixture(name)), fixtureKinds);
       });
@@ -353,8 +359,6 @@ void main() {
           () => DataFrame.fromArrow(fixture('types.arrow'),
               columns: [Column.ints('i32')]),
           failsWith('does not allow missing values'));
-      expect(() => DataFrame.fromArrow(fixture('types_lz4.arrow')),
-          failsWith('Compressed Arrow data'));
     });
   });
 

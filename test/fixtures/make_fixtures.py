@@ -46,6 +46,7 @@ frame.write_ipc(os.path.join(here, "types.arrow"), compression="uncompressed")
 frame.write_ipc(os.path.join(here, "types_compat.arrow"), compression="uncompressed", compat_level=pl.CompatLevel.oldest())
 frame.write_ipc_stream(os.path.join(here, "types.arrows"), compression="uncompressed")
 frame.write_ipc(os.path.join(here, "types_lz4.arrow"), compression="lz4")
+frame.write_ipc(os.path.join(here, "types_zstd.arrow"), compression="zstd")
 
 # parquet: Polars with each codec, and DuckDB's own writer in both page
 # versions; times of day are left out of DuckDB's copy

@@ -285,7 +285,8 @@ class DataFrame {
   /// timestamps as UTC date-times, and times of day and durations as
   /// durations. Give [columns] to read only those, by name; each may also
   /// widen what is stored, such as whole numbers into [Column.longs].
-  /// Compressed data, and nested or binary columns, are not read yet.
+  /// Batches compressed with LZ4 or Zstandard are read too. Nested and
+  /// binary columns are not read yet.
   ///
   /// ```dart
   /// final trips = DataFrame.fromArrow(File('trips.arrow').readAsBytesSync());

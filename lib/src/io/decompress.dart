@@ -91,19 +91,95 @@ Uint8List unlz4(Uint8List data, int length,
     [int start = 0, int? end, Uint8List? into]) {
   end ??= data.length;
   final out = into != null && into.length >= length ? into : Uint8List(length);
+  final used = _lz4Block(data, start, end, out, 0, length);
+  if (used != length) throw const FormatException('LZ4 data is cut short');
+  return out.length == length ? out : Uint8List.sublistView(out, 0, length);
+}
+
+/// The bytes of LZ4 frames in `data[start, end)`, as Arrow compresses
+/// buffers, holding [length] bytes in all.
+Uint8List unlz4Frame(Uint8List data, int length, [int start = 0, int? end]) {
+  end ??= data.length;
+  final out = Uint8List(length);
   var at = start;
   var used = 0;
+  int u32(int at) {
+    if (at + 4 > end!) throw const FormatException('LZ4 data is cut short');
+    return data[at] |
+        (data[at + 1] << 8) |
+        (data[at + 2] << 16) |
+        (data[at + 3] << 24);
+  }
+
+  while (at < end) {
+    final magic = u32(at);
+    at += 4;
+    if (magic & 0xFFFFFFF0 == 0x184D2A50) {
+      at += 4 + u32(at); // a skippable frame
+      continue;
+    }
+    if (magic != 0x184D2204) throw const FormatException('Not LZ4 frame data');
+    if (at + 2 > end) throw const FormatException('LZ4 data is cut short');
+    final flags = data[at];
+    at += 2; // the flags and the block size byte
+    if (flags >> 6 != 1) {
+      throw const FormatException('LZ4 frame version is not supported');
+    }
+    final blockChecksums = flags & 0x10 != 0;
+    if (flags & 0x08 != 0) at += 8; // the content size
+    if (flags & 0x01 != 0) {
+      throw const FormatException('LZ4 frames with dictionaries are not '
+          'supported');
+    }
+    at++; // the header checksum
+    // the frame's start, which blocks may refer back to
+    final frameStart = used;
+    while (true) {
+      final size = u32(at);
+      at += 4;
+      if (size == 0) break; // the end mark
+      final stored = size & 0x80000000 != 0;
+      final count = size & 0x7FFFFFFF;
+      if (at + count > end) {
+        throw const FormatException('LZ4 data is cut short');
+      }
+      if (stored) {
+        if (used + count > length) {
+          throw const FormatException('LZ4 data is corrupt');
+        }
+        out.setRange(used, used + count, data, at);
+        used += count;
+      } else {
+        used = _lz4Block(data, at, at + count, out, used, length,
+            from: frameStart);
+      }
+      at += count;
+      if (blockChecksums) at += 4;
+    }
+    if (flags & 0x04 != 0) at += 4; // the content checksum
+  }
+  if (used != length) throw const FormatException('LZ4 data is cut short');
+  return out;
+}
+
+/// Decodes the LZ4 block in `data[at, end)` into [out] from [used], no
+/// further than [limit], copies reaching back no further than [from];
+/// where the output ends.
+int _lz4Block(
+    Uint8List data, int at, int end, Uint8List out, int used, int limit,
+    {int from = 0}) {
+  // reads past the end throw a RangeError: data is bounds checked here
   while (at < end) {
     final token = data[at++];
     var literals = token >> 4;
     if (literals == 15) {
       while (true) {
-        final byte = data[at++];
-        literals += byte;
-        if (byte != 255) break;
+        final next = data[at++];
+        literals += next;
+        if (next != 255) break;
       }
     }
-    if (used + literals > length || at + literals > end) {
+    if (used + literals > limit || at + literals > end) {
       throw const FormatException('LZ4 data is corrupt');
     }
     out.setRange(used, used + literals, data, at);
@@ -115,13 +191,13 @@ Uint8List unlz4(Uint8List data, int length,
     var size = token & 15;
     if (size == 15) {
       while (true) {
-        final byte = data[at++];
-        size += byte;
-        if (byte != 255) break;
+        final next = data[at++];
+        size += next;
+        if (next != 255) break;
       }
     }
     size += 4;
-    if (offset == 0 || offset > used || used + size > length) {
+    if (offset == 0 || offset > used - from || used + size > limit) {
       throw const FormatException('LZ4 data is corrupt');
     }
     if (offset >= size) {
@@ -134,8 +210,7 @@ Uint8List unlz4(Uint8List data, int length,
       }
     }
   }
-  if (used != length) throw const FormatException('LZ4 data is cut short');
-  return out.length == length ? out : Uint8List.sublistView(out, 0, length);
+  return used;
 }
 
 /// Thrift compact protocol, read into plain values: a struct is a map
