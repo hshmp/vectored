@@ -26,6 +26,17 @@ rebuild the table and never wait for a recount.
 - **Fast searches:** columns are packed tightly in memory, so filters and text
   search run several times faster than looping over lists, and faster than
   Pandas.
+- **Live streams in fixed memory:** keep only the latest rows or the last
+  five minutes, slide windows over a stream, and track running medians,
+  quantiles and top values, all in linear time and constant memory.
+- **Tells you what changed:** watch a table and hear which rows and columns
+  moved, as often as you choose, so a screen redraws only what changed.
+- **Files that survive crashes:** the .vctr format opens a million rows in
+  milliseconds, saves only what changed, and a crash at any byte leaves the
+  last good table. Parquet and Arrow are read and written, CSV and JSON
+  read.
+- **Vector maths:** `Vector` adds, scales and takes dot products on SIMD
+  lanes, straight from a table's columns or rows.
 - **Familiar and easy:** if you know Pandas, you know Vectored, and your
   editor autocompletes the rest.
 - **Runs everywhere:** pure Dart, so the same code runs on servers,
@@ -40,6 +51,9 @@ rebuild the table and never wait for a recount.
 | Sorted indexes stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Formulas over totals stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Tells you what changed, row by row | ✅ | ❌ | ❌ | ❌ |
+| Windows that drop old rows as new ones arrive | ✅ | ❌ | ❌ | ❌ |
+| Saves append only what changed, crash safe | ✅ | ❌ | ❌ | ❌ |
+| Read and write Parquet and Arrow | ✅ | ✅ | ✅ | ❌ |
 | Column mistakes caught before running | ✅ | ❌ | ❌ | ❌ |
 | Stack tables without copying | ✅ | ❌ | ✅ | ❌ |
 | Group by | ✅ | ✅ | ✅ | ❌ |
@@ -47,7 +61,43 @@ rebuild the table and never wait for a recount.
 | Missing values | ✅ | ✅ | ✅ | ❌ |
 | Same code on server, desktop and mobile | ✅ | ❌ | ❌ | ✅ |
 
+## Contents
+
+- [Getting started](#getting-started)
+- [Reading data](#reading-data)
+- [Live editing with instant totals](#live-editing-with-instant-totals)
+- [Filtering](#filtering)
+- [Sorting](#sorting)
+- [Live sorted indexes](#live-sorted-indexes)
+- [Grouping](#grouping)
+- [Live grouping](#live-grouping)
+- [Column maths](#column-maths)
+- [Live formulas](#live-formulas)
+- [Live range queries](#live-range-queries)
+- [Your own live aggregations](#your-own-live-aggregations)
+- [Missing values and yes/no columns](#missing-values-and-yesno-columns)
+- [Stacking tables](#stacking-tables)
+- [Joining tables](#joining-tables)
+- [Set logic](#set-logic)
+- [Exact numbers, any size](#exact-numbers-any-size)
+- [Dates and times](#dates-and-times)
+- [Adding columns](#adding-columns)
+- [Files in and out](#files-in-and-out)
+- [The .vctr format](#the-vctr-format)
+- [Sliding windows](#sliding-windows)
+- [Windows on tables](#windows-on-tables)
+- [Watching changes](#watching-changes)
+- [Medians and quantiles](#medians-and-quantiles)
+- [Top values of a stream](#top-values-of-a-stream)
+- [Vectors](#vectors)
+
 ## Getting started
+
+Add Vectored to your project:
+
+```sh
+dart pub add vectored     # or: flutter pub add vectored
+```
 
 Declare your columns once, then build a table from them.
 
@@ -535,7 +585,7 @@ staff.schema; // {team: String, salary: int, bonus: double}
 staff.sum(bonus); // 0.0
 ```
 
-## Loading files
+## Files in and out
 
 Point Vectored at the bytes of a CSV or JSON file and say which columns you
 want. Values land straight in typed columns, with no per-row objects on the
