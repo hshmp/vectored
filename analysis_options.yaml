@@ -16,6 +16,7 @@ include: package:lints/recommended.yaml
 analyzer:
   exclude:
     - benchmarks/matrix2d_compat/**
+    - .venv/**
 
 # For more information about the core and recommended set of lints, see
 # https://dart.dev/go/core-lints
