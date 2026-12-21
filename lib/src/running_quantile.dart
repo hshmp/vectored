@@ -21,7 +21,7 @@ import 'dart:typed_data';
 ///
 /// Values are compared as doubles: whole numbers past 2^53 round, and NaN
 /// sorts after every other value, as when a table is sorted.
-final class RunningQuantile {
+base class RunningQuantile {
   final QuantileKeys _keys;
 
   // how many copies of each value are in, so a bad remove is caught
@@ -65,7 +65,8 @@ final class RunningQuantile {
   double? get value => _keys.value(whole: false);
 }
 
-/// The median of values that come and go: a [RunningQuantile] at 0.5.
+/// The median of values that come and go: a [RunningQuantile] at 0.5,
+/// used the same way.
 ///
 /// With an even count the median is the mean of the two middle values:
 ///
@@ -74,27 +75,12 @@ final class RunningQuantile {
 /// for (final ms in [120, 340, 95, 80]) {
 ///   latency.add(ms);
 /// }
-/// latency.median; // 107.5
+/// latency.value; // 107.5
 /// latency.remove(340);
-/// latency.median; // 95.0
+/// latency.value; // 95.0
 /// ```
-final class RunningMedian {
-  final _quantile = RunningQuantile(0.5);
-
-  /// How many values are in.
-  int get length => _quantile.length;
-
-  bool get isEmpty => _quantile.isEmpty;
-
-  /// Adds [value].
-  void add(num value) => _quantile.add(value);
-
-  /// Removes one copy of [value]; returns `false`, changing nothing, when
-  /// it is not in.
-  bool remove(num value) => _quantile.remove(value);
-
-  /// The median, or `null` when there are no values.
-  double? get median => _quantile.value;
+final class RunningMedian extends RunningQuantile {
+  RunningMedian() : super(0.5);
 }
 
 /// A quantile of whole-number keys, which order as the values they stand

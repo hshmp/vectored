@@ -65,7 +65,7 @@ void main() {
           median.add(value);
         }
         expect(median.length, values.length);
-        expect(median.median, sameAs(sortedMedian(values)), reason: '$values');
+        expect(median.value, sameAs(sortedMedian(values)), reason: '$values');
       }
     }
   });
@@ -80,24 +80,24 @@ void main() {
       median.add(value);
       if (window.length > 31) median.remove(window.removeAt(0));
       expect(
-          median.median, sortedMedian([for (final v in window) v.toDouble()]));
+          median.value, sortedMedian([for (final v in window) v.toDouble()]));
     }
   });
 
   test('empty, one value, and removing what is not there', () {
     final median = RunningMedian();
-    expect(median.median, isNull);
+    expect(median.value, isNull);
     expect(median.remove(3), isFalse);
     median.add(3);
-    expect(median.median, 3.0);
+    expect(median.value, 3.0);
     expect(median.remove(4), isFalse);
-    expect(median.median, 3.0);
+    expect(median.value, 3.0);
     median.add(4);
-    expect(median.median, 3.5);
+    expect(median.value, 3.5);
     expect(median.remove(3), isTrue);
     expect(median.remove(4), isTrue);
     expect(median.isEmpty, isTrue);
-    expect(median.median, isNull);
+    expect(median.value, isNull);
   });
 
   test('quantiles match sorting through random adds and removes', () {
@@ -141,6 +141,18 @@ void main() {
     expect(slow.fraction, 0.9);
   });
 
+  test('a running median is a running quantile at one half', () {
+    final RunningQuantile median = RunningMedian();
+    final half = RunningQuantile(0.5);
+    for (final value in [5, 1, 4, 2]) {
+      median.add(value);
+      half.add(value);
+    }
+    expect(median.fraction, 0.5);
+    expect(median.value, half.value);
+    expect(median.value, 3.0);
+  });
+
   test('fractions outside 0 to 1 are refused', () {
     for (final bad in [-0.1, 1.5, double.nan]) {
       expect(() => RunningQuantile(bad), throwsArgumentError);
@@ -151,7 +163,7 @@ void main() {
     final median = RunningMedian()
       ..add(double.maxFinite)
       ..add(double.maxFinite);
-    expect(median.median, double.maxFinite);
+    expect(median.value, double.maxFinite);
   });
 
   group('frames', frameTests);

@@ -695,6 +695,6 @@ for (final ms in [120, 340, 95, 80]) {
 slow.value; // 175.0
 recent.remove(340);
 slow.remove(340);
-recent.median; // 95.0
+recent.value; // 95.0
 slow.value; // 107.5
 ```
