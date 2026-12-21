@@ -238,4 +238,31 @@ void main() {
     expect(view.get(name, 0), equals('edited'));
     expect(copy.get(name, 0), equals('b'));
   });
+
+  test('single deletes keep row positions right between lookups', () {
+    final value = Column.ints('value');
+    final random = Random(7);
+    final expected = [for (var i = 0; i < 5000; i++) i];
+    final frame = DataFrame.of([value.of(expected)], chunkSize: 64);
+    for (var step = 0; step < 3000; step++) {
+      final pick = random.nextInt(10);
+      if (pick < 6 && expected.isNotEmpty) {
+        final at = random.nextInt(expected.length);
+        frame.deleteRow(at);
+        expected.removeAt(at);
+      } else if (pick < 8) {
+        frame.add((row) => row.set(value, -step));
+        expected.add(-step);
+      } else if (pick < 9 && expected.isNotEmpty) {
+        final target = expected[random.nextInt(expected.length)];
+        expect(frame.deleteWhere(value.eq(target)), equals(1));
+        expected.remove(target);
+      } else if (expected.isNotEmpty) {
+        final at = random.nextInt(expected.length);
+        expect(frame.get(value, at), equals(expected[at]));
+      }
+      expect(frame.length, equals(expected.length));
+    }
+    expect(frame.values(value), equals(expected));
+  });
 }

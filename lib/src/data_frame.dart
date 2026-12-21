@@ -487,7 +487,16 @@ class DataFrame {
   void deleteRow(int index) {
     flushPending();
     final location = locationAt(index);
+    final prefix = _livePrefix!; // built by locationAt
     _deleteStored(_chunks[location.chunk], location.row);
+    // one live row fewer from the next chunk on: adjust the counts in
+    // place rather than counting every chunk again on the next lookup
+    if (prefix.length == _chunks.length + 1) {
+      for (var i = location.chunk + 1; i < prefix.length; i++) {
+        prefix[i]--;
+      }
+      _livePrefix = prefix;
+    }
   }
 
   /// Marks every live row matching [where] as deleted, in one pass, and
