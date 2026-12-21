@@ -121,16 +121,17 @@ final class Vector {
   /// How far the tip of [other] is from the tip of this vector.
   double distanceTo(Vector other) => (this - other).length;
 
-  /// The shadow this vector casts on the line of [onto]: the part of it
-  /// pointing along [onto]. Throws when [onto] is a zero vector.
+  /// The projection of [other] onto this vector: the part of [other]
+  /// pointing along this vector's line, as `a.proj(b)` is written in
+  /// maths. Throws when this is a zero vector.
   ///
   /// ```dart
-  /// Vector([2, 3]).projectOnto(Vector([1, 0])); // Vector([2.0, 0.0])
+  /// Vector([1, 0]).proj(Vector([2, 3])); // Vector([2.0, 0.0])
   /// ```
-  Vector projectOnto(Vector onto) {
-    final size = onto.squaredLength;
+  Vector proj(Vector other) {
+    final size = squaredLength;
     if (size == 0) throw StateError('A zero vector has no line to project on');
-    return onto * (dot(onto) / size);
+    return this * (dot(other) / size);
   }
 
   /// The numbers, as a new list.
