@@ -73,11 +73,20 @@ void main() {
     final after = rowsOf(table);
     final saved = File(path).readAsBytesSync();
 
-    // saving only appends: the old file is untouched
-    expect(saved.sublist(0, old.length), old);
+    // saving appends, then commits: only the commit slots change
+    expect(saved.sublist(0, 32), old.sublist(0, 32));
+    expect(saved.sublist(64, old.length), old.sublist(64));
+    // a crash before the commit leaves the old slots
+    final crashed = Uint8List.fromList(saved)
+      ..setRange(32, 64, old.sublist(32, 64));
     for (var length = old.length; length < saved.length; length++) {
-      expect(cutAt(saved, length), before, reason: 'cut at $length');
+      expect(cutAt(crashed, length), before, reason: 'cut at $length');
+      // the commit cannot be written before what it names, but a reader
+      // given one naming more than the file holds goes by the other
+      expect(cutAt(saved, length), before, reason: 'committed, cut at $length');
     }
+    // a footer written in full counts even before its commit
+    expect(cutAt(crashed, saved.length), after);
     expect(cutAt(saved, saved.length), after);
   });
 

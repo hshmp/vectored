@@ -21,7 +21,7 @@ import 'data_frame.dart';
 // The .vctr format: tables laid out as Vectored holds them in memory, so
 // reading one wraps the bytes instead of decoding them.
 //
-//   [header]  "VCTR", version, the schema
+//   [header]  "VCTR", version, two commit slots, the schema
 //   [block]*  independent: its own directory of chunks and buffers
 //   [footer]  the manifest: every chunk of the table in order, as the
 //             block holding it, and the record of its deleted rows
@@ -31,6 +31,14 @@ import 'data_frame.dart';
 // only through a manifest, deleted rows of unchanged chunks in small
 // delete records, then a new footer. Readers that walk blocks in order,
 // following a file as it grows, pass both over.
+//
+// A commit slot names how far the file is whole: where the trailer of
+// its last committed footer ends, a sequence number and a CRC-32 of both.
+// Committing forces everything before it to disk first, then writes the
+// slot the last commit did not use, so a crash while writing one slot
+// leaves the other. Readers start from the slot with the higher sequence
+// that checks out, passing over everything before it, and walk only what
+// came after. Version 1 files have no slots and are walked from the start.
 //
 // Everything is little-endian, and every buffer starts on a 64-byte
 // boundary of the file, so typed views can wrap it in place. A block
@@ -42,7 +50,11 @@ import 'data_frame.dart';
 // reader following a growing file uses it to tell a finished block from
 // one still being written.
 
-const int _vctrVersion = 1;
+const int _vctrVersion = 2;
+
+// where the two commit slots are, in version 2 headers, and their size
+const int _commitSlots = 32;
+const int _commitSlotBytes = 16;
 const int _vctrAlign = 64;
 const int _vctrSummaryBytes = 48;
 
@@ -76,6 +88,7 @@ final class VctrWriter {
   List<ChunkEntry> manifest;
   int _blockCount = 0;
   int _length;
+  final bool _wroteHeader;
 
   /// A writer that keeps the bytes, from the header on, or hands them to
   /// [emit]. To append, give where the file's blocks end as [length] and
@@ -87,10 +100,11 @@ final class VctrWriter {
       List<ChunkEntry>? manifest})
       : _emit = emit,
         _length = length,
+        _wroteHeader = length == 0,
         manifest = manifest ?? [] {
     if (length > 0) return;
     final names = [for (final column in schema) utf8.encode(column.name)];
-    var size = 32;
+    var size = _commitSlots + 2 * _commitSlotBytes;
     for (final name in names) {
       size += 4 + name.length;
     }
@@ -100,7 +114,7 @@ final class VctrWriter {
     header.setUint32(8, header.lengthInBytes, Endian.little);
     header.setUint32(12, schema.length, Endian.little);
     header.setUint32(16, chunkSize, Endian.little);
-    var at = 32;
+    var at = _commitSlots + 2 * _commitSlotBytes;
     final bytes = header.buffer.asUint8List();
     var c = 0;
     for (final column in schema) {
@@ -259,7 +273,12 @@ final class VctrWriter {
     trailer.setUint64(8, footer.lengthInBytes, Endian.little);
     trailer.setUint32(16, _endMagic, Endian.little);
     _add(trailer.buffer.asUint8List());
-    return _out.takeBytes();
+    final bytes = _out.takeBytes();
+    if (_emit == null && _wroteHeader) {
+      bytes.setRange(_commitSlots, _commitSlots + _commitSlotBytes,
+          commitSlot(bytes.length, 1));
+    }
+    return bytes;
   }
 
   /// The stored bytes of [series], and its text offsets from 0.
@@ -344,14 +363,7 @@ final class VctrWriter {
 (List<Column<Object?>>, Set<String>, int, int) _vctrHeader(Uint8List bytes) {
   if (bytes.length < 32) throw const FormatException('Not a .vctr file');
   final data = ByteData.sublistView(bytes);
-  if (data.getUint32(0, Endian.little) != _vctrMagic) {
-    throw const FormatException('Not a .vctr file');
-  }
-  final version = data.getUint16(4, Endian.little);
-  if (version > _vctrVersion) {
-    throw FormatException('This .vctr file has version $version; this '
-        'Vectored reads up to $_vctrVersion');
-  }
+  final version = _versionOf(data);
   final headerLength = data.getUint32(8, Endian.little);
   final count = data.getUint32(12, Endian.little);
   final chunkSize = data.getUint32(16, Endian.little);
@@ -360,7 +372,7 @@ final class VctrWriter {
   }
   final columns = <Column<Object?>>[];
   final tracked = <String>{};
-  var at = 32;
+  var at = version >= 2 ? _commitSlots + 2 * _commitSlotBytes : 32;
   for (var c = 0; c < count; c++) {
     final kind = ColumnKind.values[data.getUint8(at)];
     final flags = data.getUint8(at + 1);
@@ -373,6 +385,76 @@ final class VctrWriter {
     if (flags & 2 != 0) tracked.add(name);
   }
   return (columns, tracked, chunkSize, headerLength);
+}
+
+/// The version of the .vctr file whose header [data] starts with.
+int _versionOf(ByteData data) {
+  if (data.lengthInBytes < 32 ||
+      data.getUint32(0, Endian.little) != _vctrMagic) {
+    throw const FormatException('Not a .vctr file');
+  }
+  final version = data.getUint16(4, Endian.little);
+  if (version > _vctrVersion) {
+    throw FormatException('This .vctr file has version $version; this '
+        'Vectored reads up to $_vctrVersion');
+  }
+  return version;
+}
+
+/// A commit slot naming the file whole up to [length], as commit
+/// [sequence].
+Uint8List commitSlot(int length, int sequence) {
+  final slot = ByteData(_commitSlotBytes)
+    ..setUint64(0, length, Endian.little)
+    ..setUint32(8, sequence, Endian.little);
+  final bytes = slot.buffer.asUint8List();
+  slot.setUint32(12, _slotCrc(bytes), Endian.little);
+  return bytes;
+}
+
+/// The CRC-32 of a commit slot's first 12 bytes.
+int _slotCrc(Uint8List slot) =>
+    _crcUpdate(0xFFFFFFFF, slot, 0, 12) ^ 0xFFFFFFFF;
+
+/// The commits in the version 2 header [slots], the bytes of both
+/// slots, newest first: how far the file is whole at each, and its
+/// sequence. Empty before the first commit; slots that do not check out
+/// are left out.
+List<(int, int)> commitsOf(Uint8List slots) {
+  final commits = <(int, int)>[];
+  for (var i = 0; i < 2; i++) {
+    final slot = Uint8List.sublistView(
+        slots, i * _commitSlotBytes, (i + 1) * _commitSlotBytes);
+    final data = ByteData.sublistView(slot);
+    final sequence = data.getUint32(8, Endian.little);
+    if (sequence == 0 || data.getUint32(12, Endian.little) != _slotCrc(slot)) {
+      continue;
+    }
+    commits.add((data.getUint64(0, Endian.little), sequence));
+  }
+  commits.sort((a, b) => b.$2.compareTo(a.$2));
+  return commits;
+}
+
+/// Where the committed part of the .vctr file in [data] ends, and where
+/// its last footer starts, when its header has a commit that [data] holds
+/// in full and that ends in a trailer; else `null`.
+(int, int)? _committed(ByteData data, int headerLength) {
+  if (_versionOf(data) < 2) return null;
+  final slots = Uint8List.sublistView(
+      data, _commitSlots, _commitSlots + 2 * _commitSlotBytes);
+  for (final (end, _) in commitsOf(slots)) {
+    // a commit past the end of the bytes is one a crash left unwritten
+    if (end > data.lengthInBytes ||
+        end < headerLength + 24 ||
+        data.getUint32(end - 8, Endian.little) != _endMagic) {
+      continue;
+    }
+    final footerAt = data.getUint64(end - 24, Endian.little);
+    if (footerAt < headerLength || footerAt + 16 > end) continue;
+    return (end, footerAt);
+  }
+  return null;
 }
 
 /// A column of [kind] called [name], typed as [Column.ints] and the
@@ -772,6 +854,11 @@ List<ChunkEntry> _manifestOf(
   }
   var manifest = <ChunkEntry>[];
   var at = headerLength;
+  // from the last commit on: what came before it is whole
+  if (_committed(data, headerLength) case (final committed, final footerAt)) {
+    manifest = _footerEntries(data, footerAt);
+    at = committed;
+  }
   while (at + 16 <= end) {
     final magic = data.getUint32(at, Endian.little);
     if (magic == _footerMagic) {
@@ -1129,9 +1216,11 @@ final class VectoredStream {
 final class VectoredWriter {
   final FileAccess _file;
   final VctrWriter _writer;
+  // version 1 files have no commit slots
+  final bool _commits;
   bool _closed = false;
 
-  VectoredWriter._(this._file, this._writer);
+  VectoredWriter._(this._file, this._writer, this._commits);
 
   /// Starts a new file at [path] for tables of [columns], replacing any
   /// file there. Numeric columns are tracked unless [tracked] says which:
@@ -1149,7 +1238,7 @@ final class VectoredWriter {
     final file = openFile(path, create: true);
     final writer = VctrWriter(schema, names, chunkSize, emit: file.write);
     file.flush();
-    return VectoredWriter._(file, writer);
+    return VectoredWriter._(file, writer, true);
   }
 
   /// Carries on writing the file at [path], after its last whole block.
@@ -1161,6 +1250,7 @@ final class VectoredWriter {
     var manifest = <ChunkEntry>[];
     var end = 0;
     var torn = false;
+    var commits = false;
     try {
       final length = reading.length;
       final start = reading.read(0, length < 4096 ? length : 4096);
@@ -1170,6 +1260,26 @@ final class VectoredWriter {
       header = _vctrHeader(
           headerLength <= start.length ? start : reading.read(0, headerLength));
       end = header.$4;
+      commits = _versionOf(ByteData.sublistView(start)) >= 2;
+      // from the last commit on: what came before it is whole
+      final headerEnd = end;
+      for (final (committed, _) in commits
+          ? commitsOf(Uint8List.sublistView(
+              start, _commitSlots, _commitSlots + 2 * _commitSlotBytes))
+          : const <(int, int)>[]) {
+        if (committed > length || committed < headerEnd + 24) continue;
+        final trailer = ByteData.sublistView(reading.read(committed - 24, 24));
+        final footerAt = trailer.getUint64(0, Endian.little);
+        final footerLength = trailer.getUint64(8, Endian.little);
+        if (trailer.getUint32(16, Endian.little) == _endMagic &&
+            footerAt >= headerEnd &&
+            footerAt + footerLength + 24 == committed) {
+          manifest = _footerEntries(
+              ByteData.sublistView(reading.read(footerAt, footerLength)), 0);
+          end = committed;
+          break;
+        }
+      }
       final tail = length >= end + 24
           ? ByteData.sublistView(reading.read(length - 24, 24))
           : null;
@@ -1235,7 +1345,7 @@ final class VectoredWriter {
     if (torn) end = _passOver(file, end);
     final writer = VctrWriter(Schema.internal(columns), tracked, chunkSize,
         emit: file.write, length: end, manifest: manifest);
-    return VectoredWriter._(file, writer);
+    return VectoredWriter._(file, writer, commits);
   }
 
   /// Marks the bytes a crash left half written, from [end] on, as a
@@ -1285,7 +1395,19 @@ final class VectoredWriter {
     _file.flush();
     _writer.finish();
     _file.flush();
+    if (_commits) _commit();
     _file.close();
+  }
+
+  /// Names the file whole up to its end, in the slot the last commit did
+  /// not use, once everything before it is on disk.
+  void _commit() {
+    final slots = _file.read(_commitSlots, 2 * _commitSlotBytes);
+    final commits = commitsOf(slots);
+    final sequence = (commits.isEmpty ? 0 : commits.first.$2) + 1;
+    _file.writeAt(_commitSlots + ((sequence - 1) & 1) * _commitSlotBytes,
+        commitSlot(_file.length, sequence));
+    _file.flush();
   }
 }
 

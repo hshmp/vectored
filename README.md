@@ -637,8 +637,12 @@ onDisk.saveChanges(); // appends the new row, not the whole table
 DataFrame.fromVectored(File(path).readAsBytesSync()).length; // 3
 ```
 
-Every block carries a checksum, and `VectoredFile.compact` rewrites a file
-that many saves have grown. `VectoredStream` builds a table from .vctr
+Saving survives a crash at any byte. Saves only ever add to a file, and
+each ends by recording how far the file is whole, kept twice in its header
+and written only once everything before it is on disk. A save cut short
+by a crash or power loss opens as the table before it, never half of
+each. Every block carries a checksum, and `VectoredFile.compact` rewrites
+a file that many saves have grown. `VectoredStream` builds a table from .vctr
 bytes as they arrive over a socket, and `VectoredFile.follow` keeps up with
 a file another program is still writing.
 
