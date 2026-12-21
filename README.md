@@ -730,3 +730,38 @@ slow.remove(340);
 recent.value; // 95.0
 slow.value; // 107.5
 ```
+
+## Top values of a stream
+
+`RunningTop` keeps the largest values seen so far, and `RunningBottom` the
+smallest, in memory that never grows past the count you ask for. A new
+value costs at most about `log count` steps:
+
+```dart
+final longest = RunningTop<int>(3);
+for (final ms in [120, 340, 95, 800, 101, 450]) {
+  longest.add(ms);
+}
+longest.values; // [800, 450, 340]
+
+final worst = RunningTop<(String, int)>(1,
+    compare: (a, b) => a.$2.compareTo(b.$2));
+worst.addAll([('login', 120), ('search', 900), ('cart', 300)]);
+worst.values; // [(search, 900)]
+```
+
+## Vectors
+
+`Vector` does vector maths with operators: add, subtract, scale and take
+dot products.
+
+```dart
+final a = Vector([1, 2, 3]);
+final b = Vector([4, 5, 6]);
+
+a + b;                    // Vector([5.0, 7.0, 9.0])
+a * 2;                    // Vector([2.0, 4.0, 6.0])
+a.dot(b);                 // 32.0
+Vector([3, 4]).magnitude; // 5.0
+```
+
