@@ -89,6 +89,7 @@ final class _ArrowWriter {
       ColumnKind.doubles => (_arrowFloat, _FbTable({0: const _FbScalar(2, 2)})),
       ColumnKind.strings => (_arrowUtf8, _FbTable({})),
       ColumnKind.bools => (_arrowBool, _FbTable({})),
+      ColumnKind.bytes => (_arrowBinary, _FbTable({})),
       ColumnKind.dates => (_arrowDate, _FbTable({0: const _FbScalar(0, 2)})),
       ColumnKind.dateTimes => (
           _arrowTimestamp,
@@ -124,7 +125,7 @@ final class _ArrowWriter {
       nodes.setInt64(16 * c + 8, nulls, Endian.little);
       buffers.add(validity);
       switch (column.kind) {
-        case ColumnKind.strings:
+        case ColumnKind.strings || ColumnKind.bytes:
           final (offsets, bytes) = _text(series, rows);
           buffers
             ..add(offsets)

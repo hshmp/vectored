@@ -560,7 +560,24 @@ more.values(city); // [rome, cairo]
 `DataFrame.fromParquet` and `DataFrame.fromArrow` read Parquet and Arrow
 files the same way, taking each column's type from the file, compressed
 or not. Fixed-point decimals are read when you ask for them: as doubles,
-rounded, or as longs, exactly.
+rounded, or as longs, exactly. Binary values read as bytes columns, and
+each field of a struct becomes a column of its own: `address.city`.
+
+Bytes columns hold raw values such as hashes, ids and small files. They
+match by content, so they filter, group, join and sort like any key:
+
+```dart
+import 'dart:typed_data';
+
+final id = Column.bytes('id');
+final hits = Column.ints('hits');
+
+final visits = DataFrame.of([
+  id.of([Uint8List.fromList([0xCA, 0xFE]), Uint8List.fromList([0xBE, 0xEF])]),
+  hits.of([3, 9]),
+]);
+visits.filter(id.eq(Uint8List.fromList([0xBE, 0xEF]))).values(hits); // [9]
+```
 
 Hand a table to Arrow, Polars, DuckDB or pandas with `toArrow`, which
 writes the Arrow file format, mostly by copying Vectored's buffers as

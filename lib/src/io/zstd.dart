@@ -6,9 +6,10 @@ import 'dart:typed_data';
 
 /// The bytes of Zstandard-compressed [data], every frame in turn; written
 /// into [into] when it is long enough, and a view of it returned, so a
-/// caller decoding many pages reuses one buffer.
-Uint8List unzstd(Uint8List data, [Uint8List? into]) {
-  final out = _Output(into);
+/// caller decoding many pages reuses one buffer. Data that would grow
+/// past [limit] bytes is refused as damaged.
+Uint8List unzstd(Uint8List data, [Uint8List? into, int? limit]) {
+  final out = _Output(into, limit);
   var at = 0;
   while (at + 4 <= data.length) {
     final magic = data[at] |
@@ -41,10 +42,17 @@ final class _Output {
   Uint8List data;
   int length = 0;
 
-  _Output([Uint8List? into]) : data = into ?? Uint8List(1 << 16);
+  // the most bytes the data may hold, when its size is known: damaged
+  // data must not grow past it
+  final int? limit;
+
+  _Output([Uint8List? into, this.limit]) : data = into ?? Uint8List(1 << 16);
 
   void _room(int more) {
     if (length + more <= data.length) return;
+    if (limit case final limit? when length + more > limit) {
+      _corrupt('holds more than its stated size');
+    }
     var size = data.length < 1024 ? 2048 : data.length * 2;
     while (size < length + more) {
       size *= 2;

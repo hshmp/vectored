@@ -1,6 +1,7 @@
 part of 'data_frame.dart';
 
-// Reading Apache Parquet files with flat columns. Data pages of both
+// Reading Apache Parquet files with flat columns, and structs as one
+// column per field inside them. Data pages of both
 // versions are read, in the PLAIN, dictionary, RLE, delta and byte stream
 // split encodings, compressed with Snappy, GZIP, LZ4 or Zstandard or not
 // at all. Metadata is Thrift, read with [ThriftReader]. The Arrow schema
@@ -66,7 +67,8 @@ DataFrame _readParquet(
     total += group[3] as int;
   }
   final sinks = [
-    for (final (_, column) in plan) _ColumnSink.of(column)..reserve(total)
+    for (final (_, column) in plan)
+      _ColumnSink.of(column)..reserve(_reservable(total, bytes))
   ];
   final scratch = _ParquetScratch();
   for (final group in groups) {
@@ -116,7 +118,7 @@ List<List<_ColumnSink>>? _readParquetPooled(
                 as Map<int, Object?>;
             final meta = chunk[3] as Map<int, Object?>;
             final sink = _ColumnSink.of(plan[p].$2)
-              ..reserve(groups[g][3] as int);
+              ..reserve(_reservable(groups[g][3] as int, bytes));
             // a copy in this isolate's memory: lists in native memory read
             // slower in the decoding loops than the copy costs
             final start = _ParquetChunk.startOf(meta);
@@ -158,6 +160,13 @@ List<List<_ColumnSink>>? _readParquetPooled(
   return parts;
 }
 
+/// How many of [rows] rows to make room for at once: the count the
+/// metadata states, unless it is more than a file of [bytes] could hold
+/// values for, as when the file is damaged. Then rows get room as they
+/// come.
+int _reservable(int rows, Uint8List bytes) =>
+    rows < 0 ? 0 : (rows > 8 * bytes.length ? 8 * bytes.length : rows);
+
 /// The Arrow fields of the schema an Arrow writer embedded in the
 /// key-value metadata [pairs], by name; empty when there is none.
 Map<String, _ArrowField> _embeddedArrowTypes(Object? pairs) {
@@ -171,7 +180,9 @@ Map<String, _ArrowField> _embeddedArrowTypes(Object? pairs) {
     try {
       final schema = base64.decode(utf8.decode(value).trim());
       return {
-        for (final field in _ArrowReader(schema).schema()) field.name: field,
+        for (final field
+            in _ArrowReader.leavesOf(_ArrowReader(schema).schema()))
+          field.path: field,
       };
     } on Object {
       return const {}; // not readable: go by the Parquet types alone
@@ -180,32 +191,58 @@ Map<String, _ArrowField> _embeddedArrowTypes(Object? pairs) {
   return const {};
 }
 
-/// The leaf columns of a Parquet schema, flat ones with a kind; nested
-/// groups become one field without a column.
+/// The leaf columns of a Parquet schema, flat ones with a kind. The
+/// fields of a struct are columns of their own, named `struct.field`;
+/// lists and maps become one field without a column.
 List<_ParquetField> _parquetFields(List<Object?> schema) {
   final fields = <_ParquetField>[];
   var at = 1; // after the root
   var leaf = 0;
-  while (at < schema.length) {
+
+  // adds the field at [at] and what is inside it; [definition] counts the
+  // optional groups around it
+  void add(String prefix, int definition) {
     final element = schema[at] as Map<int, Object?>;
+    final name = prefix + _name(element);
     final children = element[5] as int? ?? 0;
-    if (children > 0) {
-      // a nested group: step over its whole subtree
-      var pending = children;
-      var leaves = 0;
+    final levels = definition + (element[3] == 1 ? 1 : 0);
+    if (children == 0) {
+      fields.add(_ParquetField(name, element, leaf++, levels, nested: false));
       at++;
-      while (pending > 0) {
-        final inner = schema[at++] as Map<int, Object?>;
-        final more = inner[5] as int? ?? 0;
-        pending += more - 1;
-        if (more == 0) leaves++;
-      }
-      fields.add(_ParquetField(_name(element), element, leaf, nested: true));
-      leaf += leaves;
-      continue;
+      return;
     }
-    fields.add(_ParquetField(_name(element), element, leaf++, nested: false));
+    final logical = element[10] as Map<int, Object?>?;
+    final converted = element[6] as int?;
+    final isList = element[3] == 2 ||
+        logical?[2] != null ||
+        logical?[3] != null ||
+        converted == 1 ||
+        converted == 2 ||
+        converted == 3;
+    if (!isList) {
+      // a struct: one column per field inside it, named with dots
+      at++;
+      for (var i = 0; i < children; i++) {
+        add('$name.', levels);
+      }
+      return;
+    }
+    // a list or map: step over its whole subtree
+    var pending = children;
+    var leaves = 0;
     at++;
+    while (pending > 0) {
+      final inner = schema[at++] as Map<int, Object?>;
+      final more = inner[5] as int? ?? 0;
+      pending += more - 1;
+      if (more == 0) leaves++;
+    }
+    fields.add(_ParquetField(name, element, leaf, levels, nested: true));
+    leaf += leaves;
+  }
+
+  while (at < schema.length) {
+    add('', 0);
   }
   return fields;
 }
@@ -228,6 +265,9 @@ final class _ParquetField {
   final String name;
   final Map<int, Object?> element;
   final int leaf; // its position among the column chunks
+  // the definition level of a present value: how many optional fields,
+  // this one and the structs around it, it sits in; 0 when never missing
+  final int definition;
   final bool nested;
   Column<Object?>? column;
 
@@ -242,11 +282,12 @@ final class _ParquetField {
   // half-precision floats, two bytes each
   bool half = false;
 
-  _ParquetField(this.name, this.element, this.leaf, {required this.nested});
+  _ParquetField(this.name, this.element, this.leaf, this.definition,
+      {required this.nested});
 
   int get physical => element[1] as int? ?? -1;
   int get typeLength => element[2] as int? ?? 0;
-  bool get optional => element[3] == 1;
+  bool get optional => definition > 0;
   int? get converted => element[6] as int?;
   Map<int, Object?>? get logical => element[10] as Map<int, Object?>?;
 
@@ -348,12 +389,15 @@ final class _ParquetField {
                 (arrow.type == _arrowUtf8 ||
                     arrow.type == _arrowLargeUtf8 ||
                     arrow.type == _arrowUtf8View));
-        if (!text) return null;
-        column = Column.strings(name);
+        // without a text annotation the bytes are kept as they are
+        column = text ? Column.strings(name) : Column.bytes(name);
       case _parquetFixedBytes:
-        if (logical?[15] == null || typeLength != 2) return null;
-        half = true;
-        column = Column.floats(name);
+        if (logical?[15] != null && typeLength == 2) {
+          half = true;
+          column = Column.floats(name);
+        } else {
+          column = Column.bytes(name); // ids, hashes, UUIDs
+        }
       default:
         return null;
     }
@@ -490,7 +534,7 @@ final class _ParquetChunk {
       case 2:
         return gunzip(Uint8List.sublistView(bytes, start, end));
       case 6:
-        return unzstd(Uint8List.sublistView(bytes, start, end), into);
+        return unzstd(Uint8List.sublistView(bytes, start, end), into, size);
       case 7:
         return unlz4(bytes, size, start, end, into);
       default:
@@ -507,6 +551,15 @@ final class _ParquetChunk {
     final scratch = this.scratch;
     var at = startOf(meta) - base;
     var read = 0;
+    // a page's row count, checked: never negative, never past the rows
+    // the chunk has left
+    int rowsOf(Object? count) {
+      if (count is! int || count < 0 || count > total - read) {
+        _fail('a page header is corrupt');
+      }
+      return count;
+    }
+
     while (read < total) {
       final reader = ThriftReader(bytes, at);
       final header = reader.struct();
@@ -528,17 +581,25 @@ final class _ParquetChunk {
               size,
               scratch.dictionaryPage =
                   _ParquetScratch.bytes(scratch.dictionaryPage, size));
-          _plain(data, 0, data.length, page[1] as int, scratch.dictionary);
+          final entries = page[1];
+          if (entries is! int || entries < 0 || entries > data.length * 8) {
+            _fail('a dictionary page header is corrupt');
+          }
+          _plain(data, 0, data.length, entries, scratch.dictionary);
           _hasDictionary = true;
         case 0:
           final page = header[5] as Map<int, Object?>;
-          final count = page[1] as int;
+          final count = rowsOf(page[1]);
           final data = _uncompressed(at, end, size,
               scratch.page = _ParquetScratch.bytes(scratch.page, size));
           var position = 0;
           Uint8List? levels;
           if (field.optional) {
+            if (data.length < 4) _fail('a page is cut short');
             final length = _int32At(data, 0);
+            if (length < 0 || length > data.length - 4) {
+              _fail('its levels run past their page');
+            }
             levels = _levels(data, 4, 4 + length, count);
             position = 4 + length;
           }
@@ -546,9 +607,15 @@ final class _ParquetChunk {
           read += count;
         case 3:
           final page = header[8] as Map<int, Object?>;
-          final count = page[1] as int;
+          final count = rowsOf(page[1]);
           final definition = page[5] as int;
           final repetition = page[6] as int;
+          if (definition < 0 ||
+              repetition < 0 ||
+              definition + repetition > compressed ||
+              definition + repetition > size) {
+            _fail('its levels run past their page');
+          }
           final isCompressed = page[7] as bool? ?? true;
           final levels = field.optional
               ? _levels(
@@ -578,7 +645,21 @@ final class _ParquetChunk {
   Uint8List _levels(Uint8List data, int start, int end, int count) {
     final levels =
         scratch.levels = _ParquetScratch.bytes(scratch.levels, count);
-    _present = _flags(data, start, end, count, levels);
+    final definition = field.definition;
+    if (definition == 1) {
+      _present = _flags(data, start, end, count, levels);
+      return levels;
+    }
+    // inside optional structs: present only at the deepest level
+    final words = scratch.words = _ParquetScratch.ints(scratch.words, count);
+    _hybrid(data, start, end, definition.bitLength, count, words);
+    var present = 0;
+    for (var i = 0; i < count; i++) {
+      final here = words[i] == definition ? 1 : 0;
+      levels[i] = here;
+      present += here;
+    }
+    _present = present;
     return levels;
   }
 
@@ -803,6 +884,9 @@ final class _ParquetChunk {
         out.ranges(data, count);
         final starts = out.starts;
         final ends = out.ends;
+        if (width < 0 || start + count * width > end) {
+          _fail('a page holds too few values');
+        }
         for (var i = 0; i < count; i++) {
           starts[i] = start + i * width;
           ends[i] = start + (i + 1) * width;
@@ -868,7 +952,7 @@ final class _ParquetChunk {
 
   /// [count] whole numbers in DELTA_BINARY_PACKED encoding, into [out].
   void _deltaWhole(Uint8List data, int start, int count, _PageValues out) {
-    final (values, _, total) = _deltaPacked(data, start, out.whole);
+    final (values, _, total) = _deltaPacked(data, start, count, out.whole);
     out.whole = values;
     out.kind = _pageWholes;
     out.count = total < count ? total : count;
@@ -882,7 +966,8 @@ final class _ParquetChunk {
   /// [count] byte arrays in DELTA_LENGTH_BYTE_ARRAY encoding at [start],
   /// into [out]; where they end.
   int _deltaLengths(Uint8List data, int start, int count, _PageValues out) {
-    final (lengths, at, total) = _deltaPacked(data, start, scratch.deltas);
+    final (lengths, at, total) =
+        _deltaPacked(data, start, count, scratch.deltas);
     scratch.deltas = lengths;
     if (total < count) _fail('a page holds too few values');
     out.ranges(data, count);
@@ -905,7 +990,8 @@ final class _ParquetChunk {
   @pragma('vm:unsafe:no-bounds-checks')
   void _deltaBytes(
       Uint8List data, int start, int end, int count, _PageValues out) {
-    final (prefixes, at, total) = _deltaPacked(data, start, scratch.moreDeltas);
+    final (prefixes, at, total) =
+        _deltaPacked(data, start, count, scratch.moreDeltas);
     scratch.moreDeltas = prefixes;
     if (total < count) _fail('a page holds too few values');
     _deltaLengths(data, at, count, out); // the suffixes
@@ -966,7 +1052,8 @@ final class _ParquetChunk {
 /// [into] or a longer list when it is too short: that list, where the
 /// encoding ends, and how many values it holds.
 @pragma('vm:unsafe:no-bounds-checks')
-(Int64List, int, int) _deltaPacked(Uint8List data, int start, Int64List into) {
+(Int64List, int, int) _deltaPacked(
+    Uint8List data, int start, int count, Int64List into) {
   var at = start;
   int varint() {
     var value = 0;
@@ -991,7 +1078,11 @@ final class _ParquetChunk {
   final miniblocks = varint();
   final total = varint();
   var value = zigzag();
-  if (miniblocks <= 0 || blockSize % miniblocks != 0 || total < 0) {
+  // a page of [count] values holds no more than that
+  if (miniblocks <= 0 ||
+      blockSize % miniblocks != 0 ||
+      total < 0 ||
+      total > count) {
     throw const FormatException('Parquet delta data is corrupt');
   }
   final perMiniblock = blockSize ~/ miniblocks;

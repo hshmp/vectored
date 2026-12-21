@@ -587,6 +587,8 @@ Object _fillFor(ColumnKind kind, Object other, String what) {
       other is String || other is Expr<Object?> && other._kind == kind,
     ColumnKind.bools =>
       other is bool || other is Expr<Object?> && other._kind == kind,
+    ColumnKind.bytes =>
+      other is Uint8List || other is Expr<Object?> && other._kind == kind,
     ColumnKind.dateTimes =>
       other is DateTime || other is Expr<Object?> && other._kind == kind,
     ColumnKind.dates => other is DateTime && DateSeries.isDate(other) ||

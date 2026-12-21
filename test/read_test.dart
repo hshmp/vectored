@@ -404,7 +404,15 @@ void main() {
       // file must be caught before it is used: a stray read would crash
       // the test rather than throw
       final random = Random(5);
-      final files = [
+      final nested = [
+        Column.bytes('blob').nullable,
+        Column.bytes('big'),
+        Column.bytes('hash'),
+        Column.strings('address.city').nullable,
+        Column.ints('address.zip').nullable,
+        Column.doubles('address.geo.lat').nullable,
+      ];
+      final files = <(Uint8List, void Function(Uint8List))>[
         for (final name in [
           'types_uncompressed',
           'types_snappy',
@@ -415,15 +423,28 @@ void main() {
           'duckdb_v1',
           'duckdb_v2',
         ])
-          fixture('$name.parquet'),
+          (fixture('$name.parquet'), DataFrame.fromParquet),
+        for (final name in ['nested', 'nested_v2'])
+          (
+            fixture('$name.parquet'),
+            (bytes) => DataFrame.fromParquet(bytes, columns: nested)
+          ),
+        for (final name in ['types', 'types_zstd'])
+          (fixture('$name.arrow'), DataFrame.fromArrow),
+        (
+          fixture('nested.arrow'),
+          (bytes) => DataFrame.fromArrow(bytes,
+              columns: [...nested, Column.bytes('view').nullable])
+        ),
       ];
-      for (var round = 0; round < 1500; round++) {
-        final bytes = Uint8List.fromList(files[round % files.length]);
+      for (var round = 0; round < 2600; round++) {
+        final (file, read) = files[round % files.length];
+        final bytes = Uint8List.fromList(file);
         for (var k = 0; k <= random.nextInt(4); k++) {
           bytes[4 + random.nextInt(bytes.length - 12)] = random.nextInt(256);
         }
         try {
-          DataFrame.fromParquet(bytes);
+          read(bytes);
         } on Object {
           // refusing is right; reading something is fine too
         }
@@ -484,6 +505,71 @@ void main() {
             () => read(name, [Column.longs('huge')]), failsWith('a fraction'));
         expect(() => read(name, [Column.ints('price').nullable]),
             failsWith('price'));
+      });
+    }
+  });
+
+  group('bytes and structs', () {
+    Uint8List blob(int i) => Uint8List.fromList([
+          for (var r = 0; r < i % 4; r++) ...[i % 256, i * 7 % 256, 0],
+        ]);
+    final blobs = Column.bytes('blob').nullable;
+    final big = Column.bytes('big');
+    final hash = Column.bytes('hash');
+    final view = Column.bytes('view').nullable;
+    final city = Column.strings('address.city').nullable;
+    final zip = Column.ints('address.zip').nullable;
+    final lat = Column.doubles('address.geo.lat').nullable;
+    final lon = Column.doubles('address.geo.lon').nullable;
+    DataFrame read(String name, [List<Column<Object?>>? columns]) {
+      final bytes = fixture(name);
+      return name.endsWith('.arrow')
+          ? DataFrame.fromArrow(bytes, columns: columns)
+          : DataFrame.fromParquet(bytes, columns: columns);
+    }
+
+    for (final name in [
+      'nested.arrow',
+      'nested_zstd.arrow',
+      'nested.parquet',
+      'nested_v2.parquet',
+    ]) {
+      final arrow = name.endsWith('.arrow');
+      test('$name: binary columns read as bytes, structs as dotted columns',
+          () {
+        final frame = read(name, [
+          blobs, big, hash, city, zip, lat, lon, //
+          if (arrow) view,
+        ]);
+        expect(frame.length, 260);
+        for (var i = 0; i < 260; i++) {
+          expect(frame.get(blobs, i), i % 5 == 0 ? null : blob(i));
+          expect(frame.get(big, i), blob(i + 1));
+          expect(frame.get(hash, i), [i % 256, 255, i ~/ 256, 7]);
+          if (arrow) {
+            expect(frame.get(view, i),
+                i % 4 == 0 ? null : [for (var r = 0; r < 5; r++) ...blob(i)]);
+          }
+          // a missing struct leaves every field inside it missing
+          final gone = i % 7 == 0;
+          expect(frame.get(city, i), gone ? null : 'city-${i % 9}');
+          expect(frame.get(zip, i), gone || i % 3 == 0 ? null : i * 11,
+              reason: 'row $i');
+          final noGeo = gone || i % 10 == 0;
+          expect(frame.get(lat, i), noGeo ? null : i / 4);
+          expect(frame.get(lon, i), noGeo ? null : -i / 8);
+        }
+      });
+
+      test('$name: structs are listed by their fields; lists are refused', () {
+        expect(
+            () => read(name),
+            throwsA(isA<FormatException>().having((error) => error.message,
+                'message', allOf(contains('tags'), isNot(contains('city'))))));
+        expect(
+            () => read(name, [Column.strings('address')]),
+            throwsA(isA<FormatException>().having((error) => error.message,
+                'message', contains('address.city'))));
       });
     }
   });

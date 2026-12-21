@@ -29,6 +29,7 @@ DataFrame _readCsv(
   WorkerPool? workers,
 }) {
   if (columns.isEmpty) throw ArgumentError('Read at least one column');
+  _refuseBytes(columns, 'CSV');
   final separatorUnits = separator.codeUnits;
   if (separatorUnits.length != 1 ||
       separatorUnits.single > 0x7F ||
@@ -436,6 +437,8 @@ final class _CsvValues {
           (sink as _IntSink).add(_parseDate(source, start, end));
         case ColumnKind.dateTimes:
           (sink as _LongSink).add(_parseDateTime(source, start, end));
+        case ColumnKind.bytes:
+          throw StateError('CSV columns are never bytes');
       }
     } on FormatException catch (error) {
       throw FormatException(

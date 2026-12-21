@@ -76,6 +76,10 @@ final class _KeyCodec {
             final bytes = utf8.encode(value as String);
             return ofBytes(bytes, 0, bytes.length);
           }(),
+        ColumnKind.bytes => () {
+            final bytes = value as Uint8List;
+            return ofBytes(bytes, 0, bytes.length);
+          }(),
       };
 }
 
@@ -173,7 +177,8 @@ Int64List _chunkKeys(Series<Object?> series, {int depth = 0}) {
       for (var i = 0; i < keys.length; i++) {
         if (values[i]) keys[i] = 1;
       }
-    case StringSeries(:final text):
+    case StringSeries() || BytesSeries():
+      final text = _packedOf(series);
       final bytes = text.bytes;
       final offsets = text.offsets;
       for (var i = 0; i < keys.length; i++) {
@@ -202,12 +207,12 @@ final class _SortColumn {
   factory _SortColumn.of(SortKey key, _RowSet rows) {
     final keys = Int64List(rows.length);
     Bitset? nulls;
-    final isText = key.source._kind == ColumnKind.strings;
+    final isText = key.source._kind.isPacked;
     final texts = isText ? <TextSeries>[] : null;
     var at = 0;
     for (var c = 0; c < rows.chunks.length; c++) {
       final series = key.source._series(rows.chunks[c]);
-      if (texts != null) texts.add((series as StringSeries).text);
+      if (texts != null) texts.add(_packedOf(series));
       final end = rows.chunkEnds[c];
       if (at == end) continue;
       final chunkKeys = _chunkKeys(series);
@@ -713,6 +718,7 @@ sealed class _Gatherer {
         ColumnKind.floats => _FloatGatherer(column.name, sources),
         ColumnKind.doubles => _DoubleGatherer(column.name, sources),
         ColumnKind.strings => _TextGatherer(column.name, sources),
+        ColumnKind.bytes => _TextGatherer(column.name, sources, binary: true),
         ColumnKind.bools => _FlagGatherer(column.name, sources),
       };
 
@@ -895,15 +901,19 @@ final class _DoubleGatherer extends _Gatherer {
 
 final class _TextGatherer extends _Gatherer {
   final List<TextSeries> _texts;
+  final bool binary;
 
-  _TextGatherer(super.name, super.sources)
-      : _texts = [for (final s in sources) (s as StringSeries).text];
+  _TextGatherer(super.name, super.sources, {this.binary = false})
+      : _texts = [for (final s in sources) _packedOf(s)];
 
   @override
-  Series<Object?> build(Int32List sourceOf, Int32List rowOf) =>
-      StringSeries.fromText(
-          name, TextSeries.gatherRows(name, _texts, sourceOf, rowOf),
-          nulls: _gatherNulls(sourceOf, rowOf));
+  Series<Object?> build(Int32List sourceOf, Int32List rowOf) {
+    final packed = TextSeries.gatherRows(name, _texts, sourceOf, rowOf);
+    final nulls = _gatherNulls(sourceOf, rowOf);
+    return binary
+        ? BytesSeries.fromPacked(name, packed, nulls: nulls)
+        : StringSeries.fromText(name, packed, nulls: nulls);
+  }
 }
 
 final class _FlagGatherer extends _Gatherer {

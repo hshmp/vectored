@@ -14,6 +14,7 @@ DataFrame _readJson(
   WorkerPool? workers,
 }) {
   if (columns.isEmpty) throw ArgumentError('Read at least one column');
+  _refuseBytes(columns, 'JSON');
   if (workers != null &&
       !workers.isClosed &&
       bytes.length >= poolReadThreshold) {
@@ -543,6 +544,7 @@ String _kindName(ColumnKind kind) => switch (kind) {
       ColumnKind.floats || ColumnKind.doubles => 'a number',
       ColumnKind.strings => 'text',
       ColumnKind.bools => 'true or false',
+      ColumnKind.bytes => 'raw bytes',
       ColumnKind.dates => 'a date as text',
       ColumnKind.dateTimes => 'a date and time as text',
       ColumnKind.durations => 'whole microseconds',

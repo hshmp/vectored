@@ -1,9 +1,10 @@
 part of 'data_frame.dart';
 
 // Reading Apache Arrow IPC data, the file format (Feather v2) and the
-// stream format, uncompressed or with LZ4 or Zstandard batches. Flat columns of numbers, flags, text,
-// dates, times and durations are read, including dictionary-encoded text
-// as written for categoricals. Metadata is FlatBuffers, read in place.
+// stream format, uncompressed or with LZ4 or Zstandard batches. Columns
+// of numbers, flags, text, bytes, dates, times and durations are read,
+// dictionary-encoded or not; a struct reads as one column per field
+// inside it, named `struct.field`. Metadata is FlatBuffers, read in place.
 
 /// Reads Arrow IPC [bytes]; see [DataFrame.fromArrow].
 DataFrame _readArrow(
@@ -15,14 +16,16 @@ DataFrame _readArrow(
 }) {
   final reader = _ArrowReader(bytes);
   final fields = reader.schema();
+  // struct fields read as one column per field inside them
+  final leaves = _ArrowReader.leavesOf(fields);
   final plan = _plannedColumns(
-    [for (final field in fields) (field.name, field.column, field.onRequest)],
+    [for (final leaf in leaves) (leaf.path, leaf.column, leaf.onRequest)],
     columns,
     'Arrow',
   );
   final sinks = [for (final (_, column) in plan) _ColumnSink.of(column)];
-  final sinkOf = {
-    for (var i = 0; i < plan.length; i++) plan[i].$1: sinks[i],
+  final sinkOf = <_ArrowField, _ColumnSink>{
+    for (var i = 0; i < plan.length; i++) leaves[plan[i].$1]: sinks[i],
   };
   reader.readBatches(fields, sinkOf);
   if (sinks.isEmpty) throw const FormatException('No columns to read');
@@ -184,6 +187,13 @@ final class _ArrowField {
   Column<Object?>? column;
   // kinds it is read as only when asked, such as decimals as doubles
   Set<ColumnKind> onRequest = const {};
+  // the column name: inside a struct, the struct's path, a dot, then name
+  late String path = name;
+  // whether some struct around it may be missing where it is not
+  bool insideNullable = false;
+
+  /// Whether this is a struct, read as a column per field inside it.
+  bool get isStruct => type == _arrowStruct && dictionaryId < 0;
 
   _ArrowField(this.name, this.nullable, this.type, this.typeTable,
       this.dictionaryId, this.indexWidth, this.children, this.unionMode);
@@ -202,6 +212,7 @@ const int _arrowTime = 9;
 const int _arrowTimestamp = 10;
 const int _arrowStruct = 13;
 const int _arrowUnion = 14;
+const int _arrowFixedBinary = 15;
 const int _arrowFixedList = 16;
 const int _arrowDuration = 18;
 const int _arrowLargeBinary = 19;
@@ -279,11 +290,29 @@ final class _ArrowReader {
       _fail('Big-endian Arrow data is not supported');
     }
     final fields = _fieldsOf(schemaTable, 1);
-    for (final field in fields) {
-      field.column = _columnOf(field);
+    void type(_ArrowField field) {
+      if (!field.isStruct) {
+        field.column = _columnOf(field);
+        if (field.insideNullable) field.column = field.column?.nullable;
+        return;
+      }
+      for (final child in field.children) {
+        child.path = '${field.path}.${child.name}';
+        child.insideNullable = field.insideNullable || field.nullable;
+        type(child);
+      }
     }
+
+    fields.forEach(type);
     return fields;
   }
+
+  /// The columns [fields] read into, in schema order: each field, or for a
+  /// struct, the fields inside it.
+  static List<_ArrowField> leavesOf(List<_ArrowField> fields) => [
+        for (final field in fields)
+          if (field.isStruct) ...leavesOf(field.children) else field,
+      ];
 
   List<_ArrowField> _fieldsOf(int table, int id) {
     final (start, count) = flat.vectorOf(table, id);
@@ -337,6 +366,11 @@ final class _ArrowReader {
       _arrowLargeUtf8 ||
       _arrowUtf8View =>
         Column.strings(field.name),
+      _arrowBinary ||
+      _arrowLargeBinary ||
+      _arrowBinaryView ||
+      _arrowFixedBinary =>
+        Column.bytes(field.name),
       _arrowBool => Column.bools(field.name),
       _arrowDate => Column.dates(field.name),
       _arrowTimestamp => Column.dateTimes(field.name),
@@ -353,7 +387,8 @@ final class _ArrowReader {
   }
 
   /// Reads every record batch, filling the sink of each field read.
-  void readBatches(List<_ArrowField> fields, Map<int, _ColumnSink> sinkOf) {
+  void readBatches(
+      List<_ArrowField> fields, Map<_ArrowField, _ColumnSink> sinkOf) {
     if (isFile) {
       final footerLength = flat.i32(bytes.length - 10);
       final footer = flat.root(bytes.length - 10 - footerLength);
@@ -378,7 +413,7 @@ final class _ArrowReader {
   }
 
   void _apply((int, int, int, int, int) message, List<_ArrowField> fields,
-      Map<int, _ColumnSink> sinkOf) {
+      Map<_ArrowField, _ColumnSink> sinkOf) {
     final (type, header, body, _, _) = message;
     if (type == 2) {
       _dictionary(header, body, fields);
@@ -416,15 +451,50 @@ final class _ArrowReader {
   }
 
   void _batch(int header, int body, List<_ArrowField> fields,
-      Map<int, _ColumnSink> sinkOf) {
+      Map<_ArrowField, _ColumnSink> sinkOf) {
     final batch = _Batch(this, header, body);
-    for (var i = 0; i < fields.length; i++) {
-      final sink = sinkOf[i];
-      if (sink == null) {
-        batch.skip(fields[i]);
-      } else {
-        batch.read(fields[i], sink);
+    for (final field in fields) {
+      _visit(batch, field, sinkOf, null);
+    }
+  }
+
+  /// Reads or skips [field]; [above] marks with 1 the rows where a struct
+  /// around it is missing, which are missing here too.
+  void _visit(_Batch batch, _ArrowField field,
+      Map<_ArrowField, _ColumnSink> sinkOf, Uint8List? above) {
+    if (field.isStruct) {
+      final (count, nullCount) = batch._node();
+      final (validity, validityLength) = batch._buffer();
+      var missing = above;
+      if (nullCount > 0 && validityLength > 0) {
+        missing = above == null ? Uint8List(count) : Uint8List.fromList(above);
+        if (missing.length != count) {
+          throw FormatException('Struct ${field.path} has the wrong length');
+        }
+        for (var row = 0; row < count; row++) {
+          if (batch.values.u8(validity + (row >> 3)) & (1 << (row & 7)) == 0) {
+            missing[row] = 1;
+          }
+        }
       }
+      for (final child in field.children) {
+        _visit(batch, child, sinkOf, missing);
+      }
+      return;
+    }
+    final sink = sinkOf[field];
+    if (sink == null) {
+      batch.skip(field);
+      return;
+    }
+    final start = sink.length;
+    batch.read(field, sink);
+    if (above != null) {
+      if (sink.length - start != above.length) {
+        throw FormatException('Struct field ${field.path} has the wrong '
+            'length');
+      }
+      sink.markMissing(start, above);
     }
   }
 }
@@ -455,6 +525,11 @@ final class _Batch {
     final (nodes, _) = flat.vectorOf(header, 1);
     final (buffers, count) = flat.vectorOf(header, 2);
     final (variadic, variadicCount) = flat.vectorOf(header, 4);
+    if (buffers + 16 * count > reader.bytes.length ||
+        nodes + 16 * flat.vectorOf(header, 1).$2 > reader.bytes.length ||
+        variadic + 8 * variadicCount > reader.bytes.length) {
+      throw const FormatException('An Arrow batch header is damaged');
+    }
     final starts = Int64List(count);
     final lengths = Int64List(count);
     for (var i = 0; i < count; i++) {
@@ -504,13 +579,13 @@ final class _Batch {
             .getInt64(0, Endian.little);
         if (size == -1) {
           part = Uint8List.sublistView(bytes, start + 8, start + stored);
-        } else if (size < 0 || size > 1 << 40) {
+        } else if (size < 0 || size > 1 << 31) {
           throw const FormatException('An Arrow buffer is corrupt');
         } else if (codec == 0) {
           part = unlz4Frame(bytes, size, start + 8, start + stored);
         } else {
-          part =
-              unzstd(Uint8List.sublistView(bytes, start + 8, start + stored));
+          part = unzstd(Uint8List.sublistView(bytes, start + 8, start + stored),
+              null, size);
           if (part.length != size) {
             throw const FormatException('An Arrow buffer is corrupt');
           }
@@ -533,7 +608,16 @@ final class _Batch {
   /// The next field node: its length and null count.
   (int, int) _node() {
     final at = nodes + 16 * node++;
-    return (flat.i64(at), flat.i64(at + 8));
+    final count = flat.i64(at);
+    final nullCount = flat.i64(at + 8);
+    // every row read takes at least a bit of some buffer
+    if (count < 0 ||
+        count > 8 * source.length ||
+        nullCount < 0 ||
+        nullCount > count) {
+      throw const FormatException('An Arrow batch has a damaged row count');
+    }
+    return (count, nullCount);
   }
 
   /// The next buffer: where it starts in [source], and its byte length.
@@ -634,7 +718,8 @@ final class _Batch {
       sink.copyBits(source, data, count, validityAt);
       return;
     }
-    if (field.type == _arrowUtf8View && sink is _TextSink) {
+    if ((field.type == _arrowUtf8View || field.type == _arrowBinaryView) &&
+        sink is _TextSink) {
       final (views, _) = _buffer();
       final buffers = [
         for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
@@ -642,10 +727,14 @@ final class _Batch {
       sink.copyViews(source, views, buffers, count, validityAt);
       return;
     }
-    if (field.type == _arrowUtf8 && sink is _TextSink) {
-      final (offsets, _) = _buffer();
-      final (data, _) = _buffer();
-      sink.copyText(source, offsets, data, count, validityAt);
+    if ((field.type == _arrowUtf8 || field.type == _arrowBinary) &&
+        sink is _TextSink) {
+      final (offsets, offsetsLength) = _buffer();
+      final (data, dataLength) = _buffer();
+      if (offsetsLength < (count + 1) * 4) {
+        throw FormatException('Column ${field.name} has too few offsets');
+      }
+      sink.copyText(source, offsets, data, dataLength, count, validityAt);
       return;
     }
 
@@ -703,10 +792,11 @@ final class _Batch {
           }
           flags.add(values.u8(data + (row >> 3)) & (1 << (row & 7)) != 0);
         }
-      case _arrowUtf8 || _arrowLargeUtf8:
+      case _arrowUtf8 || _arrowLargeUtf8 || _arrowBinary || _arrowLargeBinary:
         final (offsets, _) = _buffer();
-        final (data, _) = _buffer();
-        final large = field.type == _arrowLargeUtf8;
+        final (data, dataLength) = _buffer();
+        final large =
+            field.type == _arrowLargeUtf8 || field.type == _arrowLargeBinary;
         final text = sink as _TextSink;
         for (var row = 0; row < count; row++) {
           if (missing(row)) {
@@ -719,9 +809,27 @@ final class _Batch {
           final end = large
               ? values.i64(offsets + row * 8 + 8)
               : values.i32(offsets + row * 4 + 4);
+          if (start < 0 || end < start || end > dataLength) {
+            throw FormatException(
+                'Column ${field.name} has a value past its data');
+          }
           text.addBytes(source, data + start, data + end);
         }
-      case _arrowUtf8View:
+      case _arrowFixedBinary:
+        final (data, dataLength) = _buffer();
+        final width = flat.int32Of(t, 0, 0);
+        if (width < 0 || width > 0 && count > dataLength ~/ width) {
+          throw FormatException('Column ${field.name} has too few bytes');
+        }
+        final out = sink as _TextSink;
+        for (var row = 0; row < count; row++) {
+          if (missing(row)) {
+            sink.addNull();
+            continue;
+          }
+          out.addBytes(source, data + row * width, data + row * width + width);
+        }
+      case _arrowUtf8View || _arrowBinaryView:
         final (views, _) = _buffer();
         final dataBuffers = [
           for (var i = _variadicBuffers(); i > 0; i--) _buffer().$1,
@@ -734,12 +842,14 @@ final class _Batch {
           }
           final at = views + row * 16;
           final size = values.i32(at);
-          if (size <= 12) {
-            text.addBytes(source, at + 4, at + 4 + size);
-          } else {
-            final start = dataBuffers[values.i32(at + 8)] + values.i32(at + 12);
-            text.addBytes(source, start, start + size);
+          final start = size <= 12
+              ? at + 4
+              : dataBuffers[values.i32(at + 8)] + values.i32(at + 12);
+          if (size < 0 || start < 0 || start + size > source.length) {
+            throw FormatException(
+                'Column ${field.name} has a value past its data');
           }
+          text.addBytes(source, start, start + size);
         }
       case _arrowDate:
         final (data, _) = _buffer();

@@ -494,6 +494,7 @@ sealed class _KeyEncoder {
           _WholeKeyEncoder(),
         ColumnKind.floats || ColumnKind.doubles => _DecimalKeyEncoder(),
         ColumnKind.strings => _TextKeyEncoder(),
+        ColumnKind.bytes => _TextKeyEncoder(binary: true),
         ColumnKind.bools => _FlagKeyEncoder(),
       };
 
@@ -760,6 +761,11 @@ final class _DecimalKeyEncoder extends _KeyEncoder {
 /// compared four at a time. Every array is a compact typed list, so a
 /// table of many keys stays small enough for the CPU's caches.
 final class _TextKeyEncoder extends _KeyEncoder {
+  // binary keys give back their bytes, not text
+  final bool binary;
+
+  _TextKeyEncoder({this.binary = false});
+
   // every distinct key's bytes, back to back
   Uint8List _arena = Uint8List(1 << 12);
   late ByteData _arenaData = _arena.buffer.asByteData();
@@ -778,7 +784,7 @@ final class _TextKeyEncoder extends _KeyEncoder {
   @override
   void _encodeValues(
       Series<Object?> series, Int32List ids, Bitset? skip, Bitset? deleted) {
-    final text = (series as StringSeries).text;
+    final text = _packedOf(series);
     final bytes = text.bytes;
     final data =
         bytes.buffer.asByteData(bytes.offsetInBytes, bytes.lengthInBytes);
@@ -913,11 +919,13 @@ final class _TextKeyEncoder extends _KeyEncoder {
 
   @override
   List<Object?> values() {
-    final values = List<String?>.filled(count, null);
+    final values = List<Object?>.filled(count, null);
     for (var key = 0; key < _keys; key++) {
       final start = _keyStart[key];
-      values[_keyId[key]] = utf8.decode(
-          Uint8List.sublistView(_arena, start, start + _keyLength[key]));
+      final end = start + _keyLength[key];
+      values[_keyId[key]] = binary
+          ? _arena.sublist(start, end)
+          : utf8.decode(Uint8List.sublistView(_arena, start, end));
     }
     return values;
   }

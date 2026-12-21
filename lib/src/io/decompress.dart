@@ -18,6 +18,11 @@ Uint8List unsnappy(Uint8List data, [int start = 0, int? end, Uint8List? into]) {
     length |= (byte & 0x7F) << shift;
     if (byte < 0x80) break;
     shift += 7;
+    if (shift > 28) throw const FormatException('Snappy data is corrupt');
+  }
+  // three bytes copy at most 64: a stated length past that is damage
+  if (length > (end - start) * 22 + 64) {
+    throw const FormatException('Snappy data is corrupt');
   }
   final out = into != null && into.length >= length ? into : Uint8List(length);
   var used = 0;

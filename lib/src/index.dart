@@ -288,7 +288,7 @@ final class SortedIndex<T> {
     final keyA = a.keys[i];
     final keyB = b.keys[j];
     if (keyA != keyB) return keyA < keyB ? -1 : 1;
-    if (source._kind != ColumnKind.strings) return 0;
+    if (!source._kind.isPacked) return 0;
     final (bytesA, startA, endA) = _text(a, i);
     final (bytesB, startB, endB) = _text(b, j);
     return _compareBytes(bytesA, startA, endA, bytesB, startB, endB);
@@ -307,7 +307,7 @@ final class SortedIndex<T> {
   (Uint8List, int, int) _text(_Run run, int i) {
     if (run.deadText?[i] case final old?) return (old, 0, old.length);
     final segment = _frame._segment(run.segments[i]);
-    final text = (source._series(segment) as StringSeries).text;
+    final text = _packedOf(source._series(segment));
     final row = run.rows[i];
     return (text.bytes, text.offsets[row], text.offsets[row + 1]);
   }
@@ -317,7 +317,11 @@ final class SortedIndex<T> {
     final key = _KeyCodec.of(source._kind, value);
     return (
       key,
-      source._kind == ColumnKind.strings ? utf8.encode(value as String) : null,
+      switch (source._kind) {
+        ColumnKind.strings => utf8.encode(value as String),
+        ColumnKind.bytes => Uint8List.fromList(value as Uint8List),
+        _ => null,
+      },
     );
   }
 
@@ -518,7 +522,7 @@ final class _Run {
       identity[i] = i;
     }
     final view = Int64List.sublistView(keys, 0, length);
-    if (index.source._kind != ColumnKind.strings) {
+    if (!index.source._kind.isPacked) {
       return _permuted(_radixSort(identity, view));
     }
 
@@ -529,7 +533,7 @@ final class _Run {
     for (var i = 0; i < length; i++) {
       textOf[i] = textIndex.putIfAbsent(segments[i], () {
         final segment = index._frame._segment(segments[i]);
-        texts.add((index.source._series(segment) as StringSeries).text);
+        texts.add(_packedOf(index.source._series(segment)));
         return texts.length - 1;
       });
     }

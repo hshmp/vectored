@@ -56,7 +56,7 @@ final class _ColumnView {
           name, Bitset.wrap(length, native.viewUint32(data, words)),
           nulls: missing),
       // text marks where its bytes and offsets are, for kernels
-      ColumnKind.strings => StringSeries.fromText(
+      ColumnKind.strings || ColumnKind.bytes => StringSeries.fromText(
           name,
           TextSeries.fromBytes(
               name,
@@ -153,7 +153,8 @@ final class _ChunkView {
         BoolSeries(name, flags, nulls: missing),
         _ColumnView(name, kind, length, address, nulls: nulls),
       );
-    case StringSeries(:final text):
+    case StringSeries() || BytesSeries():
+      final text = _packedOf(series);
       var bytes = text.bytes;
       var offsets = text.offsets;
       var bytesAt = native.addressOf(bytes);
@@ -165,8 +166,11 @@ final class _ChunkView {
         offsetsAt = native.addressOf(offsets)!;
       }
       return (
-        StringSeries.fromText(name, TextSeries.fromBytes(name, bytes, offsets),
-            nulls: missing),
+        _retag(
+            kind,
+            StringSeries.fromText(
+                name, TextSeries.fromBytes(name, bytes, offsets),
+                nulls: missing)),
         _ColumnView(name, kind, length, bytesAt,
             byteLength: bytes.length, offsets: offsetsAt, nulls: nulls),
       );

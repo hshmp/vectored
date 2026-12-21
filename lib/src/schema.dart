@@ -27,7 +27,12 @@ enum ColumnKind {
   dates('Date'),
 
   /// Lengths of time, stored as 64-bit microseconds.
-  durations('Duration');
+  durations('Duration'),
+
+  // new kinds go last: .vctr files store a kind by its position here
+
+  /// Raw binary values of any length, such as hashes, ids or files.
+  bytes('bytes');
 
   /// The name shown in a [Schema].
   final String label;
@@ -41,6 +46,23 @@ enum ColumnKind {
   bool get isTemporal =>
       this == dateTimes || this == dates || this == durations;
 }
+
+/// Text and binary kinds share one storage: every row's bytes back to
+/// back, with offsets.
+extension _PackedKind on ColumnKind {
+  bool get isPacked => this == ColumnKind.strings || this == ColumnKind.bytes;
+}
+
+/// Whether [series] keeps its rows as packed bytes: text or binary.
+bool _isPacked(Series<Object?> series) =>
+    series is StringSeries || series is BytesSeries;
+
+/// The packed bytes behind text or binary [series].
+TextSeries _packedOf(Series<Object?> series) => switch (series) {
+      StringSeries() => series.text,
+      BytesSeries() => series.packed,
+      _ => throw StateError('${series.name} is not text or bytes'),
+    };
 
 /// A typed handle to a column; the compiler checks every value against [T].
 ///
@@ -89,6 +111,13 @@ final class Column<T> extends Expr<T> {
   /// A column of true/false flags.
   static Column<bool> bools(String name) =>
       Column._(_checkName(name), ColumnKind.bools, false);
+
+  /// A column of raw binary values, such as hashes, ids or small files.
+  ///
+  /// Values compare byte by byte: filters, grouping, joins and sorting
+  /// work on the exact bytes. Totals and averages do not apply.
+  static Column<Uint8List> bytes(String name) =>
+      Column._(_checkName(name), ColumnKind.bytes, false);
 
   /// A column of instants in time, exact to the microsecond.
   ///
@@ -277,6 +306,7 @@ sealed class _ColumnBuilder {
         ColumnKind.doubles => _DoubleBuilder(column, capacity),
         ColumnKind.strings => _StringBuilder(column, capacity),
         ColumnKind.bools => _BoolBuilder(column, capacity),
+        ColumnKind.bytes => _BytesBuilder(column, capacity),
         ColumnKind.dateTimes => _DateTimeBuilder(column, capacity),
         ColumnKind.dates => _DateBuilder(column, capacity),
         ColumnKind.durations => _DurationBuilder(column, capacity),
@@ -440,6 +470,26 @@ final class _StringBuilder extends _ColumnBuilder {
       StringSeries(column.name, _data.sublist(0, length), nulls: nulls);
 }
 
+final class _BytesBuilder extends _ColumnBuilder {
+  static final _empty = Uint8List(0);
+  final List<Uint8List> _data;
+
+  _BytesBuilder(super.column, super.capacity)
+      : _data = List.filled(capacity, _empty);
+
+  // a copy, so changing the caller's list later leaves the row alone
+  @override
+  void _write(Object value) =>
+      _data[length] = Uint8List.fromList(value as Uint8List);
+
+  @override
+  void _writePlaceholder() => _data[length] = _empty;
+
+  @override
+  Series<Object?> _build(Bitset? nulls) =>
+      BytesSeries(column.name, _data.sublist(0, length), nulls: nulls);
+}
+
 final class _BoolBuilder extends _ColumnBuilder {
   Bitset _data;
 
@@ -523,6 +573,9 @@ Series<Object?> _retag(ColumnKind kind, Series<Object?> series) =>
         DurationSeries(series.name, tensor, nulls: series.nulls),
       (ColumnKind.dates, IntSeries(:final tensor)) when series is! DateSeries =>
         DateSeries(series.name, tensor, nulls: series.nulls),
+      // binary is stored like text; workers build both the same way
+      (ColumnKind.bytes, StringSeries(:final text)) =>
+        BytesSeries.fromPacked(series.name, text, nulls: series.nulls),
       _ => series,
     };
 

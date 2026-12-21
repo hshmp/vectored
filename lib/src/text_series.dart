@@ -41,6 +41,22 @@ class TextSeries {
     return TextSeries._(name, builder.takeBytes(), offsets, index: index);
   }
 
+  /// Packs raw binary [values] back to back, unchanged.
+  factory TextSeries.fromByteLists(String name, List<Uint8List> values) {
+    final offsets = Int32List(values.length + 1);
+    var total = 0;
+    for (var i = 0; i < values.length; i++) {
+      offsets[i] = total;
+      total += values[i].length;
+    }
+    offsets[values.length] = total;
+    final bytes = Uint8List(total);
+    for (var i = 0; i < values.length; i++) {
+      bytes.setRange(offsets[i], offsets[i + 1], values[i]);
+    }
+    return TextSeries._(name, bytes, offsets);
+  }
+
   /// Wraps already packed UTF-8 [bytes], with row `i` running from
   /// `offsets[i]` to `offsets[i + 1]`, without copying them.
   factory TextSeries.fromBytes(
@@ -62,6 +78,19 @@ class TextSeries {
     return utf8.decode(
       Uint8List.sublistView(_bytes, _offsets[i], _offsets[i + 1]),
     );
+  }
+
+  /// Returns a copy of the raw bytes of row [i].
+  Uint8List bytesAt(int i) => _bytes.sublist(_offsets[i], _offsets[i + 1]);
+
+  /// Sets [out] for every row whose bytes equal [value].
+  void markEqualBytes(List<int> value, Bitset out) {
+    for (var row = 0; row < length; row++) {
+      final start = _offsets[row];
+      if (_offsets[row + 1] - start == value.length && _bytesAt(start, value)) {
+        out.set(row);
+      }
+    }
   }
 
   /// Returns the byte length of the row at index [i].
@@ -110,17 +139,10 @@ class TextSeries {
   }
 
   /// Sets [out] for every row equal to [value].
-  void markEquals(String value, Bitset out) {
-    final bytes = utf8.encode(value);
-    for (var row = 0; row < length; row++) {
-      final start = _offsets[row];
-      if (_offsets[row + 1] - start == bytes.length && _bytesAt(start, bytes)) {
-        out.set(row);
-      }
-    }
-  }
+  void markEquals(String value, Bitset out) =>
+      markEqualBytes(utf8.encode(value), out);
 
-  bool _bytesAt(int position, Uint8List bytes) {
+  bool _bytesAt(int position, List<int> bytes) {
     for (var i = 0; i < bytes.length; i++) {
       if (_bytes[position + i] != bytes[i]) return false;
     }

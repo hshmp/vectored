@@ -282,17 +282,19 @@ class DataFrame {
   ///
   /// The columns come from the data's schema: whole numbers up to 32 bits
   /// as [Column.ints] and wider ones as [Column.longs], floating-point
-  /// numbers of every width, flags, text (including views), dates,
-  /// timestamps as UTC date-times, and times of day and durations as
-  /// durations, dictionary-encoded or not. Give [columns] to read only
+  /// numbers of every width, flags, text and binary (including views),
+  /// dates, timestamps as UTC date-times, and times of day and durations
+  /// as durations, dictionary-encoded or not. Each field of a struct is a
+  /// column of its own, named with dots: `address.city`, and missing
+  /// wherever the struct is. Give [columns] to read only
   /// those, by name; each may also widen what is stored, such as whole
   /// numbers into [Column.longs]. Batches compressed with LZ4 or
   /// Zstandard are read too.
   ///
   /// Fixed-point decimals are read only when listed in [columns]: as
   /// [Column.doubles], each rounded to the nearest double, or as
-  /// [Column.longs], exactly, refusing any value with a fraction. Nested
-  /// and binary columns are not read yet.
+  /// [Column.longs], exactly, refusing any value with a fraction. Lists
+  /// and maps are not read yet.
   ///
   /// ```dart
   /// final trips = DataFrame.fromArrow(File('trips.arrow').readAsBytesSync());
@@ -316,13 +318,13 @@ class DataFrame {
   ///
   /// The columns come from the file's schema, as for [DataFrame.fromArrow]:
   /// whole numbers, floating-point numbers including half precision,
-  /// flags, text, dates, timestamps as UTC date-times, and times of day
-  /// and durations as durations. Give [columns] to read only those, by
+  /// flags, text, binary, dates, timestamps as UTC date-times, and times
+  /// of day and durations as durations; struct fields as columns named
+  /// with dots. Give [columns] to read only those, by
   /// name, widening where asked. Pages of both versions are read in every
   /// common encoding, uncompressed or compressed with Snappy, GZIP, LZ4 or
   /// Zstandard. Fixed-point decimals are read when listed in [columns], as
-  /// for [DataFrame.fromArrow]. Nested and binary columns are not read
-  /// yet.
+  /// for [DataFrame.fromArrow]. Lists and maps are not read yet.
   ///
   /// ```dart
   /// final trips = DataFrame.fromParquet(File('trips.parquet').readAsBytesSync());
@@ -586,6 +588,7 @@ class DataFrame {
         source._kind == ColumnKind.floats || source._kind == ColumnKind.doubles,
       ColumnKind.strings ||
       ColumnKind.bools ||
+      ColumnKind.bytes ||
       ColumnKind.dateTimes ||
       ColumnKind.dates ||
       ColumnKind.durations =>
@@ -1146,6 +1149,7 @@ class DataFrame {
         LongSeries() => series.take(indices),
         DoubleSeries() => series.take(indices),
         StringSeries() => series.take(indices),
+        BytesSeries() => series.take(indices),
         BoolSeries() => series.take(indices),
         ObjectSeries() => series.take(indices),
       };
@@ -1370,9 +1374,15 @@ class DataFrame {
       case ColumnKind.strings:
         final text = TextSeries.gather(name, [
           for (final piece in pieces)
-            ((piece.series(name) as StringSeries).text, piece.rows),
+            (_packedOf(piece.series(name)), piece.rows),
         ]);
         return StringSeries.fromText(name, text, nulls: nulls);
+      case ColumnKind.bytes:
+        final packed = TextSeries.gather(name, [
+          for (final piece in pieces)
+            ((piece.series(name) as BytesSeries).packed, piece.rows),
+        ]);
+        return BytesSeries.fromPacked(name, packed, nulls: nulls);
       case ColumnKind.bools:
         final out = Bitset(total);
         for (final piece in pieces) {
@@ -1524,6 +1534,7 @@ class DataFrame {
         ColumnKind.doubles => series is DoubleSeries,
         ColumnKind.strings => series is StringSeries,
         ColumnKind.bools => series is BoolSeries,
+        ColumnKind.bytes => series is BytesSeries,
         ColumnKind.dateTimes => series is DateTimeSeries,
         ColumnKind.dates => series is DateSeries,
         ColumnKind.durations => series is DurationSeries,

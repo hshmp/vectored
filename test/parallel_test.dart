@@ -3,6 +3,7 @@
 library;
 
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:test/test.dart';
 import 'package:vectored/vectored.dart';
@@ -572,5 +573,52 @@ void main() {
     expect(pooled.filter(n.gt(0)).length, equals(expected));
     await spare.close();
     expect(pooled.filter(n.gt(0)).length, equals(expected));
+  });
+
+  test('bytes columns: pooled filters, sorts, groups and joins match one core',
+      () {
+    final key = Column.bytes('key').nullable;
+    final random = Random(7);
+    final columns = [
+      n.of([for (var i = 0; i < rows; i++) random.nextInt(1000)]),
+      key.of([
+        for (var i = 0; i < rows; i++)
+          random.nextInt(9) == 0
+              ? null
+              : Uint8List.fromList([
+                  for (var b = random.nextInt(5); b > 0; b--) random.nextInt(4)
+                ]),
+      ]),
+    ];
+    final single = DataFrame.of(columns);
+    final pooled = DataFrame.of(columns, workers: pool);
+    final total = n.sum();
+    final lookup = DataFrame.of([
+      key.of([
+        Uint8List(0),
+        Uint8List.fromList([1, 2]),
+        null
+      ]),
+      Column.ints('tag').of([1, 2, 3]),
+    ]);
+    for (final frame in [single, pooled]) {
+      expect(frame.filter(key.eq(Uint8List.fromList([3]))).length,
+          single.filter(key.eq(Uint8List.fromList([3]))).length);
+    }
+    expect(pooled.filter(n.gt(500)).values(key),
+        equals(single.filter(n.gt(500)).values(key)));
+    expect(pooled.sort([key.asc, n.asc]).values(key),
+        equals(single.sort([key.asc, n.asc]).values(key)));
+    expect(pooled.sort([key.asc, n.asc]).values(n),
+        equals(single.sort([key.asc, n.asc]).values(n)));
+    final a = pooled.groupBy([key]).agg([total]).sort([key.asc]);
+    final b = single.groupBy([key]).agg([total]).sort([key.asc]);
+    expect(a.values(key), equals(b.values(key)));
+    expect(a.values(total.column), equals(b.values(total.column)));
+    final tag = Column.ints('tag').nullable;
+    expect(pooled.join(lookup, on: [key]).values(tag),
+        equals(single.join(lookup, on: [key]).values(tag)));
+    expect(pooled.join(lookup, on: [key]).values(key),
+        equals(single.join(lookup, on: [key]).values(key)));
   });
 }

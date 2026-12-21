@@ -805,7 +805,7 @@ final class _RowTable implements _RowEncoder {
     _chunks.add(series);
     final textAt = _textAt ??= [
       for (var k = 0; k < series.length; k++)
-        if (series[k] is StringSeries) k,
+        if (_isPacked(series[k])) k,
     ];
     if (c == 0) {
       _width = series.length - textAt.length;
@@ -920,8 +920,8 @@ final class _RowTable implements _RowEncoder {
     final b = _chunks[_firstChunk[id]];
     final other = _firstRow[id];
     for (final k in textAt) {
-      final x = (a[k] as StringSeries).text;
-      final y = (b[k] as StringSeries).text;
+      final x = _packedOf(a[k]);
+      final y = _packedOf(b[k]);
       if (_compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
               y.offsets[other], y.offsets[other + 1]) !=
           0) {
@@ -954,7 +954,7 @@ final class _RowTable implements _RowEncoder {
         bits[row * words + word] |= bit;
       }
     }
-    if (values is StringSeries) continue;
+    if (_isPacked(values)) continue;
     final keys = _chunkKeys(values);
     if (nulls != null) {
       for (final row in nulls.toIndices()) {
@@ -976,12 +976,13 @@ Int64List _rowHashes(List<Series<Object?>> series, int length,
   final hashes = Int64List(length);
   var number = 0;
   for (final values in series) {
-    if (values is StringSeries) {
+    if (_isPacked(values)) {
       // text hashes every byte, not just the sort-key prefix
-      final bytes = values.text.bytes;
+      final packed = _packedOf(values);
+      final bytes = packed.bytes;
       final data =
           bytes.buffer.asByteData(bytes.offsetInBytes, bytes.lengthInBytes);
-      final offsets = values.text.offsets;
+      final offsets = packed.offsets;
       for (var row = 0; row < length; row++) {
         hashes[row] = _mixHash(hashes[row],
             _hashText(bytes, data, offsets[row], offsets[row + 1]));
@@ -1074,7 +1075,7 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
   final textAt = [
     if (chunks.isNotEmpty)
       for (var k = 0; k < keys.length; k++)
-        if (series.first[k] is StringSeries) k,
+        if (_isPacked(series.first[k])) k,
   ];
   final width = keys.length - textAt.length;
   final rowParts = [
@@ -1158,8 +1159,8 @@ int _mixHash(int hash, int value) => (hash ^ value) * 0x9e3779b97f4a7c15 + 1;
     final (c, row) = locate(g);
     final (d, first) = locate(other);
     for (final k in textAt) {
-      final x = (series[c][k] as StringSeries).text;
-      final y = (series[d][k] as StringSeries).text;
+      final x = _packedOf(series[c][k]);
+      final y = _packedOf(series[d][k]);
       if (_compareBytes(x.bytes, x.offsets[row], x.offsets[row + 1], y.bytes,
               y.offsets[first], y.offsets[first + 1]) !=
           0) {

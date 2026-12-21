@@ -515,6 +515,9 @@ final class _EqualCondition extends _ColumnCondition {
     switch (series) {
       case StringSeries(:final text) when value is String:
         text.markEquals(value, out);
+      // bytes match by content, not by which list holds them
+      case BytesSeries(:final packed) when value is Uint8List:
+        packed.markEqualBytes(value, out);
       case IntSeries(:final tensor) when value is num:
         final data = tensor.buffer;
         final offset = tensor.offset;
@@ -566,6 +569,12 @@ final class _InCondition extends _ColumnCondition {
 
   @override
   void _mark(Series<dynamic> series, Bitset out) {
+    if (series is BytesSeries) {
+      for (final value in values) {
+        if (value is Uint8List) series.packed.markEqualBytes(value, out);
+      }
+      return;
+    }
     // floats compare at stored precision
     final lookup = series is FloatSeries
         ? {for (final value in values) value is num ? _toFloat32(value) : value}

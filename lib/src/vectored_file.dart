@@ -261,7 +261,8 @@ final class _VctrWriter {
         return (view(tensor.buffer, tensor.offset, 8, length), null);
       case BoolSeries(:final values):
         return (_wordBytes(values), null);
-      case StringSeries(:final text):
+      case StringSeries() || BytesSeries():
+        final text = _packedOf(series);
         final offsets = text.offsets;
         final first = offsets[0];
         final last = offsets[length];
@@ -366,6 +367,7 @@ Column<Object?> _typedColumn(String name, ColumnKind kind, bool nullable) {
     ColumnKind.doubles => Column.doubles(name),
     ColumnKind.strings => Column.strings(name),
     ColumnKind.bools => Column.bools(name),
+    ColumnKind.bytes => Column.bytes(name),
     ColumnKind.dateTimes => Column.dateTimes(name),
     ColumnKind.dates => Column.dates(name),
     ColumnKind.durations => Column.durations(name),
@@ -562,6 +564,11 @@ final class _VctrReader {
           nulls: nulls),
       ColumnKind.bools => BoolSeries(name, _bits(at, rows), nulls: nulls),
       ColumnKind.strings => StringSeries.fromText(
+          name,
+          TextSeries.fromBytes(name, buffer.asUint8List(base + at, length),
+              buffer.asInt32List(base + offsetsAt, rows + 1)),
+          nulls: nulls),
+      ColumnKind.bytes => BytesSeries.fromPacked(
           name,
           TextSeries.fromBytes(name, buffer.asUint8List(base + at, length),
               buffer.asInt32List(base + offsetsAt, rows + 1)),

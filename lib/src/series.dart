@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'bitset.dart';
 import 'double_tensor.dart';
 import 'float_tensor.dart';
@@ -86,6 +88,14 @@ sealed class Series<T> {
       {List<Object>? index}) {
     final (values, nulls) = _split(data, '');
     return StringSeries(name, values, index: index, nulls: nulls);
+  }
+
+  /// Creates a binary series from [data]; `null` entries are recorded in
+  /// [nulls].
+  static BytesSeries fromByteLists(String name, List<Uint8List?> data,
+      {List<Object>? index}) {
+    final (values, nulls) = _split(data, Uint8List(0));
+    return BytesSeries(name, values, index: index, nulls: nulls);
   }
 
   /// Creates a boolean series from [data], packed one bit per row.
@@ -606,6 +616,41 @@ class StringSeries extends Series<String> {
   /// Copies selected rows while preserving their packed UTF-8 representation.
   StringSeries take(List<int> indices) =>
       StringSeries._(name, _text.take(indices), nulls: _takeNulls(indices));
+}
+
+/// A column of raw binary values, packed back to back.
+///
+/// Reading a row returns a copy of its bytes, so the stored values cannot
+/// be changed through it. Rows marked in [nulls] hold no bytes.
+class BytesSeries extends Series<Uint8List> {
+  final TextSeries _packed;
+
+  BytesSeries(super.name, List<Uint8List> data, {super.index, super.nulls})
+      : _packed = TextSeries.fromByteLists(name, data) {
+    _checkIndex(index, data.length);
+    _checkNulls();
+  }
+
+  /// Wraps already packed [packed] bytes without copying them.
+  BytesSeries.fromPacked(super.name, TextSeries packed, {super.nulls})
+      : _packed = packed {
+    _checkNulls();
+  }
+
+  @override
+  int get length => _packed.length;
+
+  @override
+  Uint8List operator [](int i) => _packed.bytesAt(i);
+
+  /// The packed storage behind this series: every row's bytes back to back,
+  /// with offsets. Read only.
+  TextSeries get packed => _packed;
+
+  /// Copies selected rows into a new series.
+  BytesSeries take(List<int> indices) =>
+      BytesSeries.fromPacked(name, _packed.take(indices),
+          nulls: _takeNulls(indices));
 }
 
 /// boolean column; one bit per row

@@ -24,7 +24,7 @@ sealed class _ColumnSink {
         ColumnKind.longs => _LongSink(column),
         ColumnKind.floats => _FloatSink(column),
         ColumnKind.doubles => _DoubleSink(column),
-        ColumnKind.strings => _TextSink(column),
+        ColumnKind.strings || ColumnKind.bytes => _TextSink(column),
         ColumnKind.bools => _FlagSink(column),
         _ => throw StateError('No storage for ${column.kind}'),
       };
@@ -42,6 +42,24 @@ sealed class _ColumnSink {
       missing = _missing = _grown(missing, _capacity);
     }
     missing[length - 1] = 1;
+  }
+
+  /// Marks row `from + r` missing wherever `above[r]` is 1, as for the
+  /// fields of a struct where the struct itself is missing.
+  void markMissing(int from, Uint8List above) {
+    var missing = _missing;
+    for (var r = 0; r < above.length; r++) {
+      if (above[r] == 0) continue;
+      if (!column.isNullable) {
+        throw FormatException(
+            'Column ${column.name} does not allow missing values');
+      }
+      missing ??= _missing = Uint8List(_capacity);
+      if (missing.length < _capacity) {
+        missing = _missing = _grown(missing, _capacity);
+      }
+      missing[from + r] = 1;
+    }
   }
 
   int get _capacity;
@@ -680,12 +698,25 @@ final class _TextSink extends _ColumnSink {
   /// rows marked by the validity bitmap at [validity], or none when it is
   /// negative.
   @pragma('vm:unsafe:no-bounds-checks')
-  void copyText(
-      Uint8List bytes, int offsetsAt, int dataAt, int count, int validity) {
+  void copyText(Uint8List bytes, int offsetsAt, int dataAt, int dataLength,
+      int count, int validity) {
     if (validity >= 0) _markValidity(bytes, validity, count);
     final view = ByteData.sublistView(bytes);
     final first = view.getInt32(offsetsAt, Endian.little);
     final last = view.getInt32(offsetsAt + count * 4, Endian.little);
+    // offsets from a file: in order and inside the data, or the file is
+    // damaged; checked before anything is sized by them
+    if (first < 0 || last > dataLength) {
+      throw const FormatException('Text offsets run past their data');
+    }
+    var previous = first;
+    for (var i = 1; i <= count; i++) {
+      final offset = view.getInt32(offsetsAt + i * 4, Endian.little);
+      if (offset < previous) {
+        throw const FormatException('Text offsets are out of order');
+      }
+      previous = offset;
+    }
     if (length + count > _ends.length) {
       _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
         ..setRange(0, length, _ends);
@@ -719,9 +750,22 @@ final class _TextSink extends _ColumnSink {
         : Int32List.view(Uint8List.fromList(
                 Uint8List.sublistView(bytes, viewsAt, viewsAt + count * 16))
             .buffer);
+    // every view checked before the unchecked copy below
     var total = 0;
     for (var i = 0; i < count; i++) {
-      total += views[i * 4];
+      final size = views[i * 4];
+      if (size < 0) throw const FormatException('A text view is damaged');
+      if (size > 12) {
+        final buffer = views[i * 4 + 2];
+        if (buffer < 0 || buffer >= buffers.length) {
+          throw const FormatException('A text view is damaged');
+        }
+        final from = buffers[buffer] + views[i * 4 + 3];
+        if (views[i * 4 + 3] < 0 || from + size > bytes.length) {
+          throw const FormatException('A text view is damaged');
+        }
+      }
+      total += size;
     }
     if (length + count > _ends.length) {
       _ends = Int32List(_ColumnSink._next(_ends.length, length + count))
@@ -780,9 +824,24 @@ final class _TextSink extends _ColumnSink {
       offsets[row - start + 1] = _ends[row] - from;
     }
     final bytes = _bytes.sublist(from, from + offsets[end - start]);
-    return StringSeries.fromText(
-        column.name, TextSeries.fromBytes(column.name, bytes, offsets),
-        nulls: nulls);
+    final packed = TextSeries.fromBytes(column.name, bytes, offsets);
+    return column.kind == ColumnKind.bytes
+        ? BytesSeries.fromPacked(column.name, packed, nulls: nulls)
+        : StringSeries.fromText(column.name, packed, nulls: nulls);
+  }
+}
+
+/// Refuses binary columns for a text format such as CSV or JSON, which
+/// has no way to write raw bytes.
+void _refuseBytes(List<Column<Object?>> columns, String format) {
+  for (final column in columns) {
+    if (column.kind == ColumnKind.bytes) {
+      throw ArgumentError.value(
+          column.name,
+          'columns',
+          '$format holds text, not raw bytes: read ${column.name} as '
+              'Column.strings');
+    }
   }
 }
 

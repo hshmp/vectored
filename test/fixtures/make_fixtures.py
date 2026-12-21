@@ -110,3 +110,42 @@ with ipc.new_file(os.path.join(here, "more_zstd.arrow"), more.schema, options=ip
 pq.write_table(more, os.path.join(here, "more.parquet"), row_group_size=128)
 pq.write_table(more, os.path.join(here, "more_ints.parquet"), row_group_size=128, store_decimal_as_integer=True)
 print("more ok")
+
+# bytes and structs, from pyarrow; mirrored by the 'bytes and structs' tests
+k = 260
+
+
+def blob(i):
+    return bytes([i % 256, i * 7 % 256, 0]) * (i % 4)
+
+
+nested_columns = {
+    "id": pa.array(range(k), pa.int32()),
+    "blob": pa.array([None if i % 5 == 0 else blob(i) for i in range(k)], pa.binary()),
+    "big": pa.array([blob(i + 1) for i in range(k)], pa.large_binary()),
+    "hash": pa.array([bytes([i % 256, 255, i // 256, 7]) for i in range(k)], pa.binary(4)),
+    "address": pa.array([
+        None if i % 7 == 0 else {
+            "city": f"city-{i % 9}",
+            "zip": None if i % 3 == 0 else i * 11,
+            "geo": None if i % 10 == 0 else {"lat": i / 4, "lon": -i / 8},
+        } for i in range(k)
+    ], pa.struct([
+        ("city", pa.string()),
+        ("zip", pa.int32()),
+        ("geo", pa.struct([("lat", pa.float64()), ("lon", pa.float64())])),
+    ])),
+    "tags": pa.array([[f"t{i % 3}"] * (i % 3) for i in range(k)], pa.list_(pa.string())),
+}
+nested = pa.table(nested_columns)
+pq.write_table(nested, os.path.join(here, "nested.parquet"), row_group_size=100)
+pq.write_table(nested, os.path.join(here, "nested_v2.parquet"), row_group_size=100,
+               data_page_version="2.0", use_dictionary=False)
+with_views = nested.append_column("view", pa.array(
+    [None if i % 4 == 0 else blob(i) * 5 for i in range(k)], pa.binary_view()))
+with ipc.new_file(os.path.join(here, "nested.arrow"), with_views.schema) as w:
+    w.write_table(with_views, max_chunksize=100)
+with ipc.new_file(os.path.join(here, "nested_zstd.arrow"), with_views.schema,
+                  options=ipc.IpcWriteOptions(compression="zstd")) as w:
+    w.write_table(with_views, max_chunksize=100)
+print("nested ok")
