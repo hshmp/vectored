@@ -1,12 +1,12 @@
 import 'dart:typed_data';
 import 'bitset.dart';
-import 'running_median.dart';
+import 'running_quantile.dart';
 import 'series.dart';
 import 'simd_ops.dart';
 import 'accurate_sum.dart';
 import 'group_by.dart';
 import 'expr.dart';
-import 'median.dart';
+import 'quantile.dart';
 import 'monoid.dart';
 import 'range_totals.dart';
 import 'schema.dart';
@@ -75,8 +75,8 @@ final class ColumnTracking {
   void remove(Aggregation<Object?, Object?> monoid) => byMonoid.remove(monoid);
 
   Tracker _trackerFor(Aggregation<Object?, Object?> monoid, ColumnKind kind) {
-    if (monoid is MedianAggregation) {
-      return MedianTracker(whole: isWhole(kind));
+    if (monoid is QuantileAggregation) {
+      return QuantileTracker(monoid.fraction, whole: isWhole(kind));
     }
     monoid as Monoid<Object?, Object?, Object?>;
     if (monoid is Builtin) {
@@ -721,13 +721,15 @@ Bitset? rowsLeftOut(Series<Object?> series, Bitset? deleted) {
   return found ? (low, high) : (null, null);
 }
 
-/// A tracked median: every live value in two heaps, so adding, deleting
+/// A tracked quantile: every live value in two heaps, so adding, deleting
 /// and editing a row cost about `log n`, and reading costs nothing.
-final class MedianTracker extends Tracker {
+final class QuantileTracker extends Tracker {
   final bool whole;
-  MedianKeys _keys = MedianKeys();
+  final double fraction;
+  QuantileKeys _keys;
 
-  MedianTracker({required this.whole});
+  QuantileTracker(this.fraction, {required this.whole})
+      : _keys = QuantileKeys(fraction);
 
   @override
   void warmUp(DataFrame frame, Expr<Object?> source) {
@@ -735,17 +737,17 @@ final class MedianTracker extends Tracker {
     var keys = Int64List(0);
     var count = 0;
     for (final chunk in frame.chunks) {
-      (keys, count) = medianKeys(
-          source.series(chunk), frame.deleted[chunk.id], keys, count);
+      (keys, count) =
+          orderKeys(source.series(chunk), frame.deleted[chunk.id], keys, count);
     }
     // built from sorted keys at once, not one push at a time
-    _keys = MedianKeys.of(keys, count);
+    _keys = QuantileKeys.of(keys, count, fraction);
   }
 
   @override
   void addChunk(FrameSegment chunk, Expr<Object?> source, Bitset? deleted) {
     final (keys, count) =
-        medianKeys(source.series(chunk), deleted, Int64List(0), 0);
+        orderKeys(source.series(chunk), deleted, Int64List(0), 0);
     for (var i = 0; i < count; i++) {
       _keys.add(keys[i]);
     }
@@ -754,36 +756,36 @@ final class MedianTracker extends Tracker {
   @override
   void remove(Object value, FrameSegment chunk, DataFrame frame,
           Expr<Object?> source) =>
-      _keys.remove(medianKey(value, whole));
+      _keys.remove(orderKey(value, whole));
 
   @override
   void replace(Object? old, Object? value, FrameSegment chunk, DataFrame frame,
       Expr<Object?> source) {
-    if (old != null) _keys.remove(medianKey(old, whole));
-    if (value != null) _keys.add(medianKey(value, whole));
+    if (old != null) _keys.remove(orderKey(old, whole));
+    if (value != null) _keys.add(orderKey(value, whole));
   }
 
   @override
   Object? result(Aggregation<Object?, Object?> monoid, DataFrame frame,
           Expr<Object?> source) =>
-      _keys.median(whole: whole);
+      _keys.value(whole: whole);
 
   @override
-  Tracker copy() => MedianTracker(whole: whole)
+  Tracker copy() => QuantileTracker(fraction, whole: whole)
     .._keys = _keys.copy()
     ..warm = warm;
 
   @override
-  Tracker fresh() => MedianTracker(whole: whole);
+  Tracker fresh() => QuantileTracker(fraction, whole: whole);
 
   @override
   Tracker merge(Tracker other) {
     final left = _keys.liveKeys();
-    final right = (other as MedianTracker)._keys.liveKeys();
+    final right = (other as QuantileTracker)._keys.liveKeys();
     final both = Int64List(left.length + right.length)
       ..setRange(0, left.length, left)
       ..setRange(left.length, left.length + right.length, right);
-    return MedianTracker(whole: whole)
-      .._keys = MedianKeys.of(both, both.length);
+    return QuantileTracker(fraction, whole: whole)
+      .._keys = QuantileKeys.of(both, both.length, fraction);
   }
 }

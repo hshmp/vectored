@@ -1,12 +1,12 @@
 import 'dart:typed_data';
 import 'bitset.dart';
-import 'running_median.dart';
+import 'running_quantile.dart';
 import 'series.dart';
 import 'accurate_sum.dart';
 import 'group_by.dart';
 import 'derived.dart';
 import 'expr.dart';
-import 'median.dart';
+import 'quantile.dart';
 import 'monoid.dart';
 import 'data_frame.dart';
 
@@ -220,8 +220,8 @@ sealed class LiveAgg {
       final Derived<Object?, Object?> derived => _LiveDerived(derived, [
           for (final part in derived.parts) _livePart(part, source),
         ]),
-      MedianAggregation() =>
-        LiveMedian(source, whole: isWhole(source.resultKind)),
+      QuantileAggregation(:final fraction) =>
+        LiveQuantile(source, fraction, whole: isWhole(source.resultKind)),
       final other => throw ArgumentError.value(
           other, 'aggregation', 'Build aggregations from Monoid or Derived'),
     };
@@ -625,17 +625,18 @@ final class _LiveChunkMonoid implements LiveAgg {
   }
 }
 
-/// Medians per group of a [LiveGroupBy]: two heaps per group.
-final class LiveMedian implements LiveAgg {
+/// Quantiles per group of a [LiveGroupBy]: two heaps per group.
+final class LiveQuantile implements LiveAgg {
   final Expr<Object?> source;
   final bool whole;
-  final List<MedianKeys> _groups = [];
+  final double fraction;
+  final List<QuantileKeys> _groups = [];
 
-  LiveMedian(this.source, {required this.whole});
+  LiveQuantile(this.source, this.fraction, {required this.whole});
 
   void _grow(int groupCount) {
     while (_groups.length < groupCount) {
-      _groups.add(MedianKeys());
+      _groups.add(QuantileKeys(fraction));
     }
   }
 
@@ -648,14 +649,14 @@ final class LiveMedian implements LiveAgg {
       final id = ids[row];
       if (id < 0) continue;
       final value = series.valueAt(row);
-      if (value != null) _groups[id].add(medianKey(value, whole));
+      if (value != null) _groups[id].add(orderKey(value, whole));
     }
   }
 
   @override
   void remove(FrameSegment chunk, int row, int group, Int32List ids) {
     final value = source.valueAt(chunk, row);
-    if (value != null) _groups[group].remove(medianKey(value, whole));
+    if (value != null) _groups[group].remove(orderKey(value, whole));
   }
 
   @override
@@ -663,14 +664,14 @@ final class LiveMedian implements LiveAgg {
       FrameSegment chunk, int row, int group, Int32List ids, int groupCount) {
     _grow(groupCount);
     final value = source.valueAt(chunk, row);
-    if (value != null) _groups[group].add(medianKey(value, whole));
+    if (value != null) _groups[group].add(orderKey(value, whole));
   }
 
   @override
   List<Object?> results(int groupCount, LiveGroupBy owner) {
     _grow(groupCount);
     return [
-      for (var g = 0; g < groupCount; g++) _groups[g].median(whole: whole),
+      for (var g = 0; g < groupCount; g++) _groups[g].value(whole: whole),
     ];
   }
 }

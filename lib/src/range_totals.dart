@@ -4,7 +4,7 @@ import 'series.dart';
 import 'accurate_sum.dart';
 import 'derived.dart';
 import 'expr.dart';
-import 'median.dart';
+import 'quantile.dart';
 import 'monoid.dart';
 import 'tracker.dart';
 import 'data_frame.dart';
@@ -58,13 +58,13 @@ final class RangeTotals<T> {
           for (final monoid in derived.parts) {
             monoids.add((source, monoid));
           }
-        case MedianAggregation():
-          // halves of a range share no partial result a median could use
+        case QuantileAggregation():
+          // halves of a range share no partial result a quantile could use
           throw ArgumentError.value(
               agg,
               'agg',
-              'Medians cannot be kept over ranges; use DataFrame.median on '
-                  'a filter');
+              'Quantiles cannot be kept over ranges; use DataFrame.quantile '
+                  'on a filter');
         case final other:
           throw ArgumentError.value(other, 'aggregation',
               'Build aggregations from Monoid or Derived');

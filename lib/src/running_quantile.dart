@@ -1,28 +1,38 @@
 import 'dart:typed_data';
 
-/// The median of values that come and go, kept current with two heaps.
+/// A quantile of values that come and go, kept current with two heaps.
 ///
-/// Adding or removing a value takes about `log n` steps, and the median is
-/// read in constant time. With an even count the median is the mean of the
-/// two middle values. A sliding window removes its oldest value each step:
+/// [fraction] picks the quantile: 0.5 is the median, 0.9 the value nine
+/// tenths of the way up. Between two values the result is interpolated in
+/// a straight line, so an even count's median is the mean of the two
+/// middle values. Adding or removing a value takes about `log n` steps,
+/// and reading costs nothing. A sliding window removes its oldest value
+/// each step:
 ///
 /// ```dart
-/// final latency = RunningMedian();
-/// for (final ms in [120, 340, 95, 80]) {
-///   latency.add(ms);
+/// final slow = RunningQuantile(0.9);
+/// for (final ms in [120, 340, 95, 80, 101]) {
+///   slow.add(ms);
 /// }
-/// latency.median; // 107.5
-/// latency.remove(340);
-/// latency.median; // 95.0
+/// slow.value; // 252.0
+/// slow.remove(340);
+/// slow.value; // 114.3
 /// ```
 ///
 /// Values are compared as doubles: whole numbers past 2^53 round, and NaN
 /// sorts after every other value, as when a table is sorted.
-final class RunningMedian {
-  final _keys = MedianKeys();
+final class RunningQuantile {
+  final QuantileKeys _keys;
 
   // how many copies of each value are in, so a bad remove is caught
   final Map<int, int> _counts = {};
+
+  /// Keeps the quantile at [fraction], from 0 (the smallest value) to 1
+  /// (the largest).
+  RunningQuantile(double fraction) : _keys = QuantileKeys(fraction);
+
+  /// The quantile kept, from 0 to 1.
+  double get fraction => _keys.fraction;
 
   /// How many values are in.
   int get length => _keys.length;
@@ -51,19 +61,54 @@ final class RunningMedian {
     return true;
   }
 
-  /// The median, or `null` when there are no values.
-  double? get median => _keys.median(whole: false);
+  /// The quantile, or `null` when there are no values.
+  double? get value => _keys.value(whole: false);
 }
 
-/// The median of whole-number keys, which order as the values they stand
-/// for: a lower half in a max-heap and an upper half in a min-heap, the
-/// lower holding the extra key when the count is odd.
+/// The median of values that come and go: a [RunningQuantile] at 0.5.
+///
+/// With an even count the median is the mean of the two middle values:
+///
+/// ```dart
+/// final latency = RunningMedian();
+/// for (final ms in [120, 340, 95, 80]) {
+///   latency.add(ms);
+/// }
+/// latency.median; // 107.5
+/// latency.remove(340);
+/// latency.median; // 95.0
+/// ```
+final class RunningMedian {
+  final _quantile = RunningQuantile(0.5);
+
+  /// How many values are in.
+  int get length => _quantile.length;
+
+  bool get isEmpty => _quantile.isEmpty;
+
+  /// Adds [value].
+  void add(num value) => _quantile.add(value);
+
+  /// Removes one copy of [value]; returns `false`, changing nothing, when
+  /// it is not in.
+  bool remove(num value) => _quantile.remove(value);
+
+  /// The median, or `null` when there are no values.
+  double? get median => _quantile.value;
+}
+
+/// A quantile of whole-number keys, which order as the values they stand
+/// for: the keys up to the quantile in a max-heap and the rest in a
+/// min-heap, so the two keys it lies between are the two tops.
 ///
 /// Removing is lazy: a removed key is only counted, and leaves its heap
 /// when it reaches the top. The heaps are rebuilt once removed keys
 /// outnumber live ones, so memory stays in proportion to [length]. A key
 /// must be in before it is removed.
-final class MedianKeys {
+final class QuantileKeys {
+  /// The quantile kept, from 0 to 1.
+  final double fraction;
+
   // the lower half stores ~key, which orders backwards without overflow
   final _MinHeap _low = _MinHeap();
   final _MinHeap _high = _MinHeap();
@@ -72,11 +117,14 @@ final class MedianKeys {
   final Map<int, int> _removed = {};
   int _removedCount = 0;
 
-  MedianKeys();
+  QuantileKeys(this.fraction) {
+    checkFraction(fraction);
+  }
 
   /// Keys from [keys], the first [length] of them, in any order; [keys]
   /// is sorted in place.
-  MedianKeys.of(Int64List keys, int length) {
+  QuantileKeys.of(Int64List keys, int length, this.fraction) {
+    checkFraction(fraction);
     _fill(keys, length);
   }
 
@@ -110,19 +158,19 @@ final class MedianKeys {
     if (_removedCount > length + 64) _rebuild();
   }
 
-  /// The middle key, or the two middle keys: equal when the count is odd.
-  (int, int)? get middle {
-    if (length == 0) return null;
-    final low = ~_low.top;
-    return (low, _lowLive > _highLive ? low : _high.top);
-  }
+  // how many keys belong in the lower heap
+  int _lowTarget(int n) => n == 0 ? 0 : quantilePosition(n, fraction).$1 + 1;
 
-  /// The median of the values the keys stand for: whole numbers when
+  /// The quantile of the values the keys stand for: whole numbers when
   /// [whole], else doubles as [keyOfDouble] made them.
-  double? median({required bool whole}) {
-    final middle = this.middle;
-    if (middle == null) return null;
-    return middleValue(middle.$1, middle.$2, whole: whole);
+  double? value({required bool whole}) {
+    final n = length;
+    if (n == 0) return null;
+    final (below, share) = quantilePosition(n, fraction);
+    final low = ~_low.top;
+    // the lower heap holds keys 0 to [below]; the next is the upper top
+    final high = share == 0 || _highLive == 0 ? low : _high.top;
+    return between(low, high, share, whole: whole);
   }
 
   /// Every live key, in no particular order.
@@ -153,9 +201,9 @@ final class MedianKeys {
   }
 
   /// A copy that changes independently.
-  MedianKeys copy() {
+  QuantileKeys copy() {
     final keys = liveKeys();
-    return MedianKeys.of(keys, keys.length);
+    return QuantileKeys.of(keys, keys.length, fraction);
   }
 
   // after any change, both tops are live keys
@@ -174,14 +222,22 @@ final class MedianKeys {
     }
   }
 
-  // one move fixes the imbalance a single add or remove makes
+  // moves keys across until the lower heap holds its share; one move
+  // after a single add or remove
   void _balance() {
-    if (_lowLive > _highLive + 1) {
+    final target = _lowTarget(length);
+    while (_lowLive != target) {
+      _moveOne(target);
+    }
+  }
+
+  void _moveOne(int target) {
+    if (_lowLive > target) {
       _high.push(~_low.pop());
       _lowLive--;
       _highLive++;
       _prune(_low, flipped: true);
-    } else if (_lowLive < _highLive) {
+    } else {
       _low.push(~_high.pop());
       _highLive--;
       _lowLive++;
@@ -201,7 +257,7 @@ final class MedianKeys {
   void _fill(Int64List keys, int length) {
     final sorted = Int64List.sublistView(keys, 0, length);
     sortKeys(sorted);
-    final lowCount = (length + 1) >> 1;
+    final lowCount = _lowTarget(length);
     _low.reset(lowCount);
     for (var i = 0; i < lowCount; i++) {
       _low.keys[i] = ~sorted[lowCount - 1 - i];
@@ -215,32 +271,51 @@ final class MedianKeys {
   }
 }
 
-/// The median of `keys[start, end)`, found without sorting them all;
-/// reorders that range. `null` when it is empty.
-double? medianOfKeys(Int64List keys, int start, int end,
+/// The quantile at [fraction] of `keys[start, end)`, found without
+/// sorting them all; reorders that range. `null` when it is empty.
+double? quantileOfKeys(Int64List keys, int start, int end, double fraction,
     {required bool whole}) {
   final count = end - start;
   if (count == 0) return null;
-  final upper = start + (count >> 1);
-  _select(keys, start, end, upper);
-  if (count.isOdd) {
-    return middleValue(keys[upper], keys[upper], whole: whole);
+  final (below, share) = quantilePosition(count, fraction);
+  final at = start + below;
+  _select(keys, start, end, at);
+  if (share == 0) return between(keys[at], keys[at], 0, whole: whole);
+  // everything after [at] is at least it: the next key is their least
+  var next = keys[at + 1];
+  for (var i = at + 2; i < end; i++) {
+    if (keys[i] < next) next = keys[i];
   }
-  // everything before [upper] is at most it: the lower middle is their top
-  var lower = keys[start];
-  for (var i = start + 1; i < upper; i++) {
-    if (keys[i] > lower) lower = keys[i];
-  }
-  return middleValue(lower, keys[upper], whole: whole);
+  return between(keys[at], next, share, whole: whole);
 }
 
-/// The mean of the values two middle keys stand for.
-double middleValue(int low, int high, {required bool whole}) {
+/// Where the quantile at [fraction] of [count] sorted values lies: the
+/// position of the value at or below it, and how far it is towards the
+/// next one, from 0 up to but not including 1.
+(int, double) quantilePosition(int count, double fraction) {
+  final exact = (count - 1) * fraction;
+  final below = exact.floor().clamp(0, count - 1);
+  final share = exact - below;
+  return (below, share <= 0 || below == count - 1 ? 0.0 : share);
+}
+
+/// Throws unless [fraction] is a quantile, from 0 to 1.
+void checkFraction(double fraction) {
+  if (!(fraction >= 0 && fraction <= 1)) {
+    throw ArgumentError.value(fraction, 'fraction', 'Must be from 0 to 1');
+  }
+}
+
+/// The value [share] of the way from what [low] stands for to what
+/// [high] stands for.
+double between(int low, int high, double share, {required bool whole}) {
   final a = whole ? low.toDouble() : doubleOfKey(low);
-  if (low == high) return a;
+  if (low == high || share == 0) return a;
   final b = whole ? high.toDouble() : doubleOfKey(high);
-  // halves first, so huge values do not overflow
-  return a / 2 + b / 2;
+  // halves first for the median, weights otherwise, so huge values do
+  // not overflow
+  if (share == 0.5) return a / 2 + b / 2;
+  return a * (1 - share) + b * share;
 }
 
 /// Puts the key that belongs at [k] of `keys[start, end)` there, smaller

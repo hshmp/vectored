@@ -1,32 +1,44 @@
 import 'dart:typed_data';
 import 'bitset.dart';
-import 'running_median.dart';
+import 'running_quantile.dart';
 import 'series.dart';
 import 'group_by.dart';
 import 'expr.dart';
 import 'monoid.dart';
 import 'data_frame.dart';
 
-// The median: not a monoid, as no partial result of a chunk can be joined
-// with another's. A one-off median collects the values and selects the
-// middle; a tracked one keeps them in two heaps that follow every edit.
+// Quantiles: not monoids, as no partial result of a chunk can be joined
+// with another's. A one-off quantile collects the values and selects the
+// one it needs; a tracked one keeps them in two heaps that follow every
+// edit.
 
-/// The middle value of numbers, the mean of the two middle ones when their
-/// count is even; see [NumberAggregations.median].
-final class MedianAggregation implements Aggregation<num, double?> {
-  const MedianAggregation();
+/// The value [fraction] of the way up the sorted numbers, interpolated
+/// between the two it lies between; see [NumberAggregations.quantile].
+/// Equal when their fractions are, so a median and a quantile at 0.5
+/// share one tracker.
+final class QuantileAggregation implements Aggregation<num, double?> {
+  final double fraction;
+
+  const QuantileAggregation(this.fraction);
 
   @override
-  String toString() => 'median';
+  bool operator ==(Object other) =>
+      other is QuantileAggregation && other.fraction == fraction;
+
+  @override
+  int get hashCode => Object.hash(QuantileAggregation, fraction);
+
+  @override
+  String toString() => fraction == 0.5 ? 'median' : 'quantile($fraction)';
 }
 
-const medianAggregation = MedianAggregation();
+const medianAggregation = QuantileAggregation(0.5);
 
 /// The order key of every live, present value of [series] in rows
 /// `[0, series.length)`, appended to [into] from [at]; returns the new
 /// end, growing [into] through [grow] as needed. Whole numbers are their
 /// own keys; decimals use [keyOfDouble].
-(Int64List, int) medianKeys(
+(Int64List, int) orderKeys(
     Series<Object?> series, Bitset? deleted, Int64List into, int at) {
   if (into.length < at + series.length) {
     var size = into.isEmpty ? 64 : into.length;
@@ -65,22 +77,24 @@ const medianAggregation = MedianAggregation();
       }
     default:
       throw ArgumentError.value(
-          series.name, 'source', 'A median needs numbers');
+          series.name, 'source', 'A quantile needs numbers');
   }
   return (into, at);
 }
 
 /// The key of one present value, whole or decimal.
-int medianKey(Object value, bool whole) =>
+int orderKey(Object value, bool whole) =>
     whole ? value as int : keyOfDouble((value as num).toDouble());
 
-/// The median of [source] over [frame]'s live rows, by selection.
-double? scanMedian(DataFrame frame, Expr<Object?> source) {
+/// The quantile at [fraction] of [source] over [frame]'s live rows, by
+/// selection.
+double? scanQuantile(DataFrame frame, Expr<Object?> source, double fraction) {
   var keys = Int64List(0);
   var count = 0;
   for (final chunk in frame.chunks) {
     (keys, count) =
-        medianKeys(source.series(chunk), frame.deleted[chunk.id], keys, count);
+        orderKeys(source.series(chunk), frame.deleted[chunk.id], keys, count);
   }
-  return medianOfKeys(keys, 0, count, whole: isWhole(source.resultKind));
+  return quantileOfKeys(keys, 0, count, fraction,
+      whole: isWhole(source.resultKind));
 }

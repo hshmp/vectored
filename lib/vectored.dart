@@ -77,7 +77,7 @@ export 'src/vectored_file.dart'
         VectoredWriter;
 export 'src/write_arrow.dart' show ArrowFiles;
 export 'src/simd_ops.dart';
-export 'src/running_median.dart' show RunningMedian;
+export 'src/running_quantile.dart' show RunningMedian, RunningQuantile;
 export 'src/sliding_window.dart';
 export 'src/console_table.dart';
 

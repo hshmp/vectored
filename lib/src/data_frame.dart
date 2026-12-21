@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:typed_data';
 
 import 'bitset.dart';
+import 'running_quantile.dart';
 import 'double_tensor.dart';
 import 'float_tensor.dart';
 import 'int_tensor.dart';
@@ -18,7 +19,7 @@ import 'derived.dart';
 import 'edit.dart';
 import 'expr.dart';
 import 'live_group_by.dart';
-import 'median.dart';
+import 'quantile.dart';
 import 'monoid.dart';
 import 'parallel_join.dart';
 import 'parallel_work.dart';
@@ -753,7 +754,7 @@ class DataFrame {
       final Derived<Object?, Object?> derived => derived.compute([
           for (final monoid in derived.parts) _foldMonoid(source, monoid),
         ]),
-      MedianAggregation() => _foldMedian(source),
+      final QuantileAggregation quantile => _foldQuantile(source, quantile),
       final other => throw ArgumentError.value(
           other, 'aggregation', 'Build aggregations from Monoid or Derived'),
     };
@@ -778,20 +779,19 @@ class DataFrame {
     return monoid.result(state);
   }
 
-  /// The median of [source]: the tracker's when one is current, else by
+  /// A quantile of [source]: the tracker's when one is current, else by
   /// selection over the live rows.
-  double? _foldMedian(Expr<Object?> source) {
-    final tracker =
-        _aggregateCaching ? (_tracking[source]?[medianAggregation]) : null;
+  double? _foldQuantile(Expr<Object?> source, QuantileAggregation quantile) {
+    final tracker = _aggregateCaching ? (_tracking[source]?[quantile]) : null;
     if (tracker != null) {
       if (!tracker.warm) tracker.warmUp(this, source);
-      return tracker.result(medianAggregation, this, source) as double?;
+      return tracker.result(quantile, this, source) as double?;
     }
-    return scanMedian(this, source);
+    return scanQuantile(this, source, quantile.fraction);
   }
 
   /// The (source, aggregation) pairs [target] is kept current by: monoids,
-  /// and medians.
+  /// and quantiles.
   List<(Expr<Object?>, Aggregation<Object?, Object?>)> _monoidsOf(
       Trackable target) {
     switch (target) {
@@ -823,7 +823,7 @@ class DataFrame {
       switch (aggregation) {
         Monoid<Object?, Object?, Object?>() => [aggregation],
         Derived<Object?, Object?>() => aggregation.parts,
-        MedianAggregation() => [aggregation],
+        QuantileAggregation() => [aggregation],
         _ => throw ArgumentError.value(aggregation, 'aggregation',
             'Build aggregations from Monoid or Derived'),
       };
@@ -1130,10 +1130,22 @@ class DataFrame {
   /// two middle values when there is an even number of them; `null` when
   /// empty. Instant when `source.median()` is tracked, otherwise found
   /// without sorting.
-  double? median(Expr<num?> source) {
+  double? median(Expr<num?> source) => quantile(source, 0.5);
+
+  /// Returns the value [fraction] of the way up the sorted values of
+  /// [source], from 0 (the smallest) to 1 (the largest), interpolated in
+  /// a straight line between the two values it lies between; `null` when
+  /// empty. Instant when `source.quantile(fraction)` is tracked, otherwise
+  /// found without sorting.
+  ///
+  /// ```dart
+  /// frame.quantile(latency, 0.95); // the 95th percentile
+  /// ```
+  double? quantile(Expr<num?> source, double fraction) {
+    checkFraction(fraction);
     source.validate(_schema);
     flushPending();
-    return _foldMedian(source);
+    return _foldQuantile(source, QuantileAggregation(fraction));
   }
 
   /// Returns the smallest live value of [source], or `null` when empty.

@@ -654,11 +654,13 @@ keep a short queue of candidates, and anything else uses two stacks.
 Pass `steady: true` when no single step may be slow, as with live
 telemetry, and every step takes a few combines at most.
 
-## Medians
+## Medians and quantiles
 
 The median is the middle value, and the average of the two middle values
-when the count is even. Ask for it once and Vectored finds it without
-sorting the column; track it and it stays correct on every edit:
+when the count is even. A quantile generalizes it: `0.75` is the value
+three quarters of the way up, between two values in a straight line. Ask
+once and Vectored finds it without sorting the column; track it and it
+stays correct on every edit:
 
 ```dart
 final delay = Column.doubles('delay');
@@ -669,20 +671,30 @@ queue.median(delay); // 5.5
 queue.track(delay.median()); // kept up to date from now on
 queue.add((row) => row.set(delay, 2.0));
 queue.median(delay); // 4.0
+queue.quantile(delay, 0.75); // 7.0
 
 final perTeam = staff.groupBy([team]).agg([salary.median()]);
 perTeam.rowAt(0); // {team: web, salary_median: 70.0}
+
+final quarters = staff.groupBy([team]).agg([salary.quantile(0.25, as: 'low')]);
+quarters.rowAt(0); // {team: web, low: 60.0}
 ```
 
-A tracked median keeps every value in two heaps, so it costs memory the
-size of the column; it is only kept for the medians you track. For a
-stream, `RunningMedian` adds and removes values one at a time:
+A tracked quantile keeps every value in two heaps, so it costs memory the
+size of the column; it is only kept for the quantiles you track. For a
+stream, `RunningMedian` and `RunningQuantile` add and remove values one at
+a time:
 
 ```dart
 final recent = RunningMedian();
+final slow = RunningQuantile(0.75);
 for (final ms in [120, 340, 95, 80]) {
   recent.add(ms);
+  slow.add(ms);
 }
+slow.value; // 175.0
 recent.remove(340);
+slow.remove(340);
 recent.median; // 95.0
+slow.value; // 107.5
 ```

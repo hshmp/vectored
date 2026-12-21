@@ -1,14 +1,14 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'bitset.dart';
-import 'running_median.dart';
+import 'running_quantile.dart';
 import 'series.dart';
 import 'accurate_sum.dart';
 import 'join.dart';
 import 'derived.dart';
 import 'expr.dart';
 import 'live_group_by.dart';
-import 'median.dart';
+import 'quantile.dart';
 import 'monoid.dart';
 import 'parallel_group.dart';
 import 'schema.dart';
@@ -172,7 +172,8 @@ final class AggPart {
                 for (final part in derived.parts) _partAccumulator(part, source)
               ],
             ),
-          MedianAggregation() => MedianAccumulator(whole: isWhole(kind)),
+          QuantileAggregation(:final fraction) =>
+            QuantileAccumulator(fraction, whole: isWhole(kind)),
           final other => throw ArgumentError.value(other, 'aggregation',
               'Build aggregations from Monoid or Derived'),
         },
@@ -1326,20 +1327,22 @@ final class _PickAccumulator extends Accumulator {
 
 /// Medians per group: each row's key is kept with its group, and at the
 /// end the keys are put in group order and each group's middle selected.
-final class MedianAccumulator extends Accumulator {
+final class QuantileAccumulator extends Accumulator {
   final bool whole;
   Int64List _keys = Int64List(0);
   Int32List _groups = Int32List(0);
   int _count = 0;
 
-  MedianAccumulator({required this.whole});
+  final double fraction;
+
+  QuantileAccumulator(this.fraction, {required this.whole});
 
   @override
   void add(Series<Object?>? values, Int32List ids, int groupCount, int chunk) {
     final series = values!;
     final start = _count;
     // keys of every row, then those of rows outside any group dropped
-    final (keys, end) = medianKeys(series, null, _keys, start);
+    final (keys, end) = orderKeys(series, null, _keys, start);
     _keys = keys;
     if (_groups.length < _keys.length) {
       _groups = Int32List(_keys.length)..setRange(0, _count, _groups);
@@ -1376,7 +1379,8 @@ final class MedianAccumulator extends Accumulator {
     }
     return [
       for (var g = 0; g < groupCount; g++)
-        medianOfKeys(sorted, starts[g], starts[g + 1], whole: whole),
+        quantileOfKeys(sorted, starts[g], starts[g + 1], fraction,
+            whole: whole),
     ];
   }
 }

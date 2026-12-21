@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'bitset.dart';
+import 'running_quantile.dart';
 import 'double_tensor.dart';
 import 'int_tensor.dart';
 import 'long_tensor.dart';
@@ -8,7 +9,7 @@ import 'series.dart';
 import 'condition.dart';
 import 'group_by.dart';
 import 'derived.dart';
-import 'median.dart';
+import 'quantile.dart';
 import 'monoid.dart';
 import 'schema.dart';
 import 'sort.dart';
@@ -792,6 +793,20 @@ extension NumberAggregations on Expr<num?> {
   Agg<double?> median({String? as}) => Agg.single(
       AggPart(this, medianAggregation, null),
       Column.doubles(as ?? '${name}_median').nullable);
+
+  /// The value [fraction] of the way up the sorted values, from 0 (the
+  /// smallest) to 1 (the largest), interpolated in a straight line between
+  /// the two values it lies between; `null` when there are none. A
+  /// quantile at 0.5 is the [median]. The result column is named like
+  /// `score_quantile_0.9` unless [as] says otherwise.
+  ///
+  /// Costs as [median] does, tracked or not; each tracked fraction keeps
+  /// its own two heaps.
+  Agg<double?> quantile(double fraction, {String? as}) {
+    checkFraction(fraction);
+    return Agg.single(AggPart(this, QuantileAggregation(fraction), null),
+        Column.doubles(as ?? '${name}_quantile_$fraction').nullable);
+  }
 }
 
 /// Aggregations for expressions of any type.

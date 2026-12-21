@@ -7,15 +7,34 @@ import 'package:vectored/vectored.dart';
 /// NaN sorting last.
 double? sortedMedian(List<double> values) {
   if (values.isEmpty) return null;
-  final sorted = [...values]..sort((a, b) {
-      if (a.isNaN) return b.isNaN ? 0 : 1;
-      if (b.isNaN) return -1;
-      return a.compareTo(b);
-    });
+  final sorted = sortedValues(values);
   final n = sorted.length;
   if (n.isOdd) return sorted[n ~/ 2];
   return sorted[n ~/ 2 - 1] / 2 + sorted[n ~/ 2] / 2;
 }
+
+List<double> sortedValues(List<double> values) => [...values]..sort((a, b) {
+    if (a.isNaN) return b.isNaN ? 0 : 1;
+    if (b.isNaN) return -1;
+    return a.compareTo(b);
+  });
+
+/// The quantile by sorting: [fraction] of the way along the sorted values,
+/// in a straight line between the two it lies between.
+double? sortedQuantile(List<double> values, double fraction) {
+  if (values.isEmpty) return null;
+  final sorted = sortedValues(values);
+  final position = (sorted.length - 1) * fraction;
+  final below = position.floor();
+  final share = position - below;
+  if (share == 0 || below == sorted.length - 1) return sorted[below];
+  final a = sorted[below], b = sorted[below + 1];
+  if (a == b) return a;
+  if (share == 0.5) return a / 2 + b / 2;
+  return a * (1 - share) + b * share;
+}
+
+const fractions = [0.0, 0.1, 0.25, 1 / 3, 0.5, 0.9, 0.99, 1.0];
 
 Matcher sameAs(double? expected) => expected == null
     ? isNull
@@ -81,6 +100,53 @@ void main() {
     expect(median.median, isNull);
   });
 
+  test('quantiles match sorting through random adds and removes', () {
+    final random = Random(5);
+    for (final fraction in fractions) {
+      for (var trial = 0; trial < 6; trial++) {
+        final quantile = RunningQuantile(fraction);
+        final values = <double>[];
+        final spread = trial.isEven ? 4 : 500;
+        for (var step = 0; step < 500; step++) {
+          if (values.isNotEmpty && random.nextInt(5) < 2) {
+            final value = values.removeAt(random.nextInt(values.length));
+            expect(quantile.remove(value), isTrue);
+          } else {
+            final value = switch (random.nextInt(50)) {
+              0 => double.nan,
+              1 => double.negativeInfinity,
+              _ => (random.nextInt(spread) - spread ~/ 2) / 4,
+            };
+            values.add(value);
+            quantile.add(value);
+          }
+          expect(quantile.value, sameAs(sortedQuantile(values, fraction)),
+              reason: 'fraction $fraction, $values');
+        }
+      }
+    }
+  });
+
+  test('a sliding 90th percentile', () {
+    final random = Random(11);
+    final slow = RunningQuantile(0.9);
+    final window = <double>[];
+    for (var step = 0; step < 3000; step++) {
+      final value = random.nextInt(1000).toDouble();
+      window.add(value);
+      slow.add(value);
+      if (window.length > 50) slow.remove(window.removeAt(0));
+      expect(slow.value, sortedQuantile(window, 0.9));
+    }
+    expect(slow.fraction, 0.9);
+  });
+
+  test('fractions outside 0 to 1 are refused', () {
+    for (final bad in [-0.1, 1.5, double.nan]) {
+      expect(() => RunningQuantile(bad), throwsArgumentError);
+    }
+  });
+
   test('huge values average without overflowing', () {
     final median = RunningMedian()
       ..add(double.maxFinite)
@@ -121,6 +187,12 @@ void frameTests() {
           if (value != null) value.toDouble(),
       ]);
 
+  double? expectedAt(DataFrame frame, Expr<num?> source, double fraction) =>
+      sortedQuantile([
+        for (final value in frame.values(source))
+          if (value != null) value.toDouble(),
+      ], fraction);
+
   test('one-off medians match sorting, deleted rows and nulls skipped', () {
     final random = Random(1);
     final frame = DataFrame.of(data(random, 3000), chunkSize: 128);
@@ -130,6 +202,19 @@ void frameTests() {
       expect(frame.compute(source.median()), expected(frame, source));
     }
     // whole numbers past 2^53 compare exactly before the mean is taken
+    for (final fraction in fractions) {
+      for (final source in <Expr<num?>>[score, big, ratio, level]) {
+        final want = expectedAt(frame, source, fraction);
+        expect(frame.quantile(source, fraction), want,
+            reason: '$source at $fraction');
+        expect(frame.compute(source.quantile(fraction)), want);
+      }
+    }
+    expect(score.quantile(0.9).column.name, 'score_quantile_0.9');
+    for (final bad in [-1.0, 2.0, double.nan]) {
+      expect(() => frame.quantile(score, bad), throwsArgumentError);
+      expect(() => score.quantile(bad), throwsArgumentError);
+    }
     final huge = DataFrame.of([
       big.of([(1 << 62) + 1, (1 << 62) + 3, (1 << 62) + 2]),
     ]);
@@ -139,16 +224,26 @@ void frameTests() {
   test('a tracked median follows adds, deletes, edits and copies', () {
     final random = Random(2);
     final frame = DataFrame.of(data(random, 500), chunkSize: 64);
-    final tracked = [score.median(), ratio.median(), big.median()];
+    final tracked = [
+      score.median(),
+      ratio.median(),
+      big.median(),
+      score.quantile(0.9),
+      ratio.quantile(0.1),
+    ];
     for (final agg in tracked) {
       frame.track(agg);
       expect(frame.isTracked(agg), isTrue);
     }
+    // a median and a quantile at 0.5 are one tracked result
+    expect(frame.isTracked(score.quantile(0.5)), isTrue);
     void check(DataFrame frame) {
       for (final source in <Expr<num?>>[score, ratio, big]) {
         expect(frame.median(source), expected(frame, source),
             reason: '$source');
       }
+      expect(frame.quantile(score, 0.9), expectedAt(frame, score, 0.9));
+      expect(frame.quantile(ratio, 0.1), expectedAt(frame, ratio, 0.1));
     }
 
     check(frame);
@@ -182,16 +277,16 @@ void frameTests() {
     check(frame);
   });
 
-  test('medians per group, one-off and live', () {
+  test('medians and quantiles per group, one-off and live', () {
     final random = Random(3);
     final frame = DataFrame.of(data(random, 2000), chunkSize: 100);
     final scoreMedian = score.median();
-    final ratioMedian = ratio.median(as: 'middle');
+    final ratioMedian = ratio.quantile(0.25, as: 'quarter');
     Map<String, (double?, double?)> byTeam(DataFrame frame) => {
           for (final name in frame.values(team).toSet())
             name: (
               expected(frame.filter(team.eq(name)), score),
-              expected(frame.filter(team.eq(name)), ratio),
+              expectedAt(frame.filter(team.eq(name)), ratio, 0.25),
             ),
         };
     Map<String, (double?, double?)> read(DataFrame grouped) => {
@@ -221,10 +316,11 @@ void frameTests() {
     expect(now, byTeam(frame));
   });
 
-  test('ranges refuse a median', () {
+  test('ranges refuse quantiles', () {
     final frame = DataFrame.of([
       score.of([1, 2, 3])
     ]);
     expect(() => frame.ranges(score.median()), throwsArgumentError);
+    expect(() => frame.ranges(score.quantile(0.9)), throwsArgumentError);
   });
 }
