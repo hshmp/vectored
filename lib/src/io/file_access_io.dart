@@ -6,7 +6,7 @@ abstract interface class FileAccess {
   int get length;
   Uint8List read(int start, int count);
   void write(Uint8List bytes);
-  void truncate(int length);
+  void writeAt(int position, Uint8List bytes);
   void flush();
   void close();
 }
@@ -49,7 +49,10 @@ final class _FileAccess implements FileAccess {
   }
 
   @override
-  void truncate(int length) => _file.truncateSync(length);
+  void writeAt(int position, Uint8List bytes) {
+    _file.setPositionSync(position);
+    _file.writeFromSync(bytes);
+  }
 
   @override
   void flush() => _file.flushSync();

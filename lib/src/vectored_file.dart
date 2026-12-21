@@ -737,7 +737,8 @@ DataFrame readVctr(Uint8List bytes,
   final reader = _VctrReader(bytes, columns, tracked, verify: verify);
   final data = ByteData.sublistView(bytes);
   final origin = path == null ? null : VctrOrigin(path, schema: frame.schema);
-  for (final (block, k, deletes) in _manifestOf(data, headerLength)) {
+  for (final (block, k, deletes)
+      in _manifestOf(data, headerLength, reader.intact)) {
     final added = reader.addBlock(frame, block,
         only: k, deleted: deletes == 0 ? null : reader.deletesAt(deletes));
     if (origin != null) {
@@ -759,8 +760,11 @@ DataFrame readVctr(Uint8List bytes,
 /// The chunks of the .vctr file in [data], whose header ends at
 /// [headerLength]: the manifest in its footer, or, while a file is being
 /// written and has none, the manifest of the last footer passed and the
-/// blocks written after it.
-List<ChunkEntry> _manifestOf(ByteData data, int headerLength) {
+/// blocks written after it. The last of those blocks counts only when it
+/// matches its checksum, by [intact]: a crash can leave a block whose
+/// length was written but not all of what it covers.
+List<ChunkEntry> _manifestOf(
+    ByteData data, int headerLength, bool Function(int at, int length) intact) {
   final end = data.lengthInBytes;
   if (end >= headerLength + 24 &&
       data.getUint32(end - 8, Endian.little) == _endMagic) {
@@ -780,6 +784,15 @@ List<ChunkEntry> _manifestOf(ByteData data, int headerLength) {
     } else if (magic == _blockMagic && at + 40 <= end) {
       final length = data.getUint64(at + 8, Endian.little);
       if (at + length > end) break;
+      final next = at + length + 4 > end
+          ? 0
+          : data.getUint32(at + length, Endian.little);
+      if (next != _blockMagic &&
+          next != _footerMagic &&
+          next != _deletesMagic &&
+          !intact(at, length)) {
+        break;
+      }
       if (data.getUint32(at + 36, Endian.little) & _savedBlock == 0) {
         final chunks = data.getUint32(at + 24, Endian.little);
         for (var k = 0; k < chunks; k++) {
@@ -1219,12 +1232,31 @@ final class VectoredWriter {
     }
     final (columns, tracked, chunkSize, _) = header;
     final file = openFile(path, write: true);
-    // only what a crash left half written is cut off; footers stay, so a
-    // file mapped elsewhere can still be appended to
-    if (torn) file.truncate(end);
+    if (torn) end = _passOver(file, end);
     final writer = VctrWriter(Schema.internal(columns), tracked, chunkSize,
         emit: file.write, length: end, manifest: manifest);
     return VectoredWriter._(file, writer);
+  }
+
+  /// Marks the bytes a crash left half written, from [end] on, as a
+  /// record readers pass over, and returns where writing carries on.
+  ///
+  /// Nothing is cut off: a file mapped into memory cannot shrink on some
+  /// systems, and shrinking one mapped elsewhere can break its readers.
+  /// The record is a deletes record no manifest names, padded to a whole
+  /// record; the padding is flushed before the record's header, so a
+  /// crash between them leaves bytes the next append passes over again.
+  static int _passOver(FileAccess file, int end) {
+    final length = file.length;
+    final after = _aligned(length > end + 16 ? length : end + 16);
+    if (after > length) file.write(Uint8List(after - length));
+    file.flush();
+    final header = ByteData(16)
+      ..setUint32(0, _deletesMagic, Endian.little)
+      ..setUint64(8, after - end, Endian.little);
+    file.writeAt(end, header.buffer.asUint8List());
+    file.flush();
+    return after;
   }
 
   /// The columns this file holds.
