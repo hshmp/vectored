@@ -77,6 +77,12 @@ class DataFrame {
   // the cores this table may use; see [DataFrame.of]
   WorkerPool? _workers;
 
+  // which rows to keep as new ones arrive; see [keepLast] and [keepWithin]
+  _Window? _window;
+
+  // the latest time a [keepWithin] window has seen, in microseconds
+  int? _newestMicros;
+
   static int _nextSegmentId = 0;
 
   DataFrame._internal(
@@ -353,7 +359,11 @@ class DataFrame {
   Schema get schema => _schema;
 
   /// The number of rows that have not been deleted.
-  int get length => physicalLength - _deletedCounter;
+  int get length {
+    // a window applies once added rows are flushed into a chunk
+    if (_window != null) flushPending();
+    return physicalLength - _deletedCounter;
+  }
 
   /// The number of stored rows, including rows marked for deletion.
   int get physicalLength => _storedRows + _pendingLength;
@@ -497,6 +507,159 @@ class DataFrame {
         prefix[i]--;
       }
       _livePrefix = prefix;
+    }
+  }
+
+  /// Keeps only the newest [rows] rows from now on: each time rows are
+  /// added, the oldest leave, as with [deleteRow], so totals, quantiles,
+  /// sorted indexes and live groups always describe the latest [rows].
+  /// Memory stays in proportion to [rows], as chunks whose rows have all
+  /// left are let go.
+  ///
+  /// ```dart
+  /// readings.keepLast(10000); // a live view of the latest ten thousand
+  /// ```
+  ///
+  /// Replaces any earlier window; [keepAll] removes it. Rows added one at
+  /// a time join the window when the table next counts them: on any read.
+  void keepLast(int rows) {
+    RangeError.checkNotNegative(rows, 'rows');
+    _window = _LastRows(rows);
+    flushPending();
+    _enforceWindow(null);
+  }
+
+  /// Keeps only rows whose [by] time lies within [span] of the latest
+  /// time seen: each time rows are added, those that have fallen out
+  /// leave, as with [deleteRow], so everything kept current describes the
+  /// last [span] alone.
+  ///
+  /// ```dart
+  /// telemetry.keepWithin(const Duration(minutes: 5), by: time);
+  /// ```
+  ///
+  /// Rows are expected to arrive in roughly time order. A row arriving
+  /// already older than the window never joins it; one arriving a little
+  /// late leaves once the rows before it have left. Replaces any earlier
+  /// window; [keepAll] removes it.
+  void keepWithin(Duration span, {required Column<DateTime> by}) {
+    if (span.isNegative) {
+      throw ArgumentError.value(span, 'span', 'Must not be negative');
+    }
+    _schema.indexOf(by);
+    if (by.kind != ColumnKind.dateTimes) {
+      throw ArgumentError.value(by, 'by', 'Must be a date-time column');
+    }
+    _window = _Within(span, by);
+    _newestMicros = null;
+    flushPending();
+    for (final chunk in _chunks) {
+      _noteNewest(chunk, by);
+    }
+    _enforceWindow(null);
+  }
+
+  /// Stops dropping rows for [keepLast] or [keepWithin]; rows already
+  /// gone stay gone.
+  void keepAll() {
+    _window = null;
+    _newestMicros = null;
+  }
+
+  /// Applies the window after rows arrive, [fresh] being the chunk just
+  /// added, if any: the oldest rows leave, then chunks with no rows left
+  /// are let go.
+  void _enforceWindow(FrameSegment? fresh) {
+    switch (_window) {
+      case null:
+        return;
+      case _LastRows(:final rows):
+        var excess = physicalLength - _deletedCounter - rows;
+        for (var c = 0; excess > 0 && c < _chunks.length; c++) {
+          final chunk = _chunks[c];
+          for (var row = 0; excess > 0 && row < chunk.length; row++) {
+            if (_deleted[chunk.id]?[row] ?? false) continue;
+            _deleteStored(chunk, row);
+            excess--;
+          }
+        }
+      case _Within(:final span, :final by):
+        if (fresh != null) _noteNewest(fresh, by);
+        final newest = _newestMicros;
+        if (newest == null) break;
+        final cutoff = newest - span.inMicroseconds;
+        // from the oldest, until a row still in the window
+        front:
+        for (final chunk in _chunks) {
+          final times = by.series(chunk) as LongSeries;
+          final data = times.tensor.buffer;
+          final offset = times.tensor.offset;
+          for (var row = 0; row < chunk.length; row++) {
+            if (_deleted[chunk.id]?[row] ?? false) continue;
+            if (data[offset + row] >= cutoff) break front;
+            _deleteStored(chunk, row);
+          }
+        }
+        // rows that arrived already too old
+        if (fresh != null && _chunks.contains(fresh)) {
+          final times = by.series(fresh) as LongSeries;
+          final data = times.tensor.buffer;
+          final offset = times.tensor.offset;
+          for (var row = 0; row < fresh.length; row++) {
+            if (_deleted[fresh.id]?[row] ?? false) continue;
+            if (data[offset + row] < cutoff) _deleteStored(fresh, row);
+          }
+        }
+    }
+    _dropDeadFront();
+  }
+
+  /// Raises the latest time seen to the latest in [chunk]'s [by] column.
+  void _noteNewest(FrameSegment chunk, Column<DateTime> by) {
+    final times = by.series(chunk) as LongSeries;
+    final data = times.tensor.buffer;
+    final offset = times.tensor.offset;
+    var newest = _newestMicros;
+    for (var row = 0; row < chunk.length; row++) {
+      final time = data[offset + row];
+      if (newest == null || time > newest) newest = time;
+    }
+    _newestMicros = newest;
+  }
+
+  /// Lets go of the leading chunks whose rows have all been deleted, so a
+  /// window's memory stays in proportion to the rows it keeps.
+  void _dropDeadFront() {
+    var dead = 0;
+    while (dead < _chunks.length) {
+      final chunk = _chunks[dead];
+      final deleted = _deleted[chunk.id];
+      if (deleted == null || deleted.count != chunk.length) break;
+      dead++;
+    }
+    if (dead == 0) return;
+    final gone = _chunks.sublist(0, dead);
+    _chunks.removeRange(0, dead);
+    for (final chunk in gone) {
+      _storedRows -= chunk.length;
+      _deletedCounter -= chunk.length;
+      _deleted.remove(chunk.id);
+      _vctrOrigin?.chunks.remove(chunk.id);
+    }
+    _livePrefix = null;
+    _segmentsById = null;
+    _positionsById = null;
+    for (final index in _indexes) {
+      index.onChunksDropped();
+    }
+    for (final live in _liveGroups) {
+      live.onChunksDropped(gone);
+    }
+    for (final ranges in _rangeTotals) {
+      ranges.onChunksDropped();
+    }
+    for (final tracking in _tracking.values) {
+      tracking.chunksDropped(gone);
     }
   }
 
@@ -1783,7 +1946,12 @@ extension DataFrameInternals on DataFrame {
       tracking.addChunk(chunk, source, null);
     }
     _pendingLength = 0;
+    _enforceWindow(chunk);
   }
+
+  /// Applies any window after [chunk] arrived and everything kept current
+  /// has taken it in.
+  void afterChunkArrived(FrameSegment chunk) => _enforceWindow(chunk);
 
   void addChunk(Map<String, Series<Object?>> series) {
     final segment = FrameSegment(SeriesChunk(series), newSegmentId());
@@ -1860,3 +2028,17 @@ DataFrame buildFrame(
 DataFrameView buildView(
         DataFrame frame, Schema schema, List<RowPointer> rows) =>
     DataFrameView._internal(frame, schema, rows);
+
+/// Which rows a table keeps as new ones arrive.
+sealed class _Window {}
+
+final class _LastRows extends _Window {
+  final int rows;
+  _LastRows(this.rows);
+}
+
+final class _Within extends _Window {
+  final Duration span;
+  final Column<DateTime> by;
+  _Within(this.span, this.by);
+}

@@ -103,6 +103,16 @@ final class LiveGroupBy {
     return output;
   }
 
+  /// Forgets the group ids of chunks the frame let go of, whose rows had
+  /// all been deleted.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
+  void onChunksDropped(List<FrameSegment> chunks) {
+    for (final chunk in chunks) {
+      _ids.remove(chunk.id);
+    }
+  }
+
   /// Stops keeping this result current; reading it afterwards throws.
   void close() {
     _closed = true;

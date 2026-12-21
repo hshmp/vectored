@@ -654,6 +654,38 @@ keep a short queue of candidates, and anything else uses two stacks.
 Pass `steady: true` when no single step may be slow, as with live
 telemetry, and every step takes a few combines at most.
 
+## Windows on tables
+
+Give a table a window and it keeps only the latest rows as new ones
+arrive. Totals, quantiles, sorted indexes and live groups always describe
+the window, and memory stays in proportion to it however long the stream
+runs:
+
+```dart
+final stamp = Column.dateTimes('stamp');
+final load = Column.doubles('load');
+final feed = DataFrame([stamp, load]);
+feed.keepWithin(const Duration(minutes: 1), by: stamp);
+
+final t0 = DateTime.utc(2026, 1, 1);
+for (final (seconds, value) in [(0, 0.2), (30, 0.9), (70, 0.4)]) {
+  feed.add((row) => row
+    ..set(stamp, t0.add(Duration(seconds: seconds)))
+    ..set(load, value));
+}
+feed.length;    // 2
+feed.max(load); // 0.9
+
+final latest = DataFrame([load])..keepLast(3);
+for (final value in [1.0, 2.0, 3.0, 4.0]) {
+  latest.add((row) => row.set(load, value));
+}
+latest.sum(load); // 9.0
+```
+
+`keepAll` removes the window. Rows leave as with `deleteRow`, so every
+kept result follows, and chunks whose rows have all left are let go.
+
 ## Medians and quantiles
 
 The median is the middle value, and the average of the two middle values

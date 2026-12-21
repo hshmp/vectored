@@ -979,6 +979,7 @@ extension _FrameAppends on DataFrame {
         in this.tracking.entries) {
       tracking.addChunk(chunk, source, null);
     }
+    afterChunkArrived(chunk);
   }
 }
 

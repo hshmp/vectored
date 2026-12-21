@@ -126,6 +126,17 @@ final class ColumnTracking {
 
   /// Marks per-chunk partial results as needing a rebuild, after the
   /// frame's chunks were reorganised.
+  /// Forgets what was kept per chunk for [chunks], which the frame let go
+  /// of after all their rows were deleted.
+  void chunksDropped(List<FrameSegment> chunks) {
+    for (final tracker in trackers) {
+      for (final chunk in chunks) {
+        if (tracker is _ChunkTracker) tracker._partials.remove(chunk.id);
+        if (tracker is ExtremeTracker) tracker.ranges?.remove(chunk.id);
+      }
+    }
+  }
+
   void chunksChanged() {
     for (final tracker in trackers) {
       if (tracker is _ChunkTracker) tracker.stale = true;

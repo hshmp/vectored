@@ -477,7 +477,9 @@ final class _VctrReader {
 
   /// Adds the chunks of the block at [at] to [frame], or only chunk
   /// [only], with its rows that [deleted] marks deleted; warms the totals
-  /// of tracked columns from the summaries. Returns the new chunks.
+  /// of tracked columns from the summaries, then applies any window the
+  /// frame keeps. Returns the new chunks; [arrived] counts their live
+  /// rows as they came.
   List<FrameSegment> addBlock(DataFrame frame, int at,
       {int? only, Bitset? deleted}) {
     final length = blockLength(at);
@@ -496,6 +498,7 @@ final class _VctrReader {
     final entryBytes =
         8 + 16 * columns.length + _vctrSummaryBytes * trackedColumns.length;
     final added = <FrameSegment>[];
+    arrived = 0;
     for (var k = only ?? 0; k < (only == null ? chunkCount : only + 1); k++) {
       var entry = at + 40 + k * entryBytes;
       final rows = data.getUint32(entry, Endian.little);
@@ -538,9 +541,16 @@ final class _VctrReader {
         }
       }
       added.add(chunk);
+      arrived += chunk.length - (live?.count ?? 0);
+    }
+    for (final chunk in added) {
+      frame.afterChunkArrived(chunk);
     }
     return added;
   }
+
+  /// The live rows the last [addBlock] brought, before any window.
+  int arrived = 0;
 
   // blocks already checked against their checksums
   final Set<int> _checked = {};
@@ -1066,9 +1076,8 @@ final class VectoredStream {
       final block = Uint8List.fromList(Uint8List.sublistView(view, 0, length));
       final blockReader =
           _VctrReader(block, reader.columns, reader.tracked, verify: verify);
-      final before = frame.length;
       blockReader.addBlock(frame, 0);
-      added += frame.length - before;
+      added += blockReader.arrived;
       _start += length;
     }
   }
@@ -1299,7 +1308,7 @@ final class VectoredFollower {
         _position = headerLength;
       }
       final frame = _frame!;
-      final before = frame.length;
+      var arrived = 0;
       while (_position + 40 <= length) {
         final top = ByteData.sublistView(file.read(_position, 40));
         final magic = top.getUint32(0, Endian.little);
@@ -1339,9 +1348,10 @@ final class VectoredFollower {
           break;
         }
         reader.addBlock(frame, 0);
+        arrived += reader.arrived;
         _position += size;
       }
-      return frame.length - before;
+      return arrived;
     } finally {
       file.close();
     }

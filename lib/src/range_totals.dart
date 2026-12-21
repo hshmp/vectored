@@ -187,6 +187,12 @@ final class RangeTotals<T> {
 
   bool get _warm => _trees != null && _layout == _frame.layout;
 
+  /// Notes that the frame let go of leading chunks: positions shift, so
+  /// the trees are rebuilt on the next read.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
+  void onChunksDropped() => _trees = null;
+
   /// Notes a chunk the frame just added at the end.
   ///
   /// Meant for use inside Vectored; it may change between versions.

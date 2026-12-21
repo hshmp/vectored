@@ -200,6 +200,13 @@ final class SortedIndex<T> {
     _deletedBaseline = _frame.deletedCounter;
   }
 
+  /// Notes that the frame let go of chunks whose rows had all been
+  /// deleted: retired entries may still name them, so the index starts
+  /// over on its next query.
+  ///
+  /// Meant for use inside Vectored; it may change between versions.
+  void onChunksDropped() => _layout = -1;
+
   /// Notes a chunk the frame just added.
   ///
   /// Meant for use inside Vectored; it may change between versions.
