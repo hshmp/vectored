@@ -50,6 +50,11 @@ extension ArrowFiles on DataFrame {
   }
 }
 
+/// The Arrow schema of [columns] as an encapsulated IPC message, as
+/// Arrow writers embed it in Parquet files.
+Uint8List arrowSchemaMessage(List<Column<Object?>> columns) =>
+    Uint8List.sublistView(_ArrowWriter(columns)._out.toBytes(), 8);
+
 /// Builds an Arrow IPC file: the magic, the schema message, a message per
 /// record batch, then a footer listing where each one starts.
 final class _ArrowWriter {

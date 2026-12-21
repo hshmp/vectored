@@ -39,6 +39,7 @@ rebuild the table and never wait for a recount.
 | Totals stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Sorted indexes stay current as you edit | ✅ | ❌ | ❌ | ❌ |
 | Formulas over totals stay current as you edit | ✅ | ❌ | ❌ | ❌ |
+| Tells you what changed, row by row | ✅ | ❌ | ❌ | ❌ |
 | Column mistakes caught before running | ✅ | ❌ | ❌ | ❌ |
 | Stack tables without copying | ✅ | ❌ | ✅ | ❌ |
 | Group by | ✅ | ✅ | ✅ | ❌ |
@@ -588,6 +589,16 @@ they are:
 ```dart
 final arrow = weather.toArrow();
 DataFrame.fromArrow(arrow).values(city); // [oslo, lima]
+```
+
+`toParquet` writes Parquet, the format data lakes, Spark and every
+warehouse read. Each column keeps its type, and numbers carry their
+minimum and maximum per row group, so readers skip the groups a filter
+rules out:
+
+```dart
+final parquet = weather.toParquet();
+DataFrame.fromParquet(parquet).values(city); // [oslo, lima]
 ```
 
 Big files go faster on every core: start a pool once with
