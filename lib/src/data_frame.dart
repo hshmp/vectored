@@ -16,6 +16,7 @@ import 'text_series.dart';
 import 'accurate_sum.dart';
 import 'condition.dart';
 import 'group_by.dart';
+import 'history.dart';
 import 'index.dart';
 import 'join.dart';
 import 'derived.dart';
@@ -89,6 +90,15 @@ class DataFrame {
 
   // the watches told of every change; see [watch]
   ChangeHub? _hub;
+
+  // the steps undo and redo replay; see [history]
+  HistoryLog? _history;
+
+  // rows of chunks a window let go of, so added rows keep their numbers
+  int _droppedRows = 0;
+
+  // set while a window drops rows, which are not steps
+  bool _windowing = false;
 
   static int _nextSegmentId = 0;
 
@@ -467,15 +477,14 @@ class DataFrame {
     for (final builder in _builders) {
       builder.commit();
     }
-    final hub = _hub;
-    if (hub != null) {
-      hub.rowsAdded(physicalLength - _deletedCounter, 1);
-      _pendingLength++;
-      hub.settle();
+    _hub?.rowsAdded(physicalLength - _deletedCounter, 1);
+    _history?.record(AddedRows(_droppedRows + physicalLength, 1));
+    _pendingLength++;
+    if (_pendingLength >= _chunkSize) {
+      flushPending();
     } else {
-      _pendingLength++;
+      _settle();
     }
-    if (_pendingLength >= _chunkSize) flushPending();
   }
 
   /// Changes the value of [column] in live row [row] to [value].
@@ -549,7 +558,7 @@ class DataFrame {
       }
       _livePrefix = prefix;
     }
-    _hub?.settle();
+    _settle();
   }
 
   /// Keeps only the newest [rows] rows from now on: each time rows are
@@ -569,7 +578,7 @@ class DataFrame {
     _window = _LastRows(rows);
     flushPending();
     _enforceWindow(null);
-    _hub?.settle();
+    _settle();
   }
 
   /// Keeps only rows whose [by] time lies within [span] of the latest
@@ -600,7 +609,7 @@ class DataFrame {
       _noteNewest(chunk, by);
     }
     _enforceWindow(null);
-    _hub?.settle();
+    _settle();
   }
 
   /// Stops dropping rows for [keepLast] or [keepWithin]; rows already
@@ -613,7 +622,21 @@ class DataFrame {
   /// Applies the window after rows arrive, [fresh] being the chunk just
   /// added, if any: the oldest rows leave, then chunks with no rows left
   /// are let go.
-  void _enforceWindow(FrameSegment? fresh) {
+  ///
+  /// Undo keeps the chunks, so redo can put their rows back: they are let
+  /// go of when rows next arrive.
+  void _enforceWindow(FrameSegment? fresh, {bool letGo = true}) {
+    if (_window == null) return;
+    _windowing = true;
+    try {
+      _applyWindow(fresh);
+    } finally {
+      _windowing = false;
+    }
+    if (letGo) _dropDeadFront();
+  }
+
+  void _applyWindow(FrameSegment? fresh) {
     switch (_window) {
       case null:
         return;
@@ -655,7 +678,6 @@ class DataFrame {
           }
         }
     }
-    _dropDeadFront();
   }
 
   /// Raises the latest time seen to the latest in [chunk]'s [by] column.
@@ -686,6 +708,7 @@ class DataFrame {
     _chunks.removeRange(0, dead);
     for (final chunk in gone) {
       _storedRows -= chunk.length;
+      _droppedRows += chunk.length;
       _deletedCounter -= chunk.length;
       _deleted.remove(chunk.id);
       _vctrOrigin?.chunks.remove(chunk.id);
@@ -729,7 +752,7 @@ class DataFrame {
         count++;
       }
     }
-    _hub?.settle();
+    _settle();
     return count;
   }
 
@@ -745,6 +768,7 @@ class DataFrame {
   /// Marks stored [row] of [chunk] deleted and takes it out of everything
   /// kept current.
   void _deleteStored(FrameSegment chunk, int row) {
+    if (!_windowing) _history?.record(DeletedRow(chunk.id, row));
     final hub = _hub;
     if (hub != null && hub.wantsRows) {
       // the row's live position: live rows before its chunk, then live
@@ -752,7 +776,8 @@ class DataFrame {
       final at = chunkPosition(chunk.id);
       final prefix = _livePrefix ?? _buildLivePrefix();
       final before = _deleted[chunk.id]?.countBelow(row) ?? 0;
-      hub.rowRemoved(prefix[at] + row - before);
+      hub.rowRemoved(prefix[at] + row - before,
+          hub.wantsValues ? _valuesAt(chunk, row) : null);
       (_deleted[chunk.id] ??= Bitset(chunk.length)).set(row);
       for (var i = at + 1; i < prefix.length; i++) {
         prefix[i]--;
@@ -776,6 +801,148 @@ class DataFrame {
       if (value != null) tracking.removeValue(value, chunk, this, source);
     }
   }
+
+  /// The values of stored [row] of [chunk], by column.
+  RowValues _valuesAt(FrameSegment chunk, int row) =>
+      {for (final column in _schema) column: column.valueAt(chunk, row)};
+
+  /// Puts deleted stored [row] of [chunk] back, and back into everything
+  /// kept current: the reverse of [_deleteStored].
+  void _restoreStored(FrameSegment chunk, int row) {
+    _history?.record(RestoredRow(chunk.id, row));
+    final deleted = _deleted[chunk.id]!;
+    deleted.clear(row);
+    if (deleted.count == 0) _deleted.remove(chunk.id);
+    final hub = _hub;
+    if (hub != null && hub.wantsRows) {
+      final at = chunkPosition(chunk.id);
+      final prefix = _livePrefix ?? _buildLivePrefix();
+      hub.rowsAdded(prefix[at] + row - deleted.countBelow(row), 1);
+      for (var i = at + 1; i < prefix.length; i++) {
+        prefix[i]++;
+      }
+      _livePrefix = prefix;
+    } else {
+      hub?.rowsAdded(-1, 1);
+      _livePrefix = null;
+    }
+    _deletedCounter--;
+    for (final index in _indexes) {
+      index.beforeEdit(chunk, row);
+      index.afterEdit(chunk, row);
+    }
+    for (final live in _liveGroups) {
+      live.onRowAdded(chunk, row);
+    }
+    for (final ranges in _rangeTotals) {
+      ranges.onChunkChanged(chunk);
+    }
+    for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+      if (!tracking.anyWarm) continue;
+      final value = source.valueAt(chunk, row);
+      if (value == null) continue;
+      tracking.replaceValue(null, value, chunk, this, source);
+    }
+  }
+
+  /// Ends one call's changes: watches get them, and the history makes
+  /// them one step.
+  void _settle() {
+    _hub?.settle();
+    _history?.endStep();
+  }
+
+  /// Keeps the latest [limit] steps for [FrameHistory.undo] and
+  /// [FrameHistory.redo]: each call that adds, deletes or edits rows is
+  /// one step.
+  ///
+  /// ```dart
+  /// final history = frame.history(limit: 100);
+  /// frame.deleteRow(0);
+  /// history.undo(); // the row is back
+  /// ```
+  ///
+  /// Keeping steps costs memory in proportion to what they changed: a
+  /// deleted row costs a few numbers, and an edit its old values. Rows a
+  /// window lets go of are not steps. [compact] moves every row, so it
+  /// clears the history. One history at a time; close it to open another.
+  FrameHistory history({required int limit}) {
+    if (_history != null) {
+      throw StateError('This table already keeps a history; close it first');
+    }
+    final log = HistoryLog(limit, () {
+      flushPending();
+      _settle();
+    }, _undoStep, _settle, () => _history = null);
+    return (_history = log).history;
+  }
+
+  /// Puts back what [step] did, newest first.
+  void _undoStep(List<HistoryOp> step) {
+    Int64List? starts; // where each chunk's rows start, by row number
+    for (var i = step.length - 1; i >= 0; i--) {
+      switch (step[i]) {
+        case AddedRows(:final first, :final count):
+          starts ??= _rowStarts();
+          for (var number = first + count - 1; number >= first; number--) {
+            final (chunk, row) = _rowNumbered(number, starts) ?? (null, 0);
+            if (chunk == null) continue;
+            if (_deleted[chunk.id]?[row] ?? false) continue;
+            _deleteStored(chunk, row);
+          }
+        case DeletedRow(:final segment, :final row):
+          final chunk = _segmentOrNull(segment);
+          if (chunk != null && (_deleted[chunk.id]?[row] ?? false)) {
+            _restoreStored(chunk, row);
+          }
+        case RestoredRow(:final segment, :final row):
+          final chunk = _segmentOrNull(segment);
+          if (chunk != null && !(_deleted[chunk.id]?[row] ?? false)) {
+            _deleteStored(chunk, row);
+          }
+        case EditedRow(:final segment, :final row, :final before):
+          final chunk = _segmentOrNull(segment);
+          if (chunk == null || (_deleted[chunk.id]?[row] ?? false)) continue;
+          final values = <int, Object?>{
+            for (final MapEntry(key: column, :value) in before.entries)
+              if (_schema.columns.contains(column))
+                _schema.indexOf(column): value,
+          };
+          if (values.isNotEmpty) editStored(chunk, row, null, values);
+      }
+    }
+    _enforceWindow(null, letGo: false);
+  }
+
+  /// The row number each chunk starts at, then the number after the last.
+  Int64List _rowStarts() {
+    final starts = Int64List(_chunks.length + 1);
+    starts[0] = _droppedRows;
+    for (var i = 0; i < _chunks.length; i++) {
+      starts[i + 1] = starts[i] + _chunks[i].length;
+    }
+    return starts;
+  }
+
+  /// The chunk and row of row [number], or null if it was let go of.
+  (FrameSegment, int)? _rowNumbered(int number, Int64List starts) {
+    if (number < starts[0] || number >= starts[starts.length - 1]) return null;
+    var low = 0;
+    var high = starts.length - 1;
+    while (high - low > 1) {
+      final middle = (low + high) >> 1;
+      if (starts[middle] <= number) {
+        low = middle;
+      } else {
+        high = middle;
+      }
+    }
+    return (_chunks[low], number - starts[low]);
+  }
+
+  /// The chunk with segment [id], or null when this table no longer has it.
+  FrameSegment? _segmentOrNull(int id) =>
+      (_segmentsById ??= {for (final chunk in _chunks) chunk.id: chunk})[id];
 
   /// Adds [column] to every row, filled with [fill].
   ///
@@ -855,9 +1022,8 @@ class DataFrame {
     if (column.kind.isNumeric && _aggregateCaching && track) {
       trackDefaults(column);
     }
-    _hub
-      ?..columnAdded(column)
-      ..settle();
+    _hub?.columnAdded(column);
+    _settle();
     return column;
   }
 
@@ -881,9 +1047,8 @@ class DataFrame {
     _indexes.removeWhere((index) => index.source.uses(column.name));
     _liveGroups.removeWhere((live) => live.uses(column.name));
     _rangeTotals.removeWhere((ranges) => ranges.uses(column.name));
-    _hub
-      ?..columnRemoved(column)
-      ..settle();
+    _hub?.columnRemoved(column);
+    _settle();
   }
 
   // tracking
@@ -1511,6 +1676,8 @@ class DataFrame {
     _storedRows = output.fold(0, (total, chunk) => total + chunk.length);
     _deleted.clear();
     _deletedCounter = 0;
+    _droppedRows = 0;
+    _history?.clear();
     _livePrefix = null;
     _segmentsById = null;
     _positionsById = null;
@@ -1998,6 +2165,7 @@ extension DataFrameInternals on DataFrame {
         _builders[i].load(values[i], start, end);
       }
       _hub?.rowsAdded(physicalLength - _deletedCounter, end - start);
+      _history?.record(AddedRows(_droppedRows + physicalLength, end - start));
       _pendingLength = end - start;
       flushPending();
     }
@@ -2015,28 +2183,47 @@ extension DataFrameInternals on DataFrame {
     }
     _pendingLength = 0;
     _enforceWindow(chunk);
-    _hub?.settle();
+    _settle();
   }
 
   /// Tells any watches that [chunk]'s live rows arrived, at the end; call
   /// after its deletes are set.
   void noteArrived(FrameSegment chunk) {
+    _history?.record(
+        AddedRows(_droppedRows + physicalLength - chunk.length, chunk.length));
     final hub = _hub;
     if (hub == null) return;
     final live = chunk.length - (_deleted[chunk.id]?.count ?? 0);
     if (live > 0) hub.rowsAdded(physicalLength - _deletedCounter - live, live);
   }
 
-  /// Tells any watches that live row [at] had [columns] edited.
-  void noteEdited(int at, Set<Column<Object?>> columns) => _hub
-    ?..rowEdited(at, columns)
-    ..settle();
+  /// Whether an edit should keep the old values: for the history or for
+  /// watches that report them.
+  bool get wantsOldValues => _history != null || (_hub?.wantsValues ?? false);
+
+  /// Notes that stored [row] of [chunk], live row [at] when known, had
+  /// [columns] edited from the values [before].
+  void noteEdited(FrameSegment chunk, int row, int? at,
+      Set<Column<Object?>> columns, RowValues? before) {
+    _history?.record(EditedRow(chunk.id, row, before!));
+    final hub = _hub;
+    if (hub == null) return;
+    if (at == null && hub.wantsRows) {
+      final position = chunkPosition(chunk.id);
+      final prefix = _livePrefix ?? _buildLivePrefix();
+      at = prefix[position] + row - (_deleted[chunk.id]?.countBelow(row) ?? 0);
+    }
+    hub.rowEdited(at ?? -1, columns, before);
+  }
+
+  /// Ends an edit as one change.
+  void settleEdit() => _settle();
 
   /// Applies any window after [chunk] arrived and everything kept current
   /// has taken it in.
   void afterChunkArrived(FrameSegment chunk) {
     _enforceWindow(chunk);
-    _hub?.settle();
+    _settle();
   }
 
   void addChunk(Map<String, Series<Object?>> series) {

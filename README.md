@@ -87,6 +87,7 @@ rebuild the table and never wait for a recount.
 - [Sliding windows](#sliding-windows)
 - [Windows on tables](#windows-on-tables)
 - [Watching changes](#watching-changes)
+- [Undo and redo](#undo-and-redo)
 - [Medians and quantiles](#medians-and-quantiles)
 - [Top values of a stream](#top-values-of-a-stream)
 - [Multisets](#multisets)
@@ -767,6 +768,9 @@ says and how often it arrives; neither is decided for you.
   edited, added or removed.
 - `ChangeDetail.rows`: all of that plus each step at its row position,
   enough to update a list row by row.
+- `ChangeDetail.oldValues`: all of that plus what each step replaced: the
+  rows a delete removed and the cells an edit overwrote, enough for an
+  audit log or a sync.
 - Delivery `eachChange`, `eachTurn` of the event loop, `every(duration)` at
   most, or `manual` when you call `flush`.
 
@@ -794,6 +798,36 @@ Steps give positions as they were at each step, so applying them in order
 keeps a copy exact. `isCurrent` says the table has not moved on since, so
 reading just the touched rows gives their latest values. Windows, deletes,
 edits and rows streamed in from files all report the same way.
+
+## Undo and redo
+
+Ask a table for a history and every call that adds, deletes or edits rows
+becomes a step you can undo and redo. Undo puts deleted rows back where
+they were and edited cells back to their old values, and everything kept
+current follows: totals, quantiles, sorted indexes, live groups and
+watches.
+
+```dart
+final note = Column.strings('note');
+final notes = DataFrame([note]);
+final history = notes.history(limit: 100);
+
+notes.add((row) => row..set(note, 'buy milk'));
+notes.add((row) => row..set(note, 'call mum'));
+notes.set(note, 0, 'buy oat milk');
+notes.deleteRow(1);
+
+history.undo();     // 'call mum' is back
+history.undo();     // and it says 'buy milk' again
+notes.values(note); // [buy milk, call mum]
+history.redo();
+notes.values(note); // [buy oat milk, call mum]
+```
+
+You set how many steps are kept, and a step costs only what it changed: a
+deleted row is a few numbers, an edit its old values. Rows a window lets
+go of are not steps and stay gone, and `compact` clears the history, as
+it moves every row.
 
 ## Medians and quantiles
 

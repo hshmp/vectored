@@ -18,7 +18,10 @@ First release.
 - **Multisets:** `Multiset` counts copies with the same multiset logic
   as tables; `Multiset.ranked()` keeps the most common values instant.
 - **Change notifications:** `watch` a table by columns or row by row,
-  delivered each change, each turn, at most every interval or on flush.
+  delivered each change, each turn, at most every interval or on flush,
+  with the old values of what was removed or edited if you ask.
+- **Undo and redo:** `history` makes every call that changes rows a step,
+  undone and redone with everything kept current following.
 - **Files:** read CSV, JSON Lines, Parquet and Arrow; write Parquet and
   Arrow. The .vctr format maps files in place, saves only what changed,
   follows files as they grow, and survives a crash at any byte.

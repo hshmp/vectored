@@ -33,9 +33,15 @@ extension FrameEdits on DataFrame {
     if (values.isEmpty) return;
     flushPending();
     final location = locationAt(index);
-    final chunk = chunks[location.chunk];
-    final row = location.row;
+    editStored(chunks[location.chunk], location.row, index, values);
+    settleEdit();
+  }
 
+  /// Replaces the cells of stored [row] of [chunk], live row [index] when
+  /// known, given in [values] by column position, without ending the
+  /// change.
+  void editStored(
+      FrameSegment chunk, int row, int? index, Map<int, Object?> values) {
     // check every value by building it the way an added row is built
     final replacements = <String, Series<Object?>>{};
     final declared = <String, Column<Object?>>{};
@@ -52,6 +58,12 @@ extension FrameEdits on DataFrame {
       replacements[column.name] = builder.build();
     }
     bool touches(Expr<Object?> source) => replacements.keys.any(source.uses);
+    final before = wantsOldValues
+        ? {
+            for (final column in declared.values)
+              column: column.valueAt(chunk, row)
+          }
+        : null;
 
     // before: everything that reads the old values takes the row out
     final oldValues = <Expr<Object?>, Object?>{
@@ -106,6 +118,6 @@ extension FrameEdits on DataFrame {
     for (final ranges in _frameRanges(replacements.keys)) {
       ranges.onChunkChanged(chunk);
     }
-    noteEdited(index, {...declared.values});
+    noteEdited(chunk, row, index, {...declared.values}, before);
   }
 }

@@ -17,6 +17,25 @@ enum ChangeDetail {
   /// a copy of the table row by row, such as a list on screen. Each
   /// removed row costs a step per chunk to place.
   rows,
+
+  /// Everything [rows] reports, plus the values each step replaced: the
+  /// old values of edited cells in [RowEdited.before], and the removed
+  /// rows in [RowsRemoved.rows]. Enough to keep a full history. Each
+  /// removed row also costs a read of every column.
+  oldValues,
+}
+
+/// A row's values by column, as a step of [ChangeDetail.oldValues] keeps
+/// them.
+typedef RowValues = Map<Column<Object?>, Object?>;
+
+bool _sameValues(RowValues? a, RowValues? b) {
+  if (a == null || b == null) return a == b;
+  if (a.length != b.length) return false;
+  for (final MapEntry(:key, :value) in a.entries) {
+    if (!b.containsKey(key) || b[key] != value) return false;
+  }
+  return true;
 }
 
 /// When a [FrameWatch] delivers what changed. There is no default: how
@@ -127,30 +146,56 @@ final class RowsAdded extends RowStep {
 /// [count] rows removed from position [at] on.
 final class RowsRemoved extends RowStep {
   final int count;
-  const RowsRemoved(super.at, this.count) : super._();
+
+  /// The removed rows' values, in order; `null` unless the watch asked
+  /// for [ChangeDetail.oldValues].
+  final List<RowValues>? rows;
+
+  const RowsRemoved(super.at, this.count, [this.rows]) : super._();
 
   @override
-  bool operator ==(Object other) =>
-      other is RowsRemoved && other.at == at && other.count == count;
+  bool operator ==(Object other) {
+    if (other is! RowsRemoved || other.at != at || other.count != count) {
+      return false;
+    }
+    final mine = rows;
+    final theirs = other.rows;
+    if (mine == null || theirs == null) return mine == theirs;
+    if (mine.length != theirs.length) return false;
+    for (var i = 0; i < mine.length; i++) {
+      if (!_sameValues(mine[i], theirs[i])) return false;
+    }
+    return true;
+  }
 
   @override
   int get hashCode => Object.hash(RowsRemoved, at, count);
 
   @override
-  String toString() => 'RowsRemoved($at, $count)';
+  String toString() => 'RowsRemoved($at, $count'
+      '${rows == null ? '' : ', ${rows!.map(_show).toList()}'})';
 }
+
+String _show(RowValues values) =>
+    '{${values.entries.map((e) => '${e.key.name}: ${e.value}').join(', ')}}';
 
 /// Row [at] had [columns] edited.
 final class RowEdited extends RowStep {
   final Set<Column<Object?>> columns;
-  const RowEdited(super.at, this.columns) : super._();
+
+  /// The edited cells' values before the edit, by column; `null` unless
+  /// the watch asked for [ChangeDetail.oldValues].
+  final RowValues? before;
+
+  const RowEdited(super.at, this.columns, [this.before]) : super._();
 
   @override
   bool operator ==(Object other) =>
       other is RowEdited &&
       other.at == at &&
       other.columns.length == columns.length &&
-      other.columns.containsAll(columns);
+      other.columns.containsAll(columns) &&
+      _sameValues(other.before, before);
 
   @override
   int get hashCode =>
@@ -158,7 +203,8 @@ final class RowEdited extends RowStep {
 
   @override
   String toString() =>
-      'RowEdited($at, {${columns.map((c) => c.name).join(', ')}})';
+      'RowEdited($at, {${columns.map((c) => c.name).join(', ')}}'
+      '${before == null ? '' : ', before ${_show(before!)}'})';
 }
 
 /// Changes to a table, delivered as you asked; see `DataFrame.watch`.
@@ -204,7 +250,8 @@ final class FrameWatch {
     _out.close();
   }
 
-  _Gathered get _open => _gathered ??= _Gathered(detail == ChangeDetail.rows);
+  _Gathered get _open => _gathered ??= _Gathered(
+      detail != ChangeDetail.columns, detail == ChangeDetail.oldValues);
 
   void _settle() {
     if (_gathered == null) return;
@@ -229,13 +276,14 @@ final class FrameWatch {
 /// The changes a watch has gathered but not yet delivered.
 final class _Gathered {
   final List<RowStep>? steps;
+  final bool values;
   var added = 0;
   var removed = 0;
   final edited = <Column<Object?>>{};
   final columnsAdded = <Column<Object?>>[];
   final columnsRemoved = <Column<Object?>>[];
 
-  _Gathered(bool rows) : steps = rows ? [] : null;
+  _Gathered(bool rows, this.values) : steps = rows ? [] : null;
 
   void rowsAdded(int at, int count) {
     added += count;
@@ -244,34 +292,45 @@ final class _Gathered {
     final last = steps.isEmpty ? null : steps.last;
     if (last is RowsAdded && last.at + last.count == at) {
       steps.last = RowsAdded(last.at, last.count + count);
+    } else if (last is RowsAdded && last.at == at) {
+      // rows put back one before another, as undoing deletes does
+      steps.last = RowsAdded(at, last.count + count);
     } else {
       steps.add(RowsAdded(at, count));
     }
   }
 
-  void rowRemoved(int at) {
+  void rowRemoved(int at, RowValues? row) {
     removed++;
     final steps = this.steps;
     if (steps == null) return;
+    final kept = values ? row : null;
     final last = steps.isEmpty ? null : steps.last;
     if (last is RowsRemoved && last.at == at) {
-      steps.last = RowsRemoved(at, last.count + 1);
+      // the next row along: it follows those removed before
+      steps.last = RowsRemoved(
+          at, last.count + 1, kept == null ? null : [...last.rows!, kept]);
     } else if (last is RowsRemoved && last.at == at + 1) {
-      steps.last = RowsRemoved(at, last.count + 1);
+      // the row before: it comes first
+      steps.last = RowsRemoved(
+          at, last.count + 1, kept == null ? null : [kept, ...last.rows!]);
     } else {
-      steps.add(RowsRemoved(at, 1));
+      steps.add(RowsRemoved(at, 1, kept == null ? null : [kept]));
     }
   }
 
-  void rowEdited(int at, Set<Column<Object?>> columns) {
+  void rowEdited(int at, Set<Column<Object?>> columns, RowValues? before) {
     edited.addAll(columns);
     final steps = this.steps;
     if (steps == null) return;
+    final kept = values ? before : null;
     final last = steps.isEmpty ? null : steps.last;
     if (last is RowEdited && last.at == at) {
-      steps.last = RowEdited(at, {...last.columns, ...columns});
+      // the first edit's old values are the ones from before both
+      steps.last = RowEdited(at, {...last.columns, ...columns},
+          kept == null ? null : {...kept, ...last.before!});
     } else {
-      steps.add(RowEdited(at, columns));
+      steps.add(RowEdited(at, columns, kept));
     }
   }
 
@@ -306,7 +365,11 @@ final class ChangeHub {
 
   /// Whether any watch wants row positions.
   bool get wantsRows =>
-      _watches.any((watch) => watch.detail == ChangeDetail.rows);
+      _watches.any((watch) => watch.detail != ChangeDetail.columns);
+
+  /// Whether any watch wants the values steps replaced.
+  bool get wantsValues =>
+      _watches.any((watch) => watch.detail == ChangeDetail.oldValues);
 
   FrameWatch watch(ChangeDetail detail, Delivery delivery) {
     if (delivery case _Every(:final interval) when interval.isNegative) {
@@ -325,17 +388,17 @@ final class ChangeHub {
   }
 
   /// A row removed at live position [at], or -1 when no watch wants it.
-  void rowRemoved(int at) {
+  void rowRemoved(int at, [RowValues? row]) {
     version++;
     for (final watch in _watches) {
-      watch._open.rowRemoved(at);
+      watch._open.rowRemoved(at, row);
     }
   }
 
-  void rowEdited(int at, Set<Column<Object?>> columns) {
+  void rowEdited(int at, Set<Column<Object?>> columns, [RowValues? before]) {
     version++;
     for (final watch in _watches) {
-      watch._open.rowEdited(at, columns);
+      watch._open.rowEdited(at, columns, before);
     }
   }
 
