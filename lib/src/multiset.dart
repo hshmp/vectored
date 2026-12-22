@@ -227,7 +227,8 @@ final class Multiset<T> {
     return [for (final entry in heap) (entry.key, entry.value.count)];
   }
 
-  /// Whether every value here is held at least as often in [other].
+  /// Whether every value here is held at least as often in [other]; the
+  /// same as `this <= other`.
   bool isSubsetOf(Multiset<T> other) {
     if (_length > other._length) return false;
     for (final MapEntry(:key, :value) in _counts.entries) {
@@ -235,6 +236,41 @@ final class Multiset<T> {
     }
     return true;
   }
+
+  /// Whether this is a subset of [other]: no value held more often here.
+  ///
+  /// Subsets order multisets only partly: when neither holds every copy
+  /// of the other, `a <= b` and `a >= b` are both false.
+  bool operator <=(Multiset<T> other) => isSubsetOf(other);
+
+  /// Whether this is a subset of [other] holding fewer copies in all.
+  bool operator <(Multiset<T> other) =>
+      _length < other._length && isSubsetOf(other);
+
+  /// Whether this holds every copy [other] holds.
+  bool operator >=(Multiset<T> other) => other.isSubsetOf(this);
+
+  /// Whether this holds every copy [other] holds, and more.
+  bool operator >(Multiset<T> other) =>
+      _length > other._length && other.isSubsetOf(this);
+
+  /// Whether [other] is a multiset holding the same values as often,
+  /// ranked or not.
+  ///
+  /// Equality follows the contents, which change: a multiset kept in a
+  /// set or used as a map key must not change while it is there.
+  @override
+  bool operator ==(Object other) =>
+      other is Multiset<T> &&
+      other._length == _length &&
+      other._counts.length == _counts.length &&
+      isSubsetOf(other);
+
+  @override
+  int get hashCode => Object.hashAllUnordered([
+        for (final MapEntry(:key, :value) in _counts.entries)
+          Object.hash(key, value.count),
+      ]);
 
   /// A new multiset of the same kind holding [counts], in order.
   Multiset<T> _like(Iterable<(T, int)> counts) {

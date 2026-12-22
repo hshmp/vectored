@@ -38,6 +38,14 @@ void main() {
       expect(Vector.filled(2, 7), Vector([7, 7]));
       expect(Vector.filled(2, 7).hashCode, Vector([7, 7]).hashCode);
       expect(Vector.zero(3) == Vector.zero(2), isFalse);
+      // signed zeros are equal numbers, so equal vectors and the same key
+      expect(Vector([0, 1]), Vector([-0.0, 1]));
+      expect(
+          {
+            Vector([0, 1])
+          }.contains(Vector([-0.0, 1])),
+          isTrue);
+      expect(Vector([1, 2]) == Vector([1, 2.5]), isFalse);
       expect('${Vector([1, 2])}', 'Vector([1.0, 2.0])');
     });
 

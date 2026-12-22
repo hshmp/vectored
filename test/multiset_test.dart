@@ -142,4 +142,44 @@ void main() {
     expect(counted.mostCommon(2), [('jp', 2), ('fr', 2)]);
     expect(counted[null], 1);
   });
+
+  test('subsets and supersets compare by counts', () {
+    final random = Random(6);
+    for (var round = 0; round < 300; round++) {
+      final a = Multiset<int>();
+      final b = Multiset<int>.ranked();
+      for (var i = random.nextInt(6); i > 0; i--) {
+        a.add(random.nextInt(3), random.nextInt(3));
+      }
+      for (var i = random.nextInt(6); i > 0; i--) {
+        b.add(random.nextInt(3), random.nextInt(3));
+      }
+      final within = [0, 1, 2].every((v) => a[v] <= b[v]);
+      final covers = [0, 1, 2].every((v) => a[v] >= b[v]);
+      final same = within && covers;
+      expect(a <= b, within);
+      expect(a >= b, covers);
+      expect(a < b, within && !same);
+      expect(a > b, covers && !same);
+      expect(a == b, same, reason: 'ranked or not makes no difference');
+      if (same) expect(a.hashCode, b.hashCode);
+    }
+    // a partial order: neither holds the other
+    final x = Multiset.of(['a', 'a']);
+    final y = Multiset.of(['a', 'b']);
+    expect([x <= y, x >= y, x < y, x > y, x == y], everyElement(isFalse));
+  });
+
+  test('equal multisets are interchangeable as keys', () {
+    final a = Multiset.of(['x', 'y', 'x']);
+    final b = Multiset<String>.ranked()
+      ..add('y')
+      ..add('x', 2);
+    expect(a, b);
+    expect({a: 'found'}[b], 'found');
+    expect({a, b}, hasLength(1));
+    expect(a == Multiset.of(['x', 'y']), isFalse);
+    expect(Multiset<String>() == Multiset<String>(), isTrue);
+    expect(a == Object(), isFalse);
+  });
 }

@@ -862,13 +862,17 @@ worst.values; // [(search, 900)]
 ## Multisets
 
 `Multiset` counts copies of values, adding and removing in constant time,
-and combines with the same multiset logic as tables.
+and combines with the same multiset logic as tables. `bag[x]` reads how
+many copies of `x` it holds, `<=` and `>=` compare as subsets and
+supersets, and `==` compares counts.
 
 ```dart
 final tags = Multiset.of(['dart', 'flutter', 'dart', 'web']);
 tags['dart'];                              // 2
 tags.union(Multiset.of(['dart', 'dart', 'dart'])).toMap(); // {dart: 3, flutter: 1, web: 1}
 tags.mostCommon(1);                        // [(dart, 2)]
+Multiset.of(['dart', 'web']) < tags;       // true: a subset holding less
+tags == Multiset.of(['web', 'dart', 'flutter', 'dart']); // true
 ```
 
 For the most frequent values of a stream, `Multiset.ranked()` keeps its
