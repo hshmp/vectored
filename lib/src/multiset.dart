@@ -36,7 +36,7 @@ final class Multiset<T> {
   // only for ranked multisets
   final SplayTreeMap<int, LinkedHashSet<T>>? _ranks;
 
-  int _length = 0;
+  int _total = 0;
   int _clock = 0;
 
   /// An empty multiset that ranks its values only when asked.
@@ -53,14 +53,14 @@ final class Multiset<T> {
   /// Whether this multiset keeps its values ranked; see [Multiset.ranked].
   bool get isRanked => _ranks != null;
 
-  /// The number of copies, counting each one.
-  int get length => _length;
+  /// The number of copies held, counting each one.
+  int get count => _total;
 
-  /// The number of different values.
-  int get distinctLength => _counts.length;
+  /// The number of different values held.
+  int get dimension => _counts.length;
 
-  bool get isEmpty => _length == 0;
-  bool get isNotEmpty => _length != 0;
+  bool get isEmpty => _total == 0;
+  bool get isNotEmpty => _total != 0;
 
   /// How many copies of [value] there are; 0 when there are none.
   int operator [](T value) => _counts[value]?.count ?? 0;
@@ -82,7 +82,7 @@ final class Multiset<T> {
         ..count = after
         ..since = _clock++;
     }
-    _length += count;
+    _total += count;
     _rerank(value, before, after);
     return after;
   }
@@ -110,7 +110,7 @@ final class Multiset<T> {
         ..count = after
         ..since = _clock++;
     }
-    _length -= taken;
+    _total -= taken;
     _rerank(value, before, after);
     return taken;
   }
@@ -122,7 +122,7 @@ final class Multiset<T> {
   void clear() {
     _counts.clear();
     _ranks?.clear();
-    _length = 0;
+    _total = 0;
   }
 
   /// Moves [value] from the bucket of count [before] to that of [after].
@@ -230,7 +230,7 @@ final class Multiset<T> {
   /// Whether every value here is held at least as often in [other]; the
   /// same as `this <= other`.
   bool isSubsetOf(Multiset<T> other) {
-    if (_length > other._length) return false;
+    if (_total > other._total) return false;
     for (final MapEntry(:key, :value) in _counts.entries) {
       if (value.count > other[key]) return false;
     }
@@ -245,14 +245,14 @@ final class Multiset<T> {
 
   /// Whether this is a subset of [other] holding fewer copies in all.
   bool operator <(Multiset<T> other) =>
-      _length < other._length && isSubsetOf(other);
+      _total < other._total && isSubsetOf(other);
 
   /// Whether this holds every copy [other] holds.
   bool operator >=(Multiset<T> other) => other.isSubsetOf(this);
 
   /// Whether this holds every copy [other] holds, and more.
   bool operator >(Multiset<T> other) =>
-      _length > other._length && other.isSubsetOf(this);
+      _total > other._total && other.isSubsetOf(this);
 
   /// Whether [other] is a multiset holding the same values as often,
   /// ranked or not.
@@ -262,7 +262,7 @@ final class Multiset<T> {
   @override
   bool operator ==(Object other) =>
       other is Multiset<T> &&
-      other._length == _length &&
+      other._total == _total &&
       other._counts.length == _counts.length &&
       isSubsetOf(other);
 

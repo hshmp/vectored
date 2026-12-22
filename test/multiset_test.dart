@@ -14,8 +14,8 @@ void main() {
     expect(bag['a'], 4);
     expect(bag['z'], 0);
     expect(bag.contains('c'), isFalse);
-    expect(bag.length, 5);
-    expect(bag.distinctLength, 2);
+    expect(bag.count, 5);
+    expect(bag.dimension, 2);
     expect(bag.remove('a', 3), 3);
     expect(bag.remove('b', 9), 1, reason: 'only one was held');
     expect(bag.remove('z'), 0);
@@ -28,7 +28,7 @@ void main() {
     expect(() => bag.remove('a', -1), throwsRangeError);
     expect(() => bag.mostCommon(-1), throwsRangeError);
     bag.clear();
-    expect(bag.length, 0);
+    expect(bag.count, 0);
     expect(bag.mostCommon(3), isEmpty);
   });
 
@@ -58,7 +58,7 @@ void main() {
       expect((left + right).toMap(), counted(tableA.concat(tableB)));
       expect(left.intersection(right).isSubsetOf(left), isTrue);
       expect(left.isSubsetOf(left.union(right)), isTrue);
-      expect((left + right).length, a.length + b.length);
+      expect((left + right).count, a.length + b.length);
     }
   });
 
@@ -105,7 +105,7 @@ void main() {
           expect(ranked.mostCommon(k), expected, reason: 'ranked, step $step');
           expect(plain.mostCommon(k), expected, reason: 'plain, step $step');
         }
-        expect(ranked.length, counts.values.fold(0, (a, b) => a + b));
+        expect(ranked.count, counts.values.fold(0, (a, b) => a + b));
       }
     }
   });
@@ -121,7 +121,7 @@ void main() {
       kinds.add(kind);
       if (window.length > 100) kinds.remove(window.removeAt(0));
     }
-    expect(kinds.length, 100);
+    expect(kinds.count, 100);
     final top = kinds.mostCommon(1).single;
     expect(top, ('k0', Multiset.of(window)['k0']));
   });
