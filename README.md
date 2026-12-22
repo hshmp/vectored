@@ -78,7 +78,7 @@ rebuild the table and never wait for a recount.
 - [Missing values and yes/no columns](#missing-values-and-yesno-columns)
 - [Stacking tables](#stacking-tables)
 - [Joining tables](#joining-tables)
-- [Set logic](#set-logic)
+- [Multiset logic](#multiset-logic)
 - [Exact numbers, any size](#exact-numbers-any-size)
 - [Dates and times](#dates-and-times)
 - [Adding columns](#adding-columns)
@@ -480,10 +480,11 @@ read them with `.nullable`. Keys can have different names in each table
 column of the same name, Vectored asks you to rename one with `rename:`
 rather than guessing.
 
-## Set logic
+## Multiset logic
 
-Tables with the same columns combine as multisets: whole rows are
-compared and copies counted. A row one table holds `a` times and the other
+This is multiset logic, not set logic: a table can hold the same row more
+than once, and every copy counts. Tables with the same columns combine by
+comparing whole rows and counting their copies. A row one table holds `a` times and the other
 `b` times is kept `max(a, b)` times by `union`, `min(a, b)` by
 `intersection`, `a - min(a, b)` by `difference` and `max(a, b) - min(a, b)`
 by `symmetricDifference`, while `concat` keeps all `a + b`. Nothing is

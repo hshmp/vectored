@@ -2,7 +2,7 @@ name: vectored
 description: >-
   The mutable data frame library for Dart and Flutter: typed columns edited
   in place, live totals and indexes, Parquet, Arrow and crash-safe files.
-version: 1.0.0
+version: 0.1.0
 repository: https://github.com/hshmp/vectored
 issue_tracker: https://github.com/hshmp/vectored/issues
 topics:
