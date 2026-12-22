@@ -3,3 +3,5 @@
 .dart_tool/
 benchmarks/results/
 .venv/
+site/.dart_tool/
+site/build/

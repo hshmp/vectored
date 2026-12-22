@@ -1,0 +1,23 @@
+name: vectored_site
+description: Material Design 2 static site and interactive wireframe for Vectored.
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+dependencies:
+  jaspr: ^0.19.0
+  jaspr_router: ^0.7.0
+  vectored:
+    path: ../
+  web: ^1.1.0
+
+dev_dependencies:
+  build_runner: ^2.4.13
+  build_web_compilers: ^4.1.1
+  jaspr_builder: ^0.19.0
+  jaspr_cli: ^0.19.0
+  lints: ^5.0.0
+
+jaspr:
+  mode: static

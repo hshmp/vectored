@@ -1,0 +1,60 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'lib/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: '3.6.0'
+
+      - name: Install site dependencies
+        working-directory: site
+        run: dart pub get
+
+      - name: Build Jaspr static site
+        working-directory: site
+        env:
+          SITE_BASE: /vectored/
+        run: dart run jaspr_cli:jaspr build --experimental-wasm
+
+      - name: Clean unused build artifacts and add 404 fallback
+        run: |
+          rm -rf site/build/jaspr/packages site/build/jaspr/.dart_tool site/build/jaspr/*.map site/build/jaspr/.build.manifest
+          cp site/build/jaspr/index.html site/build/jaspr/404.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/build/jaspr
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
