@@ -100,6 +100,9 @@ Add Vectored to your project:
 dart pub add vectored     # or: flutter pub add vectored
 ```
 
+On the web, build with WebAssembly (`flutter build web --wasm`), which
+keeps Vectored's 64-bit numbers exact.
+
 Declare your columns once, then build a table from them.
 
 ```dart

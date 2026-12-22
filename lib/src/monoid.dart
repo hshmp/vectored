@@ -39,8 +39,9 @@ abstract interface class Aggregation<V, R> {}
 /// last: deleting a value it didn't pick changes nothing, so only deletes
 /// of the picked value recompute, and then only their own chunk.
 ///
-/// States are treated as immutable values: [combine] and [inverse] must
-/// return new states rather than change their arguments.
+/// States are treated as immutable values: [combine] and
+/// [CommGroup.inverse] must return new states rather than change their
+/// arguments.
 ///
 /// Build one from functions, or use a ready-made one from [Monoids]:
 ///
