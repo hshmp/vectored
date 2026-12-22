@@ -57,7 +57,7 @@ final class Multiset<T> {
   int get count => _total;
 
   /// The number of different values held.
-  int get dimension => _counts.length;
+  int get dimensions => _counts.length;
 
   bool get isEmpty => _total == 0;
   bool get isNotEmpty => _total != 0;

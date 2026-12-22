@@ -15,7 +15,7 @@ void main() {
     expect(bag['z'], 0);
     expect(bag.contains('c'), isFalse);
     expect(bag.count, 5);
-    expect(bag.dimension, 2);
+    expect(bag.dimensions, 2);
     expect(bag.remove('a', 3), 3);
     expect(bag.remove('b', 9), 1, reason: 'only one was held');
     expect(bag.remove('z'), 0);
