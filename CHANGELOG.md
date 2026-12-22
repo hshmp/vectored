@@ -8,8 +8,8 @@ First release.
 - **Always-current answers:** tracked `sum`, `mean`, `min`, `max`,
   `count`, variance and your own monoids, live sorted indexes, live
   groups, live range queries and live formulas, all updated on every edit.
-- **Queries:** filters, text search, sorting, top-n, grouping, joins, set
-  logic, stacking without copying, views and column maths.
+- **Queries:** filters, text search, sorting, top-n, grouping, joins,
+  multiset logic, stacking without copying, views and column maths.
 - **Exact numbers:** decimals and whole numbers of any size, summed
   without rounding drift.
 - **Streams:** `keepLast` and `keepWithin` windows on tables, sliding
