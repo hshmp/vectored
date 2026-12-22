@@ -15,6 +15,8 @@ First release.
 - **Streams:** `keepLast` and `keepWithin` windows on tables, sliding
   windows over any monoid, exact medians and quantiles (one-off, tracked,
   grouped and running), and `RunningTop` and `RunningBottom`.
+- **Multisets:** `Multiset` counts copies with the same multiset logic
+  as tables; `Multiset.ranked()` keeps the most common values instant.
 - **Change notifications:** `watch` a table by columns or row by row,
   delivered each change, each turn, at most every interval or on flush.
 - **Files:** read CSV, JSON Lines, Parquet and Arrow; write Parquet and

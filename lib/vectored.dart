@@ -82,6 +82,7 @@ export 'src/write_arrow.dart' show ArrowFiles;
 export 'src/write_parquet.dart' show ParquetFiles;
 export 'src/simd_ops.dart';
 export 'src/running_quantile.dart' show RunningMedian, RunningQuantile;
+export 'src/multiset.dart';
 export 'src/running_top.dart';
 export 'src/vector.dart';
 export 'src/vector_frame.dart';

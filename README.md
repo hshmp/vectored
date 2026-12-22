@@ -89,6 +89,7 @@ rebuild the table and never wait for a recount.
 - [Watching changes](#watching-changes)
 - [Medians and quantiles](#medians-and-quantiles)
 - [Top values of a stream](#top-values-of-a-stream)
+- [Multisets](#multisets)
 - [Vectors](#vectors)
 - [License](#license)
 
@@ -857,6 +858,36 @@ final worst = RunningTop<(String, int)>(1,
 worst.addAll([('login', 120), ('search', 900), ('cart', 300)]);
 worst.values; // [(search, 900)]
 ```
+
+## Multisets
+
+`Multiset` counts copies of values, adding and removing in constant time,
+and combines with the same multiset logic as tables.
+
+```dart
+final tags = Multiset.of(['dart', 'flutter', 'dart', 'web']);
+tags['dart'];                              // 2
+tags.union(Multiset.of(['dart', 'dart', 'dart'])).toMap(); // {dart: 3, flutter: 1, web: 1}
+tags.mostCommon(1);                        // [(dart, 2)]
+```
+
+For the most frequent values of a stream, `Multiset.ranked()` keeps its
+values ranked as counts rise and fall, so `mostCommon` is instant. Each
+change costs a little more, so ranking is yours to switch on:
+
+```dart
+final codes = Multiset<int>.ranked();
+for (final code in [500, 404, 500, 200, 500, 404]) {
+  codes.add(code);
+}
+codes.remove(500, 2); // events leaving a window
+codes.mostCommon(2);  // [(404, 2), (200, 1)]
+```
+
+Equal counts rank by how long a value has held its count: `200` has had
+one copy longer than `500`, which only just dropped to one.
+
+Tables count into one directly, as in `orders.multiset(country)`.
 
 ## Vectors
 
