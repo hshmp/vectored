@@ -402,32 +402,40 @@ peak.result; // 340''',
   ),
   _DocSection(
     id: 'joins-time',
-    title: 'Joins, sets & time',
+    title: 'Joins, multisets & time',
     icon: 'table_chart',
     lead: [
       text('Hash joins, zero-copy '),
       _ic('concat'),
-      text(', row-level set operations, and packed '),
+      text(', true multiset row algebra (preserving multiplicity), standalone '),
+      _ic('Multiset<T>'),
+      text(', and packed '),
       _ic('DateTime'),
       text(' / '),
       _ic('Duration'),
-      text(' columns with zero per-row object overhead.'),
+      text(' columns.'),
     ],
     blocks: [
       _DocBlock(
-        heading: 'Joins and set algebra',
+        heading: 'Joins and multiset algebra',
         body: [
-          text('Control unmatched rows with '),
-          _ic('Keep.everyLeftRow'),
-          text(', '),
-          _ic('Keep.onlyMatches'),
-          text(', or '),
-          _ic('Keep.everyKey'),
-          text('. Semi/anti-joins use '),
-          _ic('foundIn'),
-          text('.'),
+          text('Tables combine with multiset semantics, not set deduplication: every copy of a row counts. For a row appearing '),
+          _ic('a'),
+          text(' times on the left and '),
+          _ic('b'),
+          text(' times on the right, nothing is deduplicated behind your back (call '),
+          _ic('distinct'),
+          text(' explicitly when needed).'),
         ],
-        codeTitle: 'Joins, semi-joins, and set operations',
+        tableHeaders: ['Operation', 'Multiplicity kept', 'Notes'],
+        tableRows: [
+          ['union', 'max(a, b)', 'Keeps the larger copy count of each row'],
+          ['intersection', 'min(a, b)', 'Keeps the smaller copy count of each row'],
+          ['difference', 'a - min(a, b)', 'Removes up to b copies from left'],
+          ['symmetricDifference', 'max(a, b) - min(a, b)', 'Gap between copy counts on either side'],
+          ['concat', 'a + b', 'Zero-copy stack keeping every copy'],
+        ],
+        codeTitle: 'Joins, multiset ops, and Multiset<T>',
         codeFilename: 'dart',
         snippet: '''final named = sales.join(
   customers,
@@ -438,11 +446,19 @@ peak.result; // 340''',
 // Anti-join filter
 sales.filter(~customerId.foundIn(customers));
 
-// Row set logic (preserves first-seen order)
-monday.distinct(on: [email]);
-monday.union(tuesday);
-monday.intersection(tuesday);
-monday.difference(tuesday);''',
+// Multiset row operations (counts multiplicity)
+monday.union(tuesday);               // max(a, b)
+monday.intersection(tuesday);        // min(a, b)
+monday.difference(tuesday);          // a - min(a, b)
+monday.symmetricDifference(tuesday); // |a - b|
+monday.distinct(on: [email]);        // explicit deduplication
+
+// Standalone Multiset and ranked stream top-K
+final tags = Multiset.of(['dart', 'flutter', 'dart', 'web']);
+tags['dart']; // 2
+final codes = Multiset<int>.ranked()..addAll([500, 404, 500, 200]);
+codes.mostCommon(1); // [(500, 2)]
+orders.multiset(country);''',
       ),
       _DocBlock(
         heading: 'Dates, times, and durations',
