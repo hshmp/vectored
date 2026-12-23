@@ -72,7 +72,9 @@ void main() {
         }
       }
       watch.flush();
-      await pumpEventQueue();
+      // one turn of the event loop: browsers make every timer wait, so
+      // pumping many turns each round is slow on the web
+      await Future<void>(() {});
       events.forEach(mirror.apply);
       events.clear();
       expect(mirror.values, frame.values(score), reason: 'round $round');
@@ -206,7 +208,8 @@ void main() {
     final frame = DataFrame([id, score]);
     final watch = frame.watch(
         detail: ChangeDetail.columns,
-        delivery: const Delivery.every(Duration(milliseconds: 30)));
+        // wide enough that slow browser timers stay well inside it
+        delivery: const Delivery.every(Duration(milliseconds: 300)));
     final events = <FrameChange>[];
     watch.changes.listen(events.add);
     frame.add((row) => row
@@ -216,9 +219,9 @@ void main() {
     frame.add((row) => row
       ..set(id, 1)
       ..set(score, 1));
-    await pumpEventQueue();
+    await Future<void>(() {});
     expect(events, isEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await Future<void>.delayed(const Duration(milliseconds: 600));
     expect(events, hasLength(1));
     expect(events.single.rowsAdded, 2);
     watch.close();
@@ -270,7 +273,7 @@ void main() {
     while (at < bytes.length) {
       stream.add(Uint8List.sublistView(bytes, at, min(bytes.length, at += 97)));
       watch.flush();
-      await pumpEventQueue();
+      await Future<void>(() {});
       events.forEach(mirror.apply);
       events.clear();
       expect(mirror.values, frame.values(score));
