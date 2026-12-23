@@ -2219,6 +2219,25 @@ extension DataFrameInternals on DataFrame {
   /// Ends an edit as one change.
   void settleEdit() => _settle();
 
+  /// Adds the chunks of [batch], a frame of the same columns, as one
+  /// change: everything kept current takes each in, the window applies,
+  /// then watches and the history see the whole batch at once.
+  void appendFrame(DataFrame batch) {
+    flushPending();
+    for (final source in batch._chunks) {
+      addChunk({
+        for (final column in _schema) column.name: source.columns[column.name]!,
+      });
+      final chunk = _chunks.last;
+      for (final MapEntry(key: source, value: tracking) in _tracking.entries) {
+        tracking.addChunk(chunk, source, null);
+      }
+      noteArrived(chunk);
+      _enforceWindow(chunk);
+    }
+    _settle();
+  }
+
   /// Applies any window after [chunk] arrived and everything kept current
   /// has taken it in.
   void afterChunkArrived(FrameSegment chunk) {

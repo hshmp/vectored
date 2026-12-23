@@ -86,6 +86,7 @@ rebuild the table and never wait for a recount.
 - [The .vctr format](#the-vctr-format)
 - [Sliding windows](#sliding-windows)
 - [Windows on tables](#windows-on-tables)
+- [Streaming rows in](#streaming-rows-in)
 - [Watching changes](#watching-changes)
 - [Undo and redo](#undo-and-redo)
 - [Medians and quantiles](#medians-and-quantiles)
@@ -757,6 +758,34 @@ latest.sum(load); // 9.0
 
 `keepAll` removes the window. Rows leave as with `deleteRow`, so every
 kept result follows, and chunks whose rows have all left are let go.
+
+## Streaming rows in
+
+Point a table at a stream of bytes, such as a file being read, a socket or
+an HTTP response, and its rows arrive as the bytes do. `addCsv` and
+`addJsonLines` parse each piece straight into typed columns, and totals,
+windows, indexes and watches follow every piece:
+
+```dart
+import 'dart:convert';
+
+final pair = Column.strings('pair');
+final size = Column.doubles('size');
+final fills = DataFrame([pair, size])..keepLast(1000);
+
+// in an app: File('fills.csv').openRead(), a socket or a response
+final wire = Stream.fromIterable([
+  'pair,size\nBTC,0.5\nETH,',
+  '2.0\nBTC,1.5\n',
+].map(utf8.encode));
+
+await fills.addCsv(wire); // 3
+fills.sum(size);          // 4.0
+```
+
+Each piece the stream delivers is one change for watches and one step for
+undo. A record split between pieces waits for the rest of its bytes, and a
+bad record fails only its own piece, keeping the rows before it.
 
 ## Watching changes
 

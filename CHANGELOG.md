@@ -23,7 +23,8 @@ First release.
 - **Undo and redo:** `history` makes every call that changes rows a step,
   undone and redone with everything kept current following.
 - **Files:** read CSV, JSON Lines, Parquet and Arrow; write Parquet and
-  Arrow. The .vctr format maps files in place, saves only what changed,
+  Arrow. Stream CSV and JSON Lines into a live table with `addCsv` and
+  `addJsonLines` as the bytes arrive. The .vctr format maps files in place, saves only what changed,
   follows files as they grow, and survives a crash at any byte.
 - **Vectors:** `Vector` with operators, dot products, lengths and
   projections on SIMD lanes, from a table's columns or rows.

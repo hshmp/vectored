@@ -45,6 +45,7 @@ export 'src/expr.dart'
         WholeExpressions;
 export 'src/group_by.dart' show GroupBy;
 export 'src/history.dart' show FrameHistory;
+export 'src/ingest.dart' show FrameIngest;
 export 'src/index.dart' show SortedIndex;
 export 'src/join.dart' show Keep, Lookups, SetLogic;
 export 'src/live_group_by.dart' show LiveGroupBy;
