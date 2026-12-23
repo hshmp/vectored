@@ -20,6 +20,7 @@ import 'schema.dart';
 import 'sort.dart';
 import 'tracker.dart';
 import 'data_frame.dart';
+import 'edit.dart';
 
 // The .vctr format: tables laid out as Vectored holds them in memory, so
 // reading one wraps the bytes instead of decoding them.
@@ -1081,6 +1082,254 @@ abstract final class VectoredFile {
       VectoredFollower._(path, workers)..refresh();
 }
 
+/// Brings a table read block by block, by a [VectoredStream] or a
+/// [VectoredFollower], up to each manifest the file gains.
+///
+/// Saved changes arrive as records a reader passes over: chunks written
+/// again whole, and records of deleted rows. A manifest then names every
+/// chunk of the table in order. Chunks it still names keep their place
+/// and take its deleted rows; chunks written again turn into their new
+/// version by edits, as an edit never changes a chunk's length; new
+/// chunks at the end are added. Everything goes through the table's own
+/// paths, so watches, indexes, rules and totals all hear of it. When the
+/// manifest can't be matched that way, every row is deleted and its
+/// chunks are added in order.
+final class _ManifestSync {
+  final List<Column<Object?>> columns;
+  final Set<String> tracked;
+
+  // where each chunk of the table came from: its block and position there
+  final Map<int, (int, int)> _sourceOf = {};
+
+  // saved blocks and delete records passed over, by where they start
+  final Map<int, Uint8List> _kept = {};
+
+  // the last manifest applied, by where it starts
+  int _applied = -1;
+
+  _ManifestSync(this.columns, this.tracked);
+
+  /// Notes that the block at [offset] brought [chunks].
+  void blockAdded(int offset, List<FrameSegment> chunks) {
+    for (var k = 0; k < chunks.length; k++) {
+      _sourceOf[chunks[k].id] = (offset, k);
+    }
+  }
+
+  /// Keeps the saved record at [offset], which a manifest may name.
+  void keep(int offset, Uint8List record) =>
+      _kept[offset] = Uint8List.fromList(record);
+
+  /// Applies the manifest of the footer at [offset], read from [footer];
+  /// returns how many rows were added.
+  int apply(DataFrame frame, int offset, ByteData footer) {
+    if (offset == _applied) return 0;
+    _applied = offset;
+    final manifest = _footerEntries(footer, 0);
+    final current = [
+      for (final chunk in frame.chunks)
+        if (_sourceOf[chunk.id] case final source?) (chunk, source),
+    ];
+    final at = {
+      for (var i = 0; i < current.length; i++) current[i].$2: i,
+    };
+    final entries = [
+      for (final entry in manifest)
+        if (at.containsKey((entry.$1, entry.$2)) || _kept.containsKey(entry.$1))
+          entry,
+    ];
+    // the chunks the manifest keeps, which must come in the same order
+    final keptAt = <int>[];
+    for (final entry in entries) {
+      final i = at[(entry.$1, entry.$2)];
+      if (i == null) continue;
+      if (keptAt.isNotEmpty && i <= keptAt.last) {
+        return _replaceAll(frame, current, entries);
+      }
+      keptAt.add(i);
+    }
+    // between kept chunks: old chunks gone, new ones in their place
+    final plan = <void Function()>[];
+    var added = 0;
+    var old = 0;
+    var next = 0;
+    for (var gap = 0; gap <= keptAt.length; gap++) {
+      final end = gap < keptAt.length ? keptAt[gap] : current.length;
+      final goneChunks = current.sublist(old, end);
+      final fresh = <ChunkEntry>[];
+      while (next < entries.length &&
+          at[(entries[next].$1, entries[next].$2)] == null) {
+        fresh.add(entries[next++]);
+      }
+      final last = gap == keptAt.length;
+      final pairs =
+          goneChunks.length < fresh.length ? goneChunks.length : fresh.length;
+      if (!last && fresh.isNotEmpty && goneChunks.length != fresh.length) {
+        return _replaceAll(frame, current, entries);
+      }
+      for (var p = 0; p < pairs; p++) {
+        final (chunk, _) = goneChunks[p];
+        final series = _seriesOf(fresh[p]);
+        if (series == null || series.$1.values.first.length != chunk.length) {
+          return _replaceAll(frame, current, entries);
+        }
+        final entry = fresh[p];
+        plan.add(() => _becomes(frame, chunk, series.$1, entry));
+      }
+      for (final (chunk, _) in goneChunks.skip(pairs)) {
+        plan.add(() => _deleteAll(frame, chunk));
+      }
+      for (final entry in fresh.skip(pairs)) {
+        plan.add(() => added += _add(frame, entry));
+      }
+      if (!last) {
+        final (chunk, _) = current[end];
+        final entry = entries[next++];
+        plan.add(() => _setDeletes(frame, chunk, _deletesOf(entry)));
+      }
+      old = end + 1;
+    }
+    frame.withoutRuleChecks(() {
+      for (final step in plan) {
+        step();
+      }
+    });
+    frame.settleChanges();
+    _forgetUnnamed(entries);
+    return added;
+  }
+
+  /// Deletes every row read from the file, then adds the manifest's
+  /// chunks in order.
+  int _replaceAll(DataFrame frame, List<(FrameSegment, (int, int))> current,
+      List<ChunkEntry> entries) {
+    var added = 0;
+    frame.withoutRuleChecks(() {
+      for (final (chunk, _) in current) {
+        _deleteAll(frame, chunk);
+      }
+      for (final entry in entries) {
+        added += _add(frame, entry);
+      }
+    });
+    frame.settleChanges();
+    _forgetUnnamed(entries);
+    return added;
+  }
+
+  /// Lets go of saved records no longer needed: every chunk the manifest
+  /// names is now in the table, and later manifests only name delete
+  /// records this one names, or newer ones.
+  void _forgetUnnamed(List<ChunkEntry> entries) {
+    final named = {for (final (_, _, deletes) in entries) deletes};
+    _kept.removeWhere((offset, _) => !named.contains(offset));
+  }
+
+  /// Chunk [entry]'s series and length, read from the block kept for it,
+  /// or null when there is none.
+  (Map<String, Series<Object?>>, int)? _seriesOf(ChunkEntry entry) {
+    final block = _kept[entry.$1];
+    if (block == null) return null;
+    final scratch = DataFrame(columns, tracked: const []);
+    _VctrReader(block, columns, tracked, verify: true)
+        .addBlock(scratch, 0, only: entry.$2);
+    final chunk = scratch.chunks.single;
+    return ({...chunk.columns}, chunk.length);
+  }
+
+  Bitset? _deletesOf(ChunkEntry entry) {
+    if (entry.$3 == 0) return null;
+    final record = _kept[entry.$3];
+    if (record == null) {
+      throw const FormatException('A .vctr manifest names a missing delete '
+          'record');
+    }
+    return _VctrReader(record, columns, tracked, verify: false).deletesAt(0);
+  }
+
+  /// Turns [chunk] into chunk [entry], whose [series] has as many rows,
+  /// by editing the rows that differ.
+  ///
+  /// Only live rows are edited, so totals and watches stay right: a
+  /// deleted row that differs comes back for its edit, then leaves again
+  /// if the new version deletes it, so a later manifest that restores it
+  /// finds its new values.
+  void _becomes(DataFrame frame, FrameSegment chunk,
+      Map<String, Series<Object?>> series, ChunkEntry entry) {
+    final schema = frame.schema;
+    final deletes = _deletesOf(entry);
+    for (var row = 0; row < chunk.length; row++) {
+      final edits = <int, Object?>{};
+      for (var c = 0; c < schema.length; c++) {
+        final column = schema.columns[c];
+        final value = series[column.name]!.valueAt(row);
+        if (!_same(column.valueAt(chunk, row), value)) edits[c] = value;
+      }
+      final want = deletes != null && deletes[row];
+      var have = frame.deleted[chunk.id]?[row] ?? false;
+      if (edits.isNotEmpty) {
+        if (have) {
+          frame.restoreStored(chunk, row);
+          have = false;
+        }
+        frame.editStored(chunk, row, null, edits);
+      }
+      if (want && !have) {
+        frame.deleteStored(chunk, row);
+      } else if (!want && have) {
+        frame.restoreStored(chunk, row);
+      }
+    }
+    _sourceOf[chunk.id] = (entry.$1, entry.$2);
+  }
+
+  /// Deletes and restores rows of [chunk] until its deleted rows are
+  /// [deletes].
+  void _setDeletes(DataFrame frame, FrameSegment chunk, Bitset? deletes) {
+    final deleted = frame.deleted[chunk.id];
+    if (deleted == null && (deletes == null || !deletes.any)) return;
+    for (var row = 0; row < chunk.length; row++) {
+      final want = deletes != null && deletes[row];
+      final have = deleted != null && deleted[row];
+      if (want && !have) {
+        frame.deleteStored(chunk, row);
+      } else if (!want && have) {
+        frame.restoreStored(chunk, row);
+      }
+    }
+  }
+
+  void _deleteAll(DataFrame frame, FrameSegment chunk) {
+    _setDeletes(frame, chunk, Bitset.filled(chunk.length, true));
+    _sourceOf.remove(chunk.id);
+  }
+
+  /// Adds chunk [entry] at the end; returns its live rows.
+  int _add(DataFrame frame, ChunkEntry entry) {
+    final block = _kept[entry.$1];
+    if (block == null) return 0; // a chunk a window let go of
+    final reader = _VctrReader(block, columns, tracked, verify: true);
+    final chunks =
+        reader.addBlock(frame, 0, only: entry.$2, deleted: _deletesOf(entry));
+    for (final chunk in chunks) {
+      _sourceOf[chunk.id] = (entry.$1, entry.$2);
+    }
+    return reader.arrived;
+  }
+
+  static bool _same(Object? a, Object? b) {
+    if (a is double && b is double && a.isNaN && b.isNaN) return true;
+    if (a is Uint8List && b is Uint8List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+      return true;
+    }
+    return a == b;
+  }
+}
+
 /// Builds a table from .vctr bytes as they arrive, from a socket, a
 /// download or a file being written.
 ///
@@ -1103,8 +1352,10 @@ final class VectoredStream {
   Uint8List _pending = Uint8List(0);
   int _start = 0; // where unread bytes start in [_pending]
   int _length = 0; // where they end
+  int _offset = 0; // where [_start] is in the file
   DataFrame? _frame;
   _VctrReader? _reader;
+  _ManifestSync? _sync;
   bool _ended = false;
 
   VectoredStream({this.verify = true, WorkerPool? workers})
@@ -1142,27 +1393,34 @@ final class VectoredStream {
             ],
             workers: _workers);
         _reader = _VctrReader(Uint8List(0), columns, tracked, verify: false);
-        _start += headerLength;
+        _sync = _ManifestSync(columns, tracked);
+        _skip(headerLength);
         continue;
       }
       if (available < 16) return added;
       final data = ByteData.sublistView(view);
       final magic = data.getUint32(0, Endian.little);
+      final sync = _sync!;
       if (magic == _footerMagic) {
-        // the end, unless the file was appended to after it
         final span = _footerSpan(data, 0);
-        if (available <= span) {
+        if (available < span) return added;
+        // a manifest: saved changes take effect
+        added += sync.apply(frame, _offset, data);
+        // the end, unless the file was appended to after it
+        if (available == span) {
           _ended = true;
           return added;
         }
         _ended = false;
-        _start += span;
+        _skip(span);
         continue;
       }
       if (magic == _deletesMagic) {
         final length = data.getUint64(8, Endian.little);
         if (available < length) return added;
-        _start += length; // saved deletes: only a manifest reads them
+        // saved deletes, which a later manifest names
+        sync.keep(_offset, Uint8List.sublistView(view, 0, length));
+        _skip(length);
         continue;
       }
       if (magic != _blockMagic) {
@@ -1173,17 +1431,24 @@ final class VectoredStream {
       if (available < length) return added;
       if (available >= 40 &&
           data.getUint32(36, Endian.little) & _savedBlock != 0) {
-        _start += length; // saved changes: only a manifest reads them
+        // saved changes, which a later manifest names
+        sync.keep(_offset, Uint8List.sublistView(view, 0, length));
+        _skip(length);
         continue;
       }
       // a block of its own, aligned so typed views can wrap it
       final block = Uint8List.fromList(Uint8List.sublistView(view, 0, length));
       final blockReader =
           _VctrReader(block, reader.columns, reader.tracked, verify: verify);
-      blockReader.addBlock(frame, 0);
+      sync.blockAdded(_offset, blockReader.addBlock(frame, 0));
       added += blockReader.arrived;
-      _start += length;
+      _skip(length);
     }
+  }
+
+  void _skip(int bytes) {
+    _start += bytes;
+    _offset += bytes;
   }
 
   void _append(List<int> bytes) {
@@ -1435,6 +1700,7 @@ final class VectoredFollower {
   Set<String> _tracked = const {};
   int _position = 0;
   int _failedAt = -1; // a block that did not match its checksum
+  _ManifestSync? _sync;
 
   VectoredFollower._(this.path, this._workers);
 
@@ -1468,16 +1734,22 @@ final class VectoredFollower {
             ],
             workers: _workers);
         _position = headerLength;
+        _sync = _ManifestSync(columns, tracked);
       }
       final frame = _frame!;
+      final sync = _sync!;
       var arrived = 0;
       while (_position + 40 <= length) {
         final top = ByteData.sublistView(file.read(_position, 40));
         final magic = top.getUint32(0, Endian.little);
         if (magic == _footerMagic) {
-          // finished, unless appended to after it
           final span = _footerSpan(top, 0);
-          if (_position + span >= length) break;
+          if (_position + span > length) break;
+          // a manifest: saved changes take effect
+          arrived += sync.apply(frame, _position,
+              ByteData.sublistView(file.read(_position, span)));
+          // finished, unless appended to after it
+          if (_position + span == length) break;
           _position += span;
           continue;
         }
@@ -1485,7 +1757,9 @@ final class VectoredFollower {
         if (magic == _deletesMagic) {
           final size = top.getUint64(8, Endian.little);
           if (_position + size > length) break;
-          _position += size; // saved deletes: only a manifest reads them
+          // saved deletes, which a later manifest names
+          sync.keep(_position, file.read(_position, size));
+          _position += size;
           continue;
         }
         if (magic != _blockMagic) {
@@ -1495,7 +1769,9 @@ final class VectoredFollower {
         final size = top.getUint64(8, Endian.little);
         if (_position + size > length) break; // still being written
         if (top.getUint32(36, Endian.little) & _savedBlock != 0) {
-          _position += size; // saved changes: only a manifest reads them
+          // saved changes, which a later manifest names
+          sync.keep(_position, file.read(_position, size));
+          _position += size;
           continue;
         }
         final block = file.read(_position, size);
@@ -1509,7 +1785,7 @@ final class VectoredFollower {
           _failedAt = _position;
           break;
         }
-        reader.addBlock(frame, 0);
+        sync.blockAdded(_position, reader.addBlock(frame, 0));
         arrived += reader.arrived;
         _position += size;
       }

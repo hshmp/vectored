@@ -29,7 +29,7 @@ First release.
 - **Files:** read CSV, JSON Lines, Parquet and Arrow; write Parquet and
   Arrow. Stream CSV and JSON Lines into a live table with `addCsv` and
   `addJsonLines` as the bytes arrive. The .vctr format maps files in place, saves only what changed,
-  follows files as they grow, and survives a crash at any byte.
+  follows files as they grow, saved edits and deletes included, and survives a crash at any byte.
 - **Vectors:** `Vector` with operators, dot products, lengths and
   projections on SIMD lanes, from a table's columns or rows.
 - **Speed:** SIMD column kernels, and worker pools that read files and

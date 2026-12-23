@@ -2139,6 +2139,30 @@ extension DataFrameInternals on DataFrame {
 
   /// Forgets every undo step, after the rules changed.
   void historyCleared() => _history?.clear();
+
+  /// Deletes stored [row] of [chunk] as [deleteRow] would, without ending
+  /// the change.
+  void deleteStored(FrameSegment chunk, int row) => _deleteStored(chunk, row);
+
+  /// Puts deleted stored [row] of [chunk] back, as undo does, without
+  /// ending the change.
+  void restoreStored(FrameSegment chunk, int row) => _restoreStored(chunk, row);
+
+  /// Ends a change made through the calls above.
+  void settleChanges() => _settle();
+
+  /// Runs [body] with edits that skip the rules, for changes a file
+  /// already holds.
+  void withoutRuleChecks(void Function() body) {
+    final before = _replaying;
+    _replaying = true;
+    try {
+      body();
+    } finally {
+      _replaying = before;
+    }
+  }
+
   set workers(WorkerPool? value) => _workers = value;
 
   void trackDefaults(Expr<Object?> source) {
