@@ -12,6 +12,16 @@ import 'theme/tokens.dart';
 /// hydration.
 const _bootstrapScript = '''
 (function(){
+  var baseEl = document.querySelector('base');
+  var base = baseEl ? (baseEl.getAttribute('href') || '/') : '/';
+  if (base.length > 1 && base.charAt(base.length - 1) !== '/') base += '/';
+  var p = window.location.pathname;
+  if (base !== '/' && p === base.slice(0, -1)) {
+    try { history.replaceState(null, '', base + window.location.search + window.location.hash); } catch (e) {}
+  } else if (p.length > base.length && p.charAt(p.length - 1) === '/') {
+    try { history.replaceState(null, '', p.slice(0, -1) + window.location.search + window.location.hash); } catch (e) {}
+  }
+
   var root = document.documentElement;
   var stored = null;
   try { stored = localStorage.getItem('vectored-theme'); } catch (e) {}

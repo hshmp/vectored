@@ -874,7 +874,7 @@ class _EditableWorkbenchState extends State<EditableWorkbench> {
                 ),
               ]),
             ] else ...[
-              div(classes: 'workbench__toolbar-group', [
+              div(classes: 'workbench__toolbar-group workbench__toolbar-search', [
                 div(classes: 'md-search', [
                   const MdIcon('search', size: 18),
                   input(
@@ -1031,7 +1031,7 @@ class _EditableWorkbenchState extends State<EditableWorkbench> {
                   for (var i = 0; i < visible.length; i++)
                     _buildRow(
                       visible[i],
-                      openMenuUp: i >= visible.length - 2 && visible.length >= 4,
+                      openMenuUp: i >= visible.length - 3 && visible.length >= 4,
                     ),
               ],
             ),

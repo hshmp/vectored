@@ -4,9 +4,12 @@ import '../components/dart_code_block.dart';
 import '../components/md_button.dart';
 import '../components/md_cascade.dart';
 import '../components/md_icon.dart';
+import '../components/scroll_helper.dart';
 
 class _DocBlock {
-  final String? heading;
+  final String id;
+  final String navLabel;
+  final String heading;
   final List<Component> body;
   final String? codeTitle;
   final String? codeFilename;
@@ -15,7 +18,9 @@ class _DocBlock {
   final List<List<String>>? tableRows;
 
   const _DocBlock({
-    this.heading,
+    required this.id,
+    required this.navLabel,
+    required this.heading,
     required this.body,
     this.codeTitle,
     this.codeFilename,
@@ -25,14 +30,14 @@ class _DocBlock {
   });
 }
 
-class _DocSection {
+class _DocChapter {
   final String id;
   final String title;
   final String icon;
   final List<Component> lead;
   final List<_DocBlock> blocks;
 
-  const _DocSection({
+  const _DocChapter({
     required this.id,
     required this.title,
     required this.icon,
@@ -43,8 +48,8 @@ class _DocSection {
 
 Component _ic(String source) => code(classes: 'md-inline-code', [text(source)]);
 
-final _docSections = [
-  _DocSection(
+final _docChapters = [
+  _DocChapter(
     id: 'getting-started',
     title: 'Getting started',
     icon: 'play_arrow',
@@ -57,6 +62,8 @@ final _docSections = [
     ],
     blocks: [
       _DocBlock(
+        id: 'schema-tables',
+        navLabel: 'Schema and tables',
         heading: 'Declare columns and create a table',
         body: [
           text('Each column carries its Dart type. Passing a '),
@@ -77,12 +84,14 @@ final people = DataFrame.of([
   name.of(['ada', 'grace', 'linus']),
 ]);
 
-people.schema;               // {age: int, name: String}
-people.get(age, 0);          // 36
-people.rowAt(0);             // {age: 36, name: ada}
+people.schema;                // {age: int, name: String}
+people.get(age, 0);           // 36
+people.rowAt(0);              // {age: 36, name: ada}
 people.column(name).toList(); // [ada, grace, linus]''',
       ),
       _DocBlock(
+        id: 'column-types',
+        navLabel: 'Column types',
         heading: 'Column storage types',
         body: [
           text('Pick 32-bit packed columns for speed or 64-bit columns for full precision and timestamps. Mark any column '),
@@ -97,14 +106,14 @@ people.column(name).toList(); // [ada, grace, linus]''',
           ['Column.doubles', '64-bit Float64List', 'Prices, exact decimal math'],
           ['Column.strings', 'Packed UTF-8 bytes + offsets', 'Labels, text search, keys'],
           ['Column.bools', '1-bit Bitset', 'Flags, masks, accepted status'],
-          ['Column.dateTimes / dates / durations', 'Packed 64-bit ints', 'Calendar & time-series queries'],
+          ['Column.dateTimes / dates / durations', 'Packed 64-bit ints', 'Calendar and time-series queries'],
         ],
       ),
     ],
   ),
-  _DocSection(
-    id: 'live-editing',
-    title: 'Live editing & totals',
+  _DocChapter(
+    id: 'live-mutations',
+    title: 'Live mutations',
     icon: 'edit',
     lead: [
       text('Edit cells, append rows, and delete matching rows in place. Tracked totals, live '),
@@ -113,6 +122,8 @@ people.column(name).toList(); // [ada, grace, linus]''',
     ],
     blocks: [
       _DocBlock(
+        id: 'in-place-edits',
+        navLabel: 'In-place edits',
         heading: 'In-place mutations',
         body: [
           text('Use '),
@@ -149,6 +160,8 @@ people.mean(age);  // O(1)
 people.max(age);   // O(1)''',
       ),
       _DocBlock(
+        id: 'selective-tracking',
+        navLabel: 'Selective tracking',
         heading: 'Selective tracking',
         body: [
           text('Numeric columns are tracked lazily on first read. Pass '),
@@ -170,28 +183,26 @@ log.untrack(reading);''',
       ),
     ],
   ),
-  _DocSection(
-    id: 'filtering-sorting',
-    title: 'Filtering & sorting',
+  _DocChapter(
+    id: 'queries',
+    title: 'Queries',
     icon: 'filter_list',
     lead: [
-      text('Build typed conditions straight from column handles with '),
-      _ic('&'),
-      text(', '),
-      _ic('|'),
-      text(', and '),
-      _ic('~'),
-      text('. Use '),
-      _ic('view'),
-      text(' instead of '),
-      _ic('filter'),
-      text(' when you only need to read results without copying.'),
+      text('Build typed predicates directly from column handles, read zero-copy views, and sort or extract top-K rows with explicit null placement.'),
     ],
     blocks: [
       _DocBlock(
+        id: 'filtering-views',
+        navLabel: 'Filtering and views',
         heading: 'Typed conditions and zero-copy views',
         body: [
-          text('Text columns offer '),
+          text('Combine predicates with '),
+          _ic('&'),
+          text(', '),
+          _ic('|'),
+          text(', and '),
+          _ic('~'),
+          text('. Text columns offer '),
           _ic('contains'),
           text(' (plain '),
           _ic('String'),
@@ -201,42 +212,58 @@ log.untrack(reading);''',
           _ic('startsWith'),
           text(', and '),
           _ic('endsWith'),
-          text('. Nullable columns expose '),
-          _ic('isNull'),
-          text(' and '),
-          _ic('isNotNull'),
-          text('; boolean columns expose '),
-          _ic('isTrue'),
-          text(' and '),
-          _ic('isFalse'),
-          text('.'),
+          text('. Use '),
+          _ic('view'),
+          text(' instead of '),
+          _ic('filter'),
+          text(' when you only need read-only aggregates without copying.'),
         ],
-        codeTitle: 'Filter, view, sort, and top-K',
+        codeTitle: 'Typed filters and zero-copy views',
         codeFilename: 'dart',
         snippet: '''final active = people.filter(
   age.gt(30) & name.contains(RegExp(r'^[ab]')),
 );
 
 // Zero-copy view for fast read-only aggregates
-final totalOver30 = people.view(age.gt(30)).sum(age);
-
-// Multi-column stable sort and partial top-K
-final ordered = people.sort([age.desc, name.asc.nullsFirst]);
+final totalOver30 = people.view(age.gt(30)).sum(age);''',
+      ),
+      _DocBlock(
+        id: 'sorting-topk',
+        navLabel: 'Sorting and top-K',
+        heading: 'Multi-column sorting and partial top-K',
+        body: [
+          text('Sort by any combination of columns or virtual expressions using '),
+          _ic('.asc'),
+          text(' and '),
+          _ic('.desc'),
+          text(', with '),
+          _ic('.nullsFirst'),
+          text(' or '),
+          _ic('.nullsLast'),
+          text('. When you only need the first K rows, '),
+          _ic('top'),
+          text(' avoids sorting the rest of the table.'),
+        ],
+        codeTitle: 'Stable sort and partial top-K',
+        codeFilename: 'dart',
+        snippet: '''final ordered = people.sort([age.desc, name.asc.nullsFirst]);
 final youngest5 = people.top(5, [age.asc]);''',
       ),
     ],
   ),
-  _DocSection(
+  _DocChapter(
     id: 'expressions',
-    title: 'Expressions & formulas',
+    title: 'Expressions',
     icon: 'functions',
     lead: [
-      text('Combine columns with normal Dart arithmetic to build virtual '),
+      text('Combine columns with standard Dart arithmetic to build virtual '),
       _ic('Expr<T>'),
-      text(' columns and live derived formulas over aggregates.'),
+      text(' columns and live derived formulas over tracked aggregates.'),
     ],
     blocks: [
       _DocBlock(
+        id: 'virtual-columns',
+        navLabel: 'Virtual columns',
         heading: 'Virtual column math and conditionals',
         body: [
           text('Expressions work anywhere a column works: in '),
@@ -255,7 +282,7 @@ final youngest5 = people.top(5, [age.asc]);''',
           _ic('addColumnFrom'),
           text('.'),
         ],
-        codeTitle: 'Column expressions and derived formulas',
+        codeTitle: 'Virtual expressions and conditionals',
         codeFilename: 'dart',
         snippet: '''final price = Column.doubles('price');
 final qty = Column.ints('qty');
@@ -266,26 +293,39 @@ orders.filter(revenue > 100);
 orders.sort([revenue.desc]);
 
 // Conditional expression and null fallback
-final charged = (revenue * 0.9).where(qty >= 3, otherwise: revenue);
-
-// Live formulas over tracked aggregates
-final spread = price.max() - price.min();
+final charged = (revenue * 0.9).where(qty >= 3, otherwise: revenue);''',
+      ),
+      _DocBlock(
+        id: 'derived-formulas',
+        navLabel: 'Derived formulas',
+        heading: 'Live derived formulas over aggregates',
+        body: [
+          text('Compose tracked column aggregates with arithmetic operators and evaluate them on demand with '),
+          _ic('compute'),
+          text(' in constant time.'),
+        ],
+        codeTitle: 'Tracked aggregate formulas',
+        codeFilename: 'dart',
+        snippet: '''final spread = price.max() - price.min();
 final weightedAvg = revenue.sum() / qty.sum();
+
 orders.compute(spread);
 orders.compute(weightedAvg);''',
       ),
     ],
   ),
-  _DocSection(
-    id: 'indexes-ranges',
-    title: 'Indexes, groups & ranges',
+  _DocChapter(
+    id: 'live-structures',
+    title: 'Live structures',
     icon: 'tune',
     lead: [
-      text('Keep sorted order, grouped aggregations, and arbitrary row-range queries live as mutations arrive.'),
+      text('Keep sorted order, grouped aggregations, and arbitrary row-range queries current automatically as mutations arrive.'),
     ],
     blocks: [
       _DocBlock(
-        heading: 'Live sorted indexes and live groupBy',
+        id: 'sorted-indexes',
+        navLabel: 'Sorted indexes',
+        heading: 'Live sorted indexes',
         body: [
           _ic('DataFrame.index'),
           text(' maintains a live '),
@@ -296,17 +336,25 @@ orders.compute(weightedAvg);''',
           _ic('lowest'),
           text(', and '),
           _ic('between'),
-          text(' views. '),
-          _ic('groupBy(...).live(...)'),
-          text(' updates only the touched group on each edit.'),
+          text(' views as rows change.'),
         ],
-        codeTitle: 'SortedIndex and LiveGroupBy',
+        codeTitle: 'Live SortedIndex views',
         codeFilename: 'dart',
         snippet: '''final leaders = board.index(points);
 leaders.highest(10);
-leaders.between(40, 95);
-
-final average = salary.mean();
+leaders.between(40, 95);''',
+      ),
+      _DocBlock(
+        id: 'live-groupby',
+        navLabel: 'Live groupBy',
+        heading: 'Incremental live groupBy',
+        body: [
+          _ic('groupBy(...).live(...)'),
+          text(' maintains grouped totals and derived group formulas incrementally, updating only the touched group on each edit.'),
+        ],
+        codeTitle: 'LiveGroupBy with derived group formulas',
+        codeFilename: 'dart',
+        snippet: '''final average = salary.mean();
 final byTeam = staff.groupBy([team]).live([
   Agg.count(),
   average,
@@ -317,6 +365,8 @@ staff.set(salary, 0, 125);
 byTeam.toFrame(); // already updated''',
       ),
       _DocBlock(
+        id: 'range-trees',
+        navLabel: 'Range trees',
         heading: 'Segment-tree range queries',
         body: [
           _ic('DataFrame.ranges(agg)'),
@@ -340,9 +390,9 @@ spread.over(0, 10000);''',
       ),
     ],
   ),
-  _DocSection(
-    id: 'monoids-windows',
-    title: 'Monoids & windows',
+  _DocChapter(
+    id: 'algebra',
+    title: 'Algebra',
     icon: 'speed',
     lead: [
       text('Describe custom aggregations by their algebraic laws so '),
@@ -355,9 +405,11 @@ spread.over(0, 10000);''',
     ],
     blocks: [
       _DocBlock(
+        id: 'monoid-hierarchy',
+        navLabel: 'Monoid hierarchy',
         heading: 'Algebraic hierarchy',
         body: [
-          text('The more laws your aggregation satisfies, the cheaper deletes and sliding windows become. Check your laws with '),
+          text('The more laws your aggregation satisfies, the cheaper deletes and sliding windows become. Check your laws in tests with '),
           _ic('Monoids.verify'),
           text('.'),
         ],
@@ -370,15 +422,15 @@ spread.over(0, 10000);''',
         ],
       ),
       _DocBlock(
-        heading: 'Custom CommGroup and steady sliding windows',
+        id: 'custom-aggregates',
+        navLabel: 'Custom aggregates',
+        heading: 'Custom CommGroup aggregates',
         body: [
-          text('Pass '),
-          _ic('steady: true'),
-          text(' to '),
-          _ic('SlidingWindow'),
-          text(' for worst-case O(1) per step via DABA Lite when tail latency matters.'),
+          text('Define an invertible '),
+          _ic('CommGroup'),
+          text(' to track custom counts, moments, or weighted states in O(1) across inserts, edits, and deletes.'),
         ],
-        codeTitle: 'Custom monoid and SlidingWindow',
+        codeTitle: 'Custom CommGroup tracked on a column',
         codeFilename: 'dart',
         snippet: '''final acceptedCount = CommGroup<bool, int, int>.of(
   identity: 0,
@@ -389,9 +441,22 @@ spread.over(0, 10000);''',
 );
 
 runs.track(acceptedCount.over(accepted));
-runs.compute(acceptedCount.over(accepted));
-
-final peak = SlidingWindow(Monoids.max<num>(), steady: true);
+runs.compute(acceptedCount.over(accepted));''',
+      ),
+      _DocBlock(
+        id: 'sliding-windows',
+        navLabel: 'Sliding windows',
+        heading: 'Steady sliding windows',
+        body: [
+          text('Pass '),
+          _ic('steady: true'),
+          text(' to '),
+          _ic('SlidingWindow'),
+          text(' for worst-case O(1) per step via DABA Lite when tail latency matters.'),
+        ],
+        codeTitle: 'Worst-case O(1) SlidingWindow',
+        codeFilename: 'dart',
+        snippet: '''final peak = SlidingWindow(Monoids.max<num>(), steady: true);
 for (final ms in [120, 340, 95, 80]) {
   peak.add(ms);
   if (peak.length > 3) peak.removeOldest();
@@ -400,24 +465,48 @@ peak.result; // 340''',
       ),
     ],
   ),
-  _DocSection(
-    id: 'joins-time',
-    title: 'Joins, multisets & time',
+  _DocChapter(
+    id: 'combining-data',
+    title: 'Combining data',
     icon: 'table_chart',
     lead: [
       text('Hash joins, zero-copy '),
       _ic('concat'),
-      text(', true multiset row algebra (preserving multiplicity), standalone '),
+      text(', multiset row algebra that preserves multiplicity, standalone '),
       _ic('Multiset<T>'),
-      text(', and packed '),
-      _ic('DateTime'),
-      text(' / '),
-      _ic('Duration'),
-      text(' columns.'),
+      text(', and packed temporal columns.'),
     ],
     blocks: [
       _DocBlock(
-        heading: 'Joins and multiset algebra',
+        id: 'hash-joins',
+        navLabel: 'Hash joins',
+        heading: 'Hash joins and anti-joins',
+        body: [
+          text('Control unmatched rows explicitly with '),
+          _ic('Keep.everyLeftRow'),
+          text(', '),
+          _ic('Keep.onlyMatches'),
+          text(', or '),
+          _ic('Keep.everyKey'),
+          text('. Semi-joins and anti-joins compose cleanly with '),
+          _ic('foundIn'),
+          text('.'),
+        ],
+        codeTitle: 'Hash joins and foundIn filters',
+        codeFilename: 'dart',
+        snippet: '''final named = sales.join(
+  customers,
+  on: [customerId],
+  keep: Keep.everyLeftRow,
+);
+
+// Anti-join filter
+sales.filter(~customerId.foundIn(customers));''',
+      ),
+      _DocBlock(
+        id: 'multiset-algebra',
+        navLabel: 'Multiset algebra',
+        heading: 'Multiset row algebra',
         body: [
           text('Tables combine with multiset semantics, not set deduplication: every copy of a row counts. For a row appearing '),
           _ic('a'),
@@ -435,32 +524,40 @@ peak.result; // 340''',
           ['symmetricDifference', 'max(a, b) - min(a, b)', 'Gap between copy counts on either side'],
           ['concat', 'a + b', 'Zero-copy stack keeping every copy'],
         ],
-        codeTitle: 'Joins, multiset ops, and Multiset<T>',
+        codeTitle: 'Multiset table operations',
         codeFilename: 'dart',
-        snippet: '''final named = sales.join(
-  customers,
-  on: [customerId],
-  keep: Keep.everyLeftRow,
-);
-
-// Anti-join filter
-sales.filter(~customerId.foundIn(customers));
-
-// Multiset row operations (counts multiplicity)
-monday.union(tuesday);               // max(a, b)
+        snippet: '''monday.union(tuesday);               // max(a, b)
 monday.intersection(tuesday);        // min(a, b)
 monday.difference(tuesday);          // a - min(a, b)
 monday.symmetricDifference(tuesday); // |a - b|
-monday.distinct(on: [email]);        // explicit deduplication
-
-// Standalone Multiset and ranked stream top-K
-final tags = Multiset.of(['dart', 'flutter', 'dart', 'web']);
+monday.distinct(on: [email]);        // explicit deduplication''',
+      ),
+      _DocBlock(
+        id: 'standalone-multiset',
+        navLabel: 'Standalone Multiset',
+        heading: 'Standalone Multiset and ranked streams',
+        body: [
+          text('Use '),
+          _ic('Multiset<T>'),
+          text(' directly for frequency counting or '),
+          _ic('Multiset.ranked()'),
+          text(' for live top-K queries over changing streams. Extract any column directly via '),
+          _ic('table.multiset(column)'),
+          text('.'),
+        ],
+        codeTitle: 'Multiset<T> and ranked top-K',
+        codeFilename: 'dart',
+        snippet: '''final tags = Multiset.of(['dart', 'flutter', 'dart', 'web']);
 tags['dart']; // 2
+
 final codes = Multiset<int>.ranked()..addAll([500, 404, 500, 200]);
 codes.mostCommon(1); // [(500, 2)]
+
 orders.multiset(country);''',
       ),
       _DocBlock(
+        id: 'temporal-columns',
+        navLabel: 'Temporal columns',
         heading: 'Dates, times, and durations',
         body: [
           text('Extract calendar parts, truncate with '),
@@ -486,9 +583,9 @@ final parsed = raw.toDate(formats: ['yyyy-MM-dd', 'dd/MM/yyyy']);''',
       ),
     ],
   ),
-  _DocSection(
-    id: 'files-parallel',
-    title: 'Files, codecs & parallel',
+  _DocChapter(
+    id: 'storage',
+    title: 'Storage',
     icon: 'description',
     lead: [
       text('Read CSV, JSON, Arrow, Parquet (with pure-Dart Zstd, Snappy, LZ4), and the zero-copy '),
@@ -499,6 +596,8 @@ final parsed = raw.toDate(formats: ['yyyy-MM-dd', 'dd/MM/yyyy']);''',
     ],
     blocks: [
       _DocBlock(
+        id: 'columnar-codecs',
+        navLabel: 'Columnar codecs',
         heading: 'Columnar codecs and the .vctr format',
         body: [
           text('Readers decode straight into typed column sinks with no per-row maps. '),
@@ -519,7 +618,9 @@ onDisk.add((row) => row..set(city, 'rome')..set(temp, 12.5));
 onDisk.saveChanges();''',
       ),
       _DocBlock(
-        heading: 'Multi-core execution & WebAssembly',
+        id: 'parallel-wasm',
+        navLabel: 'Parallel and Wasm',
+        heading: 'Multi-core execution and WebAssembly',
         body: [
           text('On Dart VM and native builds, pass an explicit '),
           _ic('WorkerPool'),
@@ -557,23 +658,62 @@ class DocsPage extends StatefulComponent {
 }
 
 class _DocsPageState extends State<DocsPage> {
-  int _selected = 0;
+  int _selectedChapter = 0;
+  int? _expandedChapter = 0;
+  String? _activeBlockId;
+  bool _mobileNavOpen = false;
   int _switchCount = 0;
 
-  void _selectSection(int index) {
-    if (_selected == index) return;
+  void _onChapterClick(int index) {
+    if (_selectedChapter == index) {
+      setState(() {
+        _expandedChapter = _expandedChapter == index ? null : index;
+      });
+      return;
+    }
     setState(() {
-      _selected = index;
+      _selectedChapter = index;
+      _expandedChapter = index;
+      _activeBlockId = _docChapters[index].blocks.first.id;
+      _mobileNavOpen = false;
       _switchCount++;
     });
+    scrollToTop();
+  }
+
+  void _selectSubheading(int chapterIndex, String blockId) {
+    final switchingChapter = _selectedChapter != chapterIndex;
+    setState(() {
+      _selectedChapter = chapterIndex;
+      _expandedChapter = chapterIndex;
+      _activeBlockId = blockId;
+      _mobileNavOpen = false;
+      if (switchingChapter) _switchCount++;
+    });
+    scrollToElementById(blockId);
+  }
+
+  void _goToChapter(int index) {
+    if (_selectedChapter == index) return;
+    setState(() {
+      _selectedChapter = index;
+      _expandedChapter = index;
+      _activeBlockId = _docChapters[index].blocks.first.id;
+      _mobileNavOpen = false;
+      _switchCount++;
+    });
+    scrollToTop();
   }
 
   @override
   Iterable<Component> build(BuildContext context) sync* {
-    final current = _docSections[_selected];
-    final prevSection = _selected > 0 ? _docSections[_selected - 1] : null;
-    final nextSection =
-        _selected < _docSections.length - 1 ? _docSections[_selected + 1] : null;
+    final current = _docChapters[_selectedChapter];
+    final prevChapter =
+        _selectedChapter > 0 ? _docChapters[_selectedChapter - 1] : null;
+    final nextChapter = _selectedChapter < _docChapters.length - 1
+        ? _docChapters[_selectedChapter + 1]
+        : null;
+    final activeBlockId = _activeBlockId ?? current.blocks.first.id;
 
     final pageCascade = CascadeTrack(stepMs: 65);
     final articleCascade = CascadeTrack(
@@ -597,23 +737,47 @@ class _DocsPageState extends State<DocsPage> {
       div(classes: 'docs-layout', [
         pageCascade.item(
           nav(
-            classes: 'md-card docs-nav',
-            attributes: {'aria-label': 'Documentation sections'},
+            classes: _mobileNavOpen
+                ? 'md-card docs-nav docs-nav--mobile-open'
+                : 'md-card docs-nav',
+            attributes: {'aria-label': 'Documentation chapters'},
             [
-              for (var i = 0; i < _docSections.length; i++)
-                button(
-                  type: ButtonType.button,
-                  classes: i == _selected
-                      ? 'docs-nav__btn docs-nav__btn--active md-ripple-host'
-                      : 'docs-nav__btn md-ripple-host',
-                  events: {
-                    'click': (_) => _selectSection(i),
-                  },
-                  [
-                    MdIcon(_docSections[i].icon, size: 18),
-                    span([text(_docSections[i].title)]),
-                  ],
-                ),
+              button(
+                type: ButtonType.button,
+                classes: 'docs-nav__mobile-bar md-ripple-host',
+                attributes: {
+                  'aria-expanded': '$_mobileNavOpen',
+                },
+                events: {
+                  'click': (_) =>
+                      setState(() => _mobileNavOpen = !_mobileNavOpen),
+                },
+                [
+                  span(classes: 'docs-nav__mobile-current', [
+                    MdIcon(current.icon, size: 18),
+                    span(classes: 'docs-nav__label', [text(current.title)]),
+                  ]),
+                  MdIcon(
+                    'expand_more',
+                    size: 20,
+                    classes: _mobileNavOpen
+                        ? 'docs-nav__chevron docs-nav__chevron--open'
+                        : 'docs-nav__chevron',
+                  ),
+                ],
+              ),
+              div(classes: 'docs-nav__body', [
+                div(classes: 'docs-nav__body-inner', [
+                  for (var i = 0; i < _docChapters.length; i++)
+                    _buildChapterAccordion(
+                      i,
+                      _docChapters[i],
+                      isSelected: i == _selectedChapter,
+                      isExpanded: i == _expandedChapter,
+                      activeBlockId: activeBlockId,
+                    ),
+                ]),
+              ]),
             ],
           ),
         ),
@@ -629,21 +793,21 @@ class _DocsPageState extends State<DocsPage> {
             ]),
             for (final block in current.blocks) _buildBlock(block),
             div(classes: 'docs-pager', [
-              if (prevSection != null)
+              if (prevChapter != null)
                 MdButton(
-                  label: prevSection.title,
+                  label: prevChapter.title,
                   icon: 'chevron_left',
                   variant: MdButtonVariant.outlined,
-                  onPressed: () => _selectSection(_selected - 1),
+                  onPressed: () => _goToChapter(_selectedChapter - 1),
                 )
               else
                 div([]),
-              if (nextSection != null)
+              if (nextChapter != null)
                 MdButton(
-                  label: nextSection.title,
+                  label: nextChapter.title,
                   trailingIcon: 'chevron_right',
                   variant: MdButtonVariant.tonal,
-                  onPressed: () => _selectSection(_selected + 1),
+                  onPressed: () => _goToChapter(_selectedChapter + 1),
                 ),
             ]),
           ]),
@@ -652,9 +816,65 @@ class _DocsPageState extends State<DocsPage> {
     ]);
   }
 
+  Component _buildChapterAccordion(
+    int index,
+    _DocChapter chapter, {
+    required bool isSelected,
+    required bool isExpanded,
+    required String activeBlockId,
+  }) {
+    return div(
+      classes: isExpanded
+          ? 'docs-acc docs-acc--open'
+          : 'docs-acc',
+      [
+        button(
+          type: ButtonType.button,
+          classes: isSelected
+              ? 'docs-acc__trigger docs-acc__trigger--active md-ripple-host'
+              : 'docs-acc__trigger md-ripple-host',
+          attributes: {
+            'aria-expanded': '$isExpanded',
+          },
+          events: {
+            'click': (_) => _onChapterClick(index),
+          },
+          [
+            MdIcon(chapter.icon, size: 18),
+            span(classes: 'docs-nav__label', [text(chapter.title)]),
+            MdIcon(
+              'expand_more',
+              size: 18,
+              classes: isExpanded
+                  ? 'docs-nav__chevron docs-nav__chevron--open'
+                  : 'docs-nav__chevron',
+            ),
+          ],
+        ),
+        div(classes: 'docs-acc__panel', [
+          div(classes: 'docs-acc__list', [
+            for (final block in chapter.blocks)
+              button(
+                type: ButtonType.button,
+                classes: isSelected && activeBlockId == block.id
+                    ? 'docs-acc__sub docs-acc__sub--active md-ripple-host'
+                    : 'docs-acc__sub md-ripple-host',
+                events: {
+                  'click': (_) => _selectSubheading(index, block.id),
+                },
+                [
+                  span(classes: 'docs-nav__label', [text(block.navLabel)]),
+                ],
+              ),
+          ]),
+        ]),
+      ],
+    );
+  }
+
   Component _buildBlock(_DocBlock block) {
-    return section(classes: 'docs-block', [
-      if (block.heading != null) h3(classes: 'docs-block__heading', [text(block.heading!)]),
+    return section(id: block.id, classes: 'docs-block', [
+      h3(classes: 'docs-block__heading', [text(block.heading)]),
       p(classes: 'docs-block__body', block.body),
       if (block.tableHeaders != null && block.tableRows != null)
         div(classes: 'md-card docs-table-wrap', [

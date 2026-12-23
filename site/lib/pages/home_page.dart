@@ -5,6 +5,7 @@ import '../components/dart_code_block.dart';
 import '../components/editable_workbench.dart';
 import '../components/md_cascade.dart';
 import '../components/md_icon.dart';
+import '../theme/site_base.dart';
 
 const _quickStartSnippet = '''final price = Column.doubles('price');
 final qty = Column.ints('qty');
@@ -43,7 +44,7 @@ class HomePage extends StatelessComponent {
             ]),
             div(classes: 'hero__actions', [
               Link(
-                to: '/playground',
+                to: sitePath('/playground'),
                 classes: 'md-btn md-btn--contained md-ripple-host',
                 child: span(
                   styles: Styles(raw: {
@@ -58,7 +59,7 @@ class HomePage extends StatelessComponent {
                 ),
               ),
               Link(
-                to: '/docs',
+                to: sitePath('/docs'),
                 classes: 'md-btn md-btn--outlined md-ripple-host',
                 child: span(
                   styles: Styles(raw: {
@@ -98,7 +99,7 @@ class HomePage extends StatelessComponent {
               ]),
             ]),
             Link(
-              to: '/playground',
+              to: sitePath('/playground'),
               classes: 'md-btn md-btn--text md-ripple-host',
               child: span(
                 styles: Styles(raw: {

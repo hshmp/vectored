@@ -1,6 +1,7 @@
 import 'package:jaspr/jaspr.dart';
 import 'package:jaspr_router/jaspr_router.dart';
 
+import '../theme/site_base.dart';
 import '../theme/theme_controller.dart';
 import 'github_icon.dart';
 import 'md_button.dart';
@@ -96,14 +97,14 @@ class _MdShellState extends State<MdShell> {
             onPressed: () => setState(() => _drawerOpen = true),
           ),
           Link(
-            to: '/',
+            to: sitePath('/'),
             classes: 'md-brand md-ripple-host',
             child: span([text('Vectored')]),
           ),
           nav(classes: 'md-nav', attributes: {'aria-label': 'Primary'}, [
             for (final item in _destinations)
               Link(
-                to: item.path,
+                to: sitePath(item.path),
                 classes: [
                   'md-nav__link',
                   'md-ripple-host',
@@ -174,7 +175,7 @@ class _MdShellState extends State<MdShell> {
           ]),
           for (final item in _destinations)
             Link(
-              to: item.path,
+              to: sitePath(item.path),
               classes: [
                 'md-drawer__item',
                 'md-ripple-host',

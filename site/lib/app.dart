@@ -6,6 +6,7 @@ import 'pages/benchmarks_page.dart';
 import 'pages/docs_page.dart';
 import 'pages/home_page.dart';
 import 'pages/playground_page.dart';
+import 'theme/site_base.dart';
 
 @client
 class App extends StatelessComponent {
@@ -13,37 +14,49 @@ class App extends StatelessComponent {
 
   @override
   Iterable<Component> build(BuildContext context) sync* {
+    final base = siteBasePath;
+
     yield Router(
       routes: [
         ShellRoute(
           builder: (context, state, child) => MdShell(
-            currentPath: state.location,
+            currentPath: stripSiteBase(state.location),
             child: child,
           ),
           routes: [
             Route(
-              path: '/',
+              path: base.isEmpty ? '/' : '$base/',
               title: 'Vectored',
               builder: (context, state) => const HomePage(),
             ),
+            if (base.isNotEmpty)
+              Route(
+                path: base,
+                title: 'Vectored',
+                builder: (context, state) => const HomePage(),
+              ),
             Route(
-              path: '/playground',
+              path: '$base/playground',
               title: 'Playground - Vectored',
               builder: (context, state) => const PlaygroundPage(),
             ),
             Route(
-              path: '/benchmarks',
+              path: '$base/benchmarks',
               title: 'Benchmarks - Vectored',
               builder: (context, state) => const BenchmarksPage(),
             ),
             Route(
-              path: '/docs',
+              path: '$base/docs',
               title: 'Docs - Vectored',
               builder: (context, state) => const DocsPage(),
             ),
           ],
         ),
       ],
+      errorBuilder: (context, state) => const MdShell(
+        currentPath: '/',
+        child: HomePage(),
+      ),
     );
   }
 }

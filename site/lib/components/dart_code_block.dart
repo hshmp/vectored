@@ -263,7 +263,7 @@ class _DartCodeBlockState extends State<DartCodeBlock> {
 
     yield div(classes: 'md-card md-card--elevated hero__code-card', [
       div(classes: 'code-card__header', [
-        span([text(component.title)]),
+        span(classes: 'code-card__title', [text(component.title)]),
         div(classes: 'code-card__meta', [
           if (component.filename != null)
             span(classes: 'md-code code-card__file', [text(component.filename!)]),

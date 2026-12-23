@@ -25,6 +25,7 @@ abstract final class MdTheme {
     'delete',
     'description',
     'edit',
+    'expand_more',
     'filter_list',
     'functions',
     'light_mode',
