@@ -1,262 +1,191 @@
+// Checks plain `//` comments against STYLE.md, and fixes what is safe.
+//
+//   dart run audit/format.dart        # report only
+//   dart run audit/format.dart --fix  # also rewrite files
+//
+// Only the package's own folders are read; site/, vendored code and tool
+// folders are left alone. `///` doc comments, license headers and anything
+// inside strings are never touched. The one fix: decorative dividers go.
+// Spacing is kept, as comments may line up tables. Leading capitals that
+// are not code, and comments that read as sentences, are warnings.
 import 'dart:io';
 
 const String _green = '\x1B[32m';
 const String _yellow = '\x1B[33m';
 const String _reset = '\x1B[0m';
 
+/// The folders read, from the package root.
+const _roots = ['lib', 'test', 'benchmarks', 'example', 'audit'];
+
+/// Folder names never entered.
+const _ignored = {
+  '.git',
+  '.dart_tool',
+  'build',
+  '.idea',
+  '.vscode',
+  'matrix2d_compat',
+};
+
 void main(List<String> args) async {
-  final root = Directory.current;
-  final files = _findDartFiles(root);
+  final fix = args.contains('--fix');
+  final files = _findDartFiles(Directory.current);
   final touched = <String>[];
   final warnings = <String>[];
 
   for (final file in files) {
     final original = await file.readAsString();
-    final updated = _formatFile(original, file.path, warnings);
-    if (updated != original) {
-      await file.writeAsString(updated);
-      touched.add(file.path);
-    }
+    final updated = formatSource(original, _relativePath(file.path), warnings);
+    if (updated == original) continue;
+    touched.add(_relativePath(file.path));
+    if (fix) await file.writeAsString(updated);
   }
 
   if (warnings.isNotEmpty) {
-    stdout.writeln('');
     stdout.writeln('${_yellow}warnings$_reset');
     for (final warning in warnings) {
       stdout.writeln('$_yellow- $warning$_reset');
     }
     stdout.writeln('');
   }
-
-  final countLabel = touched.length == 1
-      ? '1 file touched'
-      : '${touched.length} files touched';
-  stdout.writeln('$_green$countLabel$_reset');
-  if (touched.isNotEmpty) {
-    for (final file in touched) {
-      stdout.writeln('$_green$file$_reset');
-    }
+  for (final path in touched) {
+    stdout.writeln('${fix ? 'fixed' : 'would fix'} $path');
   }
+  final count = touched.length == 1 ? '1 file' : '${touched.length} files';
+  stdout.writeln(fix
+      ? '$_green$count fixed$_reset'
+      : '$_green$count to fix; run with --fix to write$_reset');
 }
 
 List<File> _findDartFiles(Directory root) {
   final candidates = <File>[];
-  final ignored = {
-    '.git',
-    '.dart_tool',
-    'build',
-    '.idea',
-    '.vscode',
-  };
-
-  final stack = <Directory>[root];
+  final stack = [
+    for (final name in _roots) Directory('${root.path}/$name'),
+  ];
   while (stack.isNotEmpty) {
     final current = stack.removeLast();
     if (!current.existsSync()) continue;
-
     for (final entity in current.listSync(followLinks: false)) {
+      final name = entity.path.split(RegExp(r'[\\/]')).last;
       if (entity is Directory) {
-        final name = entity.uri.pathSegments.isNotEmpty
-            ? entity.uri.pathSegments.last
-            : entity.path;
-        if (ignored.contains(name)) continue;
-        stack.add(entity);
-      } else if (entity is File && entity.path.endsWith('.dart')) {
+        if (!_ignored.contains(name)) stack.add(entity);
+      } else if (entity is File && name.endsWith('.dart')) {
         candidates.add(entity);
       }
     }
   }
-
   candidates.sort((a, b) => a.path.compareTo(b.path));
   return candidates;
 }
 
-String _formatFile(String source, String path, List<String> warnings) {
+/// Returns [source] with its plain comments fixed, adding to [warnings]
+/// what needs a person.
+String formatSource(String source, String path, List<String> warnings) {
+  final crlf = source.contains('\r\n');
   final lines = source.replaceAll('\r\n', '\n').split('\n');
+  final scanner = _Scanner();
+  final code = _codeWords(source);
   final output = <String>[];
-
   for (var index = 0; index < lines.length; index++) {
     final line = lines[index];
-    final trimmed = line.trim();
-
-    if (trimmed.isEmpty) {
-      if (output.isNotEmpty && output.last.isNotEmpty) {
-        output.add('');
-      }
+    final at = scanner.commentStart(line);
+    if (at == null) {
+      output.add(line);
       continue;
     }
-
-    final next = _normalizeLine(line, path, index + 1, warnings);
-    if (next != null) {
-      output.add(next);
-    }
+    final fixed = _fixComment(line, at, code, '$path:${index + 1}', warnings);
+    if (fixed != null) output.add(fixed);
   }
-
-  final fixed = _stripEmptyRuns(output);
-  if (fixed.isEmpty) return source;
-  return '${fixed.join('\n')}\n';
+  final result = output.join('\n');
+  return crlf ? result.replaceAll('\n', '\r\n') : result;
 }
 
-String? _normalizeLine(
-  String line,
-  String path,
-  int lineNo,
-  List<String> warnings,
-) {
-  final trimmed = line.trim();
-
-  if (trimmed.startsWith(' // /')){
+/// Fixes the plain comment starting at [at] in [line]; null drops the line.
+String? _fixComment(String line, int at, Set<String> code, String where,
+    List<String> warnings) {
+  final rest = line.substring(at);
+  if (rest.startsWith('///')) return line; // doc comments: sentences allowed
+  final body = rest.substring(2).trim();
+  if (body.isEmpty) return line;
+  if (RegExp(r'^(Copyright|SPDX-License-Identifier)\b').hasMatch(body)) {
     return line;
   }
+  final before = line.substring(0, at);
+  final wholeLine = before.trim().isEmpty;
 
-  if (trimmed.startsWith('/*')) {
-    warnings.add(
-        '${_relativePath(path)}:$lineNo: block comment left unchanged; review manually');
-    return line;
+  if (RegExp(r'^[-=_#*~]{3,}$').hasMatch(body)) {
+    warnings.add('$where: decorative divider');
+    return wholeLine ? null : before.trimRight();
   }
 
-  final trailingCommentMatch = RegExp(r'^(.*?)(\s*//.*)$').firstMatch(line);
-  if (trailingCommentMatch != null) {
-    final prefix = trailingCommentMatch.group(1)!;
-    final commentRaw = trailingCommentMatch.group(2)!.trimLeft();
-    final body = commentRaw.substring(2).trim();
-    if (body.isEmpty) return line;
-
-    if (_isDecorativeComment(body)) {
-      warnings
-          .add('${_relativePath(path)}:$lineNo: decorative comment removed');
-      return prefix.trimRight();
-    }
-
-    final normalized = _normalizeComment(body);
-    if (normalized != body) {
-      return '$prefix // $normalized';
-    }
-
-    if (_isNarrativeComment(body)) {
-      warnings.add(
-          '${_relativePath(path)}:$lineNo: narrative comment may need manual review');
-    }
-
-    return line;
+  // names such as Dart keep their capital, so a capital is only flagged
+  final first = RegExp(r'^([A-Z][a-z]+)\b').firstMatch(body)?.group(1);
+  if (first != null && !code.contains(first)) {
+    warnings.add('$where: starts with "$first"; lower it unless a name');
   }
-
-  if (trimmed.startsWith(' // ')){
-    final body = trimmed.substring(2).trim();
-    if (body.isEmpty) return '';
-
-    if (_isDecorativeComment(body)) {
-      warnings
-          .add('${_relativePath(path)}:$lineNo: decorative comment removed');
-      return null;
-    }
-
-    final normalized = _normalizeComment(body);
-    if (normalized != body) {
-      final indent = line.substring(0, line.indexOf('//'));
-      return '$indent// $normalized';
-    }
-
-    if (_isNarrativeComment(body)) {
-      warnings.add(
-          '${_relativePath(path)}:$lineNo: narrative comment may need manual review');
-    }
-
-    return line;
+  if (RegExp(r'[a-z][.!]$').hasMatch(body) &&
+      !RegExp(r'\b(e\.g|i\.e|etc)\.$').hasMatch(body)) {
+    warnings.add('$where: comment reads as a sentence; STYLE.md wants notes');
   }
-
   return line;
 }
 
-bool _isDecorativeComment(String text) {
-  final t = text.trim();
-  if (t.isEmpty) return true;
-  if (RegExp(r'^[\-=_=#*]+$').hasMatch(t)) return true;
-  if (RegExp(r'^[\-=_=#*]{3,}\s*$').hasMatch(t)) return true;
-  if (RegExp(r'^(?:\d+\.?\s*)?(?:[A-Z0-9\s:/\[\]()\-]+)?$').hasMatch(t) &&
-      t.contains(RegExp(r'[A-Z]{2,}')) &&
-      (t.contains(':') ||
-          t.contains('-') ||
-          t.contains('=') ||
-          t.contains('*'))) {
-    return true;
+/// Words used as identifiers in [source] outside comments and strings, so
+/// a comment starting with one keeps its capital.
+Set<String> _codeWords(String source) {
+  final words = <String>{};
+  final scanner = _Scanner();
+  for (final line in source.replaceAll('\r\n', '\n').split('\n')) {
+    final at = scanner.commentStart(line);
+    final code = at == null ? line : line.substring(0, at);
+    words.addAll(RegExp(r'[A-Za-z_]\w*').allMatches(code).map((m) => m[0]!));
   }
-  return false;
+  return words;
 }
 
-String _normalizeComment(String text) {
-  var value = text.trim();
-  value = value.replaceAll(RegExp(r'\s*[\-_=#*]{3,}\s*'), ' ');
-  value = value.replaceAll(RegExp(r'\s*:\s*'), '; ');
-  value = value.replaceAll(RegExp(r'\s*\(\s*'), '(');
-  value = value.replaceAll(RegExp(r'\s*\)\s*'), ')');
-  value = value.replaceAll(RegExp(r'\s+'), ' ');
+/// Finds where a line's comment starts, skipping strings, including
+/// triple-quoted strings that span lines.
+final class _Scanner {
+  String? _open; // the quote of a string still open from earlier lines
+  bool _raw = false;
 
-  value = value.replaceAllMapped(
-    RegExp(r'\b[A-Z]{2,}\b'),
-    (match) => match.group(0)!.toLowerCase(),
-  );
-
-  value = value.replaceAllMapped(
-    RegExp(r'\b[A-Z][a-z]+\b'),
-    (match) => match.group(0)!.toLowerCase(),
-  );
-
-  value = value.replaceAll(RegExp(r'\s*;\s*'), '; ');
-  value = value.replaceAll(RegExp(r'\s+,\s*'), ', ');
-  value = value.trim();
-  return value;
-}
-
-bool _isNarrativeComment(String text) {
-  final trimmed = text.trim();
-  if (trimmed.isEmpty) return false;
-  final low = trimmed.toLowerCase();
-  if (low.contains(' and ') ||
-      low.contains(' or ') ||
-      low.contains(' but ') ||
-      low.contains(' then ') ||
-      low.contains(' this ') ||
-      low.contains(' that ') ||
-      low.contains(' should ') ||
-      low.contains(' must ') ||
-      low.contains(' always ') ||
-      trimmed.contains('.') ||
-      trimmed.contains('!') ||
-      trimmed.contains('?')) {
-    return true;
-  }
-  return false;
-}
-
-List<String> _stripEmptyRuns(List<String> lines) {
-  final output = <String>[];
-  var sawEmpty = false;
-
-  for (final line in lines) {
-    if (line.trim().isEmpty) {
-      if (!sawEmpty && output.isNotEmpty) {
-        output.add('');
+  /// Where a `//` comment starts in [line], or null when there is none.
+  int? commentStart(String line) {
+    var i = 0;
+    while (i < line.length) {
+      final open = _open;
+      if (open != null) {
+        if (!_raw && line[i] == r'\') {
+          i += 2;
+          continue;
+        }
+        if (line.startsWith(open, i)) {
+          _open = null;
+          i += open.length;
+          continue;
+        }
+        i++;
+        continue;
       }
-      sawEmpty = true;
-      continue;
+      if (line.startsWith('//', i)) return i;
+      if (line.startsWith('/*', i)) return null; // block comments: left alone
+      final char = line[i];
+      if (char == "'" || char == '"') {
+        _raw = i > 0 && line[i - 1] == 'r';
+        final triple = char * 3;
+        _open = line.startsWith(triple, i) ? triple : char;
+        i += _open!.length;
+        continue;
+      }
+      i++;
     }
-
-    output.add(line);
-    sawEmpty = false;
+    // a one-line string never runs past its line
+    if (_open != null && _open!.length == 1) _open = null;
+    return null;
   }
-
-  while (output.isNotEmpty && output.last.trim().isEmpty) {
-    output.removeLast();
-  }
-
-  return output;
 }
 
 String _relativePath(String path) {
   final root = Directory.current.path;
-  if (path.startsWith(root)) {
-    return path.substring(root.length + 1);
-  }
-  return path;
+  return path.startsWith(root) ? path.substring(root.length + 1) : path;
 }
