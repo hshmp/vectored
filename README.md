@@ -53,6 +53,7 @@ rebuild the table and never wait for a recount.
 | Tells you what changed, row by row | ✅ | ❌ | ❌ | ❌ |
 | Windows that drop old rows as new ones arrive | ✅ | ❌ | ❌ | ❌ |
 | Saves append only what changed, crash safe | ✅ | ❌ | ❌ | ❌ |
+| Rules that refuse bad rows: unique keys, checks | ✅ | ❌ | ❌ | ❌ |
 | Read and write Parquet and Arrow | ✅ | ✅ | ✅ | ❌ |
 | Column mistakes caught before running | ✅ | ❌ | ❌ | ❌ |
 | Stack tables without copying | ✅ | ❌ | ✅ | ❌ |
@@ -89,6 +90,7 @@ rebuild the table and never wait for a recount.
 - [Streaming rows in](#streaming-rows-in)
 - [Watching changes](#watching-changes)
 - [Undo and redo](#undo-and-redo)
+- [Rules that refuse bad rows](#rules-that-refuse-bad-rows)
 - [Medians and quantiles](#medians-and-quantiles)
 - [Top values of a stream](#top-values-of-a-stream)
 - [Multisets](#multisets)
@@ -857,6 +859,34 @@ You set how many steps are kept, and a step costs only what it changed: a
 deleted row is a few numbers, an edit its old values. Rows a window lets
 go of are not steps and stay gone, and `compact` clears the history, as
 it moves every row.
+
+## Rules that refuse bad rows
+
+Give a table rules, as a database has, and it refuses any change that
+would break one: a new row, an edit or a streamed batch. The table stays as
+it was, so a mistake is caught where it happens instead of turning up in a
+total later.
+
+```dart
+final sku = Column.strings('sku');
+final stock = Column.ints('stock');
+final items = DataFrame([sku, stock]);
+items.unique([sku]);
+items.require(stock.gte(0), name: 'stock is never negative');
+
+items.add((row) => row..set(sku, 'A1')..set(stock, 5));
+try {
+  items.set(stock, 0, -1);
+} on ConstraintViolation catch (error) {
+  print(error.message); // Editing row 0 would break stock is never negative
+}
+items.get(stock, 0); // 5
+```
+
+`require` takes any condition, so `customer.foundIn(customers)` keeps
+every order pointing at a known customer. Each rule is checked on every
+change, which costs about a microsecond per added row, so add only the
+rules you need; `drop` removes one.
 
 ## Medians and quantiles
 

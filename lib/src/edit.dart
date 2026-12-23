@@ -58,6 +58,16 @@ extension FrameEdits on DataFrame {
       replacements[column.name] = builder.build();
     }
     bool touches(Expr<Object?> source) => replacements.keys.any(source.uses);
+    final rules = constraintRules;
+    if (rules != null) {
+      final after = <Column<Object?>, Object?>{
+        for (final column in schema)
+          column: declared.containsKey(column.name)
+              ? values[schema.indexOf(column)]
+              : column.valueAt(chunk, row),
+      };
+      rules.replace(chunk, row, index, after, check: checksRules);
+    }
     final before = wantsOldValues
         ? {
             for (final column in declared.values)

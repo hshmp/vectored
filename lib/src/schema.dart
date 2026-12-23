@@ -167,6 +167,10 @@ final class RowBuilder {
   /// Meant for use inside Vectored; it may change between versions.
   Map<int, Object?>? edits;
 
+  // set while a table has constraints: the new row's values by column
+  /// Meant for use inside Vectored; it may change between versions.
+  Map<Column<Object?>, Object?>? captured;
+
   /// Meant for use inside Vectored; it may change between versions.
   RowBuilder.internal(this._frame)
       : stamps = List.filled(_frame.schema.length, -1);
@@ -178,6 +182,7 @@ final class RowBuilder {
       edits[index] = value;
       return;
     }
+    captured?[column] = value;
     final builder = _frame.builders[index];
     if (value == null) {
       builder.stageNull();

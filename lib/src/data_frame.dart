@@ -15,6 +15,7 @@ import 'series.dart';
 import 'text_series.dart';
 import 'accurate_sum.dart';
 import 'condition.dart';
+import 'constraint.dart';
 import 'group_by.dart';
 import 'history.dart';
 import 'index.dart';
@@ -99,6 +100,12 @@ class DataFrame {
 
   // set while a window drops rows, which are not steps
   bool _windowing = false;
+
+  // the rules every change keeps; see [require] and [unique]
+  ConstraintRules? _rules;
+
+  // set while undo replays steps, whose states already kept the rules
+  bool _replaying = false;
 
   static int _nextSegmentId = 0;
 
@@ -465,6 +472,8 @@ class DataFrame {
   void add(void Function(RowBuilder row) fill) {
     final row = _rowBuilder ??= RowBuilder.internal(this);
     final generation = ++row.generation;
+    final rules = _rules;
+    final captured = row.captured = rules == null ? null : {};
     fill(row);
     for (var i = 0; i < _builders.length; i++) {
       if (row.stamps[i] == generation) continue;
@@ -474,9 +483,12 @@ class DataFrame {
       }
       _builders[i].stageNull();
     }
+    // columns left unset are missing: absent from [captured]
+    if (rules != null) rules.checkNew(captured!);
     for (final builder in _builders) {
       builder.commit();
     }
+    if (rules != null) rules.added(captured!);
     _hub?.rowsAdded(physicalLength - _deletedCounter, 1);
     _history?.record(AddedRows(_droppedRows + physicalLength, 1));
     _pendingLength++;
@@ -769,6 +781,7 @@ class DataFrame {
   /// kept current.
   void _deleteStored(FrameSegment chunk, int row) {
     if (!_windowing) _history?.record(DeletedRow(chunk.id, row));
+    _rules?.removed(chunk, row);
     final hub = _hub;
     if (hub != null && hub.wantsRows) {
       // the row's live position: live rows before its chunk, then live
@@ -810,6 +823,7 @@ class DataFrame {
   /// kept current: the reverse of [_deleteStored].
   void _restoreStored(FrameSegment chunk, int row) {
     _history?.record(RestoredRow(chunk.id, row));
+    _rules?.restored(chunk, row);
     final deleted = _deleted[chunk.id]!;
     deleted.clear(row);
     if (deleted.count == 0) _deleted.remove(chunk.id);
@@ -879,6 +893,15 @@ class DataFrame {
 
   /// Puts back what [step] did, newest first.
   void _undoStep(List<HistoryOp> step) {
+    _replaying = true;
+    try {
+      _replayStep(step);
+    } finally {
+      _replaying = false;
+    }
+  }
+
+  void _replayStep(List<HistoryOp> step) {
     Int64List? starts; // where each chunk's rows start, by row number
     for (var i = step.length - 1; i >= 0; i--) {
       switch (step[i]) {
@@ -1047,6 +1070,7 @@ class DataFrame {
     _indexes.removeWhere((index) => index.source.uses(column.name));
     _liveGroups.removeWhere((live) => live.uses(column.name));
     _rangeTotals.removeWhere((ranges) => ranges.uses(column.name));
+    _rules?.columnRemoved(column.name);
     _hub?.columnRemoved(column);
     _settle();
   }
@@ -2094,6 +2118,14 @@ extension DataFrameInternals on DataFrame {
   Int32List? get livePrefix => _livePrefix;
   set livePrefix(Int32List? value) => _livePrefix = value;
   WorkerPool? get workers => _workers;
+  ConstraintRules? get constraintRules => _rules;
+  set constraintRules(ConstraintRules? value) => _rules = value;
+
+  /// Whether edits check the rules: not while undo replays a step.
+  bool get checksRules => !_replaying;
+
+  /// Forgets every undo step, after the rules changed.
+  void historyCleared() => _history?.clear();
   set workers(WorkerPool? value) => _workers = value;
 
   void trackDefaults(Expr<Object?> source) {
@@ -2158,6 +2190,7 @@ extension DataFrameInternals on DataFrame {
   /// Writes column-ordered [values] through the typed builders, chunk by
   /// chunk.
   void load(List<List<Object?>> values) {
+    if (_rules != null) throw StateError('Rows loaded here skip the rules');
     final rowCount = values.isEmpty ? 0 : values.first.length;
     for (var start = 0; start < rowCount; start += _chunkSize) {
       final end = (start + _chunkSize).clamp(0, rowCount).toInt();
@@ -2189,6 +2222,7 @@ extension DataFrameInternals on DataFrame {
   /// Tells any watches that [chunk]'s live rows arrived, at the end; call
   /// after its deletes are set.
   void noteArrived(FrameSegment chunk) {
+    _rules?.arrived(chunk, _deleted[chunk.id]);
     _history?.record(
         AddedRows(_droppedRows + physicalLength - chunk.length, chunk.length));
     final hub = _hub;
@@ -2224,6 +2258,7 @@ extension DataFrameInternals on DataFrame {
   /// then watches and the history see the whole batch at once.
   void appendFrame(DataFrame batch) {
     flushPending();
+    _rules?.checkBatch(batch._chunks);
     for (final source in batch._chunks) {
       addChunk({
         for (final column in _schema) column.name: source.columns[column.name]!,

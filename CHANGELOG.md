@@ -20,6 +20,8 @@ First release.
 - **Change notifications:** `watch` a table by columns or row by row,
   delivered each change, each turn, at most every interval or on flush,
   with the old values of what was removed or edited if you ask.
+- **Rules:** `unique` keys and `require` checks refuse any add, edit or
+  streamed batch that would break them.
 - **Undo and redo:** `history` makes every call that changes rows a step,
   undone and redone with everything kept current following.
 - **Files:** read CSV, JSON Lines, Parquet and Arrow; write Parquet and
