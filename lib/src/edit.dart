@@ -89,6 +89,13 @@ extension FrameEdits on DataFrame {
     for (final index in indexes) {
       index.beforeEdit(chunk, row);
     }
+    final spatial = [
+      for (final index in spatialIndexes)
+        if (replacements.keys.any(index.uses)) index,
+    ];
+    for (final index in spatial) {
+      index.onRowLeaving(chunk, row);
+    }
     final liveGroups = [
       for (final live in this.liveGroups)
         if (live.usesAny(replacements.keys)) live,
@@ -121,6 +128,9 @@ extension FrameEdits on DataFrame {
     }
     for (final index in indexes) {
       index.afterEdit(chunk, row);
+    }
+    for (final index in spatial) {
+      index.onRowArrived(chunk, row);
     }
     for (final live in liveGroups) {
       live.onRowAdded(chunk, row);

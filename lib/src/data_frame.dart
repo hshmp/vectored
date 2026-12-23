@@ -35,6 +35,7 @@ import 'read_json.dart';
 import 'read_parquet.dart';
 import 'schema.dart';
 import 'sort.dart';
+import 'spatial_index.dart';
 import 'tracker.dart';
 import 'vectored_file.dart';
 import 'watch.dart';
@@ -61,6 +62,7 @@ class DataFrame {
   final bool _aggregateCaching;
 
   final List<SortedIndex<Object?>> _indexes = [];
+  final List<SpatialIndex> _spatial = [];
 
   // set for tables opened from a .vctr file, so saving appends changes
   VctrOrigin? _vctrOrigin;
@@ -782,6 +784,9 @@ class DataFrame {
   void _deleteStored(FrameSegment chunk, int row) {
     if (!_windowing) _history?.record(DeletedRow(chunk.id, row));
     _rules?.removed(chunk, row);
+    for (final spatial in _spatial) {
+      spatial.onRowLeaving(chunk, row);
+    }
     final hub = _hub;
     if (hub != null && hub.wantsRows) {
       // the row's live position: live rows before its chunk, then live
@@ -826,6 +831,9 @@ class DataFrame {
     _rules?.restored(chunk, row);
     final deleted = _deleted[chunk.id]!;
     deleted.clear(row);
+    for (final spatial in _spatial) {
+      spatial.onRowArrived(chunk, row);
+    }
     if (deleted.count == 0) _deleted.remove(chunk.id);
     final hub = _hub;
     if (hub != null && hub.wantsRows) {
@@ -1071,6 +1079,7 @@ class DataFrame {
     _liveGroups.removeWhere((live) => live.uses(column.name));
     _rangeTotals.removeWhere((ranges) => ranges.uses(column.name));
     _rules?.columnRemoved(column.name);
+    _spatial.removeWhere((index) => index.uses(column.name));
     _hub?.columnRemoved(column);
     _settle();
   }
@@ -2107,6 +2116,10 @@ extension DataFrameInternals on DataFrame {
   Map<Expr<Object?>, ColumnTracking> get tracking => _tracking;
   bool get aggregateCaching => _aggregateCaching;
   List<SortedIndex<Object?>> get indexes => _indexes;
+  List<SpatialIndex> get spatialIndexes => _spatial;
+
+  /// The chunk with segment [id], or null when this table no longer has it.
+  FrameSegment? segmentOrNull(int id) => _segmentOrNull(id);
   VctrOrigin? get vctrOrigin => _vctrOrigin;
   set vctrOrigin(VctrOrigin? value) => _vctrOrigin = value;
   List<LiveGroupBy> get liveGroups => _liveGroups;
@@ -2289,6 +2302,9 @@ extension DataFrameInternals on DataFrame {
     _positionsById = null;
     for (final index in _indexes) {
       index.onChunkAdded(segment);
+    }
+    for (final spatial in _spatial) {
+      spatial.onChunkAdded(segment);
     }
     for (final live in _liveGroups) {
       live.onChunkAdded(segment);

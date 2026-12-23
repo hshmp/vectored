@@ -47,6 +47,7 @@ export 'src/group_by.dart' show GroupBy;
 export 'src/constraint.dart'
     show Constraint, ConstraintViolation, FrameConstraints;
 export 'src/history.dart' show FrameHistory;
+export 'src/spatial_index.dart' show FrameSpatial, SpatialIndex;
 export 'src/ingest.dart' show FrameIngest;
 export 'src/index.dart' show SortedIndex;
 export 'src/join.dart' show Keep, Lookups, SetLogic;

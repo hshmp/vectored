@@ -20,6 +20,8 @@ First release.
 - **Change notifications:** `watch` a table by columns or row by row,
   delivered each change, each turn, at most every interval or on flush,
   with the old values of what was removed or edited if you ask.
+- **Spatial indexes:** `spatialIndex` finds the nearest rows, rows in a
+  box and rows within a distance, kept current as points move.
 - **Rules:** `unique` keys and `require` checks refuse any add, edit or
   streamed batch that would break them.
 - **Undo and redo:** `history` makes every call that changes rows a step,
