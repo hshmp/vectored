@@ -197,13 +197,16 @@ class _MdShellState extends State<MdShell> {
             ),
         ],
       ),
-      main_(classes: 'md-main', [
-        div(
-          key: ValueKey('route-$_routeChangeCount'),
-          classes: _routeChangeCount > 0 ? 'md-route-enter' : null,
-          [component.child],
-        ),
-      ]),
+      main_(
+        classes: _isActive('/docs') ? 'md-main md-main--docs' : 'md-main',
+        [
+          div(
+            key: ValueKey('route-$_routeChangeCount'),
+            classes: _routeChangeCount > 0 ? 'md-route-enter' : null,
+            [component.child],
+          ),
+        ],
+      ),
       footer(classes: 'md-footer', [
         div(classes: 'md-footer__inner', [
           span([text('Vectored running on Jaspr and Dart WebAssembly')]),

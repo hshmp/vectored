@@ -568,6 +568,10 @@ html[data-theme="dark"] .md-theme-toggle .theme-icon-light {
   padding: 36px 24px 72px;
 }
 
+.md-main--docs {
+  max-width: 1480px;
+}
+
 .md-page {
   min-width: 0;
   max-width: 100%;
@@ -2183,17 +2187,61 @@ html.vt-phase-2 .md-cascade {
   background: var(--md-bar-other);
 }
 
-/* Docs Layout & Accordion Navigation */
+/* Docs 3-Column Workspace Layout & Accordion Navigation */
 .docs-layout {
   display: grid;
-  grid-template-columns: 256px minmax(0, 1fr);
-  gap: 24px;
+  grid-template-columns: 244px minmax(0, 1fr) 244px;
+  grid-template-areas:
+    ". header ."
+    "left article right";
+  column-gap: 28px;
+  row-gap: 20px;
   align-items: start;
 }
 
-.docs-layout > .md-cascade:first-child {
+.docs-slot--header {
+  grid-area: header;
+  min-width: 0;
+}
+
+.docs-slot--left {
+  grid-area: left;
   position: sticky;
   top: 84px;
+  min-width: 0;
+}
+
+.docs-slot--article {
+  grid-area: article;
+  min-width: 0;
+}
+
+.docs-slot--right {
+  grid-area: right;
+  position: sticky;
+  top: 84px;
+  min-width: 0;
+}
+
+.docs-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: calc(100vh - 104px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.docs-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.docs-page__header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .docs-nav {
@@ -2202,6 +2250,105 @@ html.vt-phase-2 .md-cascade {
   flex-direction: column;
   min-width: 0;
   max-width: 100%;
+}
+
+.docs-toc {
+  padding: 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.docs-toc__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 6px 8px;
+  border-bottom: 1px solid var(--md-divider);
+}
+
+.docs-toc__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--md-ink);
+  white-space: nowrap;
+}
+
+.docs-toc__count {
+  font-size: 12px;
+  color: var(--md-ink-muted);
+  white-space: nowrap;
+}
+
+.docs-toc__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.docs-toc__item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px 0 12px;
+  border: 0;
+  border-left: 2px solid var(--md-divider);
+  border-radius: 0 var(--md-radius) var(--md-radius) 0;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+  white-space: nowrap;
+  color: var(--md-ink-secondary);
+  cursor: pointer;
+  transition:
+    color 160ms var(--md-ease),
+    border-color 160ms var(--md-ease),
+    background-color 160ms var(--md-ease);
+}
+
+.docs-toc__item:hover {
+  color: var(--md-ink);
+  border-left-color: var(--md-border);
+}
+
+.docs-toc__item--active {
+  color: var(--md-primary);
+  border-left-color: var(--md-primary);
+  font-weight: 500;
+}
+
+.docs-toc__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.docs-toc__link {
+  display: flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--md-radius);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--md-ink-secondary);
+  transition: color 160ms var(--md-ease), background-color 160ms var(--md-ease);
+}
+
+.docs-toc__link:hover {
+  color: var(--md-primary);
+}
+
+.docs-toc__link-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
 }
 
 .docs-nav__mobile-bar {
@@ -2499,6 +2646,20 @@ html.vt-phase-2 .md-cascade {
 }
 
 /* Responsive */
+@media (max-width: 1240px) {
+  .docs-layout {
+    grid-template-columns: 244px minmax(0, 1fr);
+    grid-template-areas:
+      ". header"
+      "left article";
+    column-gap: 24px;
+  }
+
+  .docs-slot--right {
+    display: none;
+  }
+}
+
 @media (max-width: 1020px) {
   .table-wrap {
     overflow-x: auto;
@@ -2516,13 +2677,27 @@ html.vt-phase-2 .md-cascade {
   }
 
   .workbench__panels,
-  .feature-grid,
-  .docs-layout {
+  .feature-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .docs-layout > .md-cascade:first-child {
+  .docs-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "header"
+      "left"
+      "article";
+    row-gap: 16px;
+  }
+
+  .docs-slot--left,
+  .docs-slot--right {
     position: static;
+  }
+
+  .docs-rail {
+    max-height: none;
+    overflow: visible;
   }
 
   .docs-nav {

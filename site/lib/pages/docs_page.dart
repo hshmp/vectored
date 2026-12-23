@@ -1,14 +1,15 @@
 import 'package:jaspr/jaspr.dart';
+import 'package:jaspr_router/jaspr_router.dart';
 
 import '../components/dart_code_block.dart';
 import '../components/md_button.dart';
 import '../components/md_cascade.dart';
 import '../components/md_icon.dart';
 import '../components/scroll_helper.dart';
+import '../theme/site_base.dart';
 
 class _DocBlock {
   final String id;
-  final String navLabel;
   final String heading;
   final List<Component> body;
   final String? codeTitle;
@@ -19,7 +20,6 @@ class _DocBlock {
 
   const _DocBlock({
     required this.id,
-    required this.navLabel,
     required this.heading,
     required this.body,
     this.codeTitle,
@@ -63,8 +63,7 @@ final _docChapters = [
     blocks: [
       _DocBlock(
         id: 'schema-tables',
-        navLabel: 'Schema and tables',
-        heading: 'Declare columns and create a table',
+        heading: 'Schema and tables',
         body: [
           text('Each column carries its Dart type. Passing a '),
           _ic('String'),
@@ -91,7 +90,6 @@ people.column(name).toList(); // [ada, grace, linus]''',
       ),
       _DocBlock(
         id: 'column-types',
-        navLabel: 'Column types',
         heading: 'Column storage types',
         body: [
           text('Pick 32-bit packed columns for speed or 64-bit columns for full precision and timestamps. Mark any column '),
@@ -122,8 +120,7 @@ people.column(name).toList(); // [ada, grace, linus]''',
     ],
     blocks: [
       _DocBlock(
-        id: 'in-place-edits',
-        navLabel: 'In-place edits',
+        id: 'in-place-mutations',
         heading: 'In-place mutations',
         body: [
           text('Use '),
@@ -161,7 +158,6 @@ people.max(age);   // O(1)''',
       ),
       _DocBlock(
         id: 'selective-tracking',
-        navLabel: 'Selective tracking',
         heading: 'Selective tracking',
         body: [
           text('Numeric columns are tracked lazily on first read. Pass '),
@@ -193,8 +189,7 @@ log.untrack(reading);''',
     blocks: [
       _DocBlock(
         id: 'filtering-views',
-        navLabel: 'Filtering and views',
-        heading: 'Typed conditions and zero-copy views',
+        heading: 'Filtering and views',
         body: [
           text('Combine predicates with '),
           _ic('&'),
@@ -229,8 +224,7 @@ final totalOver30 = people.view(age.gt(30)).sum(age);''',
       ),
       _DocBlock(
         id: 'sorting-topk',
-        navLabel: 'Sorting and top-K',
-        heading: 'Multi-column sorting and partial top-K',
+        heading: 'Sorting and top-K',
         body: [
           text('Sort by any combination of columns or virtual expressions using '),
           _ic('.asc'),
@@ -263,8 +257,7 @@ final youngest5 = people.top(5, [age.asc]);''',
     blocks: [
       _DocBlock(
         id: 'virtual-columns',
-        navLabel: 'Virtual columns',
-        heading: 'Virtual column math and conditionals',
+        heading: 'Virtual columns',
         body: [
           text('Expressions work anywhere a column works: in '),
           _ic('filter'),
@@ -297,8 +290,7 @@ final charged = (revenue * 0.9).where(qty >= 3, otherwise: revenue);''',
       ),
       _DocBlock(
         id: 'derived-formulas',
-        navLabel: 'Derived formulas',
-        heading: 'Live derived formulas over aggregates',
+        heading: 'Derived formulas',
         body: [
           text('Compose tracked column aggregates with arithmetic operators and evaluate them on demand with '),
           _ic('compute'),
@@ -324,8 +316,7 @@ orders.compute(weightedAvg);''',
     blocks: [
       _DocBlock(
         id: 'sorted-indexes',
-        navLabel: 'Sorted indexes',
-        heading: 'Live sorted indexes',
+        heading: 'Sorted indexes',
         body: [
           _ic('DataFrame.index'),
           text(' maintains a live '),
@@ -346,8 +337,7 @@ leaders.between(40, 95);''',
       ),
       _DocBlock(
         id: 'live-groupby',
-        navLabel: 'Live groupBy',
-        heading: 'Incremental live groupBy',
+        heading: 'Live groupBy',
         body: [
           _ic('groupBy(...).live(...)'),
           text(' maintains grouped totals and derived group formulas incrementally, updating only the touched group on each edit.'),
@@ -366,8 +356,7 @@ byTeam.toFrame(); // already updated''',
       ),
       _DocBlock(
         id: 'range-trees',
-        navLabel: 'Range trees',
-        heading: 'Segment-tree range queries',
+        heading: 'Range trees',
         body: [
           _ic('DataFrame.ranges(agg)'),
           text(' backs any aggregation with a '),
@@ -405,8 +394,7 @@ spread.over(0, 10000);''',
     ],
     blocks: [
       _DocBlock(
-        id: 'monoid-hierarchy',
-        navLabel: 'Monoid hierarchy',
+        id: 'algebraic-hierarchy',
         heading: 'Algebraic hierarchy',
         body: [
           text('The more laws your aggregation satisfies, the cheaper deletes and sliding windows become. Check your laws in tests with '),
@@ -423,8 +411,7 @@ spread.over(0, 10000);''',
       ),
       _DocBlock(
         id: 'custom-aggregates',
-        navLabel: 'Custom aggregates',
-        heading: 'Custom CommGroup aggregates',
+        heading: 'Custom aggregates',
         body: [
           text('Define an invertible '),
           _ic('CommGroup'),
@@ -445,8 +432,7 @@ runs.compute(acceptedCount.over(accepted));''',
       ),
       _DocBlock(
         id: 'sliding-windows',
-        navLabel: 'Sliding windows',
-        heading: 'Steady sliding windows',
+        heading: 'Sliding windows',
         body: [
           text('Pass '),
           _ic('steady: true'),
@@ -479,8 +465,7 @@ peak.result; // 340''',
     blocks: [
       _DocBlock(
         id: 'hash-joins',
-        navLabel: 'Hash joins',
-        heading: 'Hash joins and anti-joins',
+        heading: 'Hash joins',
         body: [
           text('Control unmatched rows explicitly with '),
           _ic('Keep.everyLeftRow'),
@@ -505,8 +490,7 @@ sales.filter(~customerId.foundIn(customers));''',
       ),
       _DocBlock(
         id: 'multiset-algebra',
-        navLabel: 'Multiset algebra',
-        heading: 'Multiset row algebra',
+        heading: 'Multiset algebra',
         body: [
           text('Tables combine with multiset semantics, not set deduplication: every copy of a row counts. For a row appearing '),
           _ic('a'),
@@ -534,8 +518,7 @@ monday.distinct(on: [email]);        // explicit deduplication''',
       ),
       _DocBlock(
         id: 'standalone-multiset',
-        navLabel: 'Standalone Multiset',
-        heading: 'Standalone Multiset and ranked streams',
+        heading: 'Standalone Multiset',
         body: [
           text('Use '),
           _ic('Multiset<T>'),
@@ -556,9 +539,8 @@ codes.mostCommon(1); // [(500, 2)]
 orders.multiset(country);''',
       ),
       _DocBlock(
-        id: 'temporal-columns',
-        navLabel: 'Temporal columns',
-        heading: 'Dates, times, and durations',
+        id: 'dates-durations',
+        heading: 'Dates and durations',
         body: [
           text('Extract calendar parts, truncate with '),
           _ic('startOf'),
@@ -597,8 +579,7 @@ final parsed = raw.toDate(formats: ['yyyy-MM-dd', 'dd/MM/yyyy']);''',
     blocks: [
       _DocBlock(
         id: 'columnar-codecs',
-        navLabel: 'Columnar codecs',
-        heading: 'Columnar codecs and the .vctr format',
+        heading: 'Columnar codecs',
         body: [
           text('Readers decode straight into typed column sinks with no per-row maps. '),
           _ic('.vctr'),
@@ -618,9 +599,8 @@ onDisk.add((row) => row..set(city, 'rome')..set(temp, 12.5));
 onDisk.saveChanges();''',
       ),
       _DocBlock(
-        id: 'parallel-wasm',
-        navLabel: 'Parallel and Wasm',
-        heading: 'Multi-core execution and WebAssembly',
+        id: 'multicore-wasm',
+        heading: 'Multi-core and Wasm',
         body: [
           text('On Dart VM and native builds, pass an explicit '),
           _ic('WorkerPool'),
@@ -663,6 +643,30 @@ class _DocsPageState extends State<DocsPage> {
   String? _activeBlockId;
   bool _mobileNavOpen = false;
   int _switchCount = 0;
+  void Function()? _disposeScrollSpy;
+
+  @override
+  void initState() {
+    super.initState();
+    _bindScrollSpy();
+  }
+
+  @override
+  void dispose() {
+    _disposeScrollSpy?.call();
+    super.dispose();
+  }
+
+  void _bindScrollSpy() {
+    _disposeScrollSpy?.call();
+    final ids = [
+      for (final b in _docChapters[_selectedChapter].blocks) b.id,
+    ];
+    _disposeScrollSpy = observeDocSections(ids, (activeId) {
+      if (!mounted || _activeBlockId == activeId) return;
+      setState(() => _activeBlockId = activeId);
+    });
+  }
 
   void _onChapterClick(int index) {
     if (_selectedChapter == index) {
@@ -678,6 +682,7 @@ class _DocsPageState extends State<DocsPage> {
       _mobileNavOpen = false;
       _switchCount++;
     });
+    _bindScrollSpy();
     scrollToTop();
   }
 
@@ -690,6 +695,9 @@ class _DocsPageState extends State<DocsPage> {
       _mobileNavOpen = false;
       if (switchingChapter) _switchCount++;
     });
+    if (switchingChapter) {
+      _bindScrollSpy();
+    }
     scrollToElementById(blockId);
   }
 
@@ -702,6 +710,7 @@ class _DocsPageState extends State<DocsPage> {
       _mobileNavOpen = false;
       _switchCount++;
     });
+    _bindScrollSpy();
     scrollToTop();
   }
 
@@ -721,10 +730,10 @@ class _DocsPageState extends State<DocsPage> {
       stepMs: 55,
     );
 
-    yield div(classes: 'md-page', [
-      pageCascade.item(
-        div(classes: 'section__header', [
-          div([
+    yield div(classes: 'md-page docs-page', [
+      div(classes: 'docs-layout', [
+        pageCascade.item(
+          div(classes: 'docs-page__header', [
             h1(classes: 'section__title', [text('Documentation')]),
             p(classes: 'section__desc', [
               text('Core concepts, live data structures, codecs, and reference patterns for '),
@@ -732,60 +741,65 @@ class _DocsPageState extends State<DocsPage> {
               text('.'),
             ]),
           ]),
-        ]),
-      ),
-      div(classes: 'docs-layout', [
+          classes: 'docs-slot--header',
+        ),
         pageCascade.item(
-          nav(
-            classes: _mobileNavOpen
-                ? 'md-card docs-nav docs-nav--mobile-open'
-                : 'md-card docs-nav',
+          aside(
+            classes: 'docs-rail docs-rail--left',
             attributes: {'aria-label': 'Documentation chapters'},
             [
-              button(
-                type: ButtonType.button,
-                classes: 'docs-nav__mobile-bar md-ripple-host',
-                attributes: {
-                  'aria-expanded': '$_mobileNavOpen',
-                },
-                events: {
-                  'click': (_) =>
-                      setState(() => _mobileNavOpen = !_mobileNavOpen),
-                },
+              nav(
+                classes: _mobileNavOpen
+                    ? 'md-card docs-nav docs-nav--mobile-open'
+                    : 'md-card docs-nav',
                 [
-                  span(classes: 'docs-nav__mobile-current', [
-                    MdIcon(current.icon, size: 18),
-                    span(classes: 'docs-nav__label', [text(current.title)]),
-                  ]),
-                  MdIcon(
-                    'expand_more',
-                    size: 20,
-                    classes: _mobileNavOpen
-                        ? 'docs-nav__chevron docs-nav__chevron--open'
-                        : 'docs-nav__chevron',
+                  button(
+                    type: ButtonType.button,
+                    classes: 'docs-nav__mobile-bar md-ripple-host',
+                    attributes: {
+                      'aria-expanded': '$_mobileNavOpen',
+                    },
+                    events: {
+                      'click': (_) =>
+                          setState(() => _mobileNavOpen = !_mobileNavOpen),
+                    },
+                    [
+                      span(classes: 'docs-nav__mobile-current', [
+                        MdIcon(current.icon, size: 18),
+                        span(classes: 'docs-nav__label', [text(current.title)]),
+                      ]),
+                      MdIcon(
+                        'expand_more',
+                        size: 20,
+                        classes: _mobileNavOpen
+                            ? 'docs-nav__chevron docs-nav__chevron--open'
+                            : 'docs-nav__chevron',
+                      ),
+                    ],
                   ),
+                  div(classes: 'docs-nav__body', [
+                    div(classes: 'docs-nav__body-inner', [
+                      for (var i = 0; i < _docChapters.length; i++)
+                        _buildChapterAccordion(
+                          i,
+                          _docChapters[i],
+                          isSelected: i == _selectedChapter,
+                          isExpanded: i == _expandedChapter,
+                          activeBlockId: activeBlockId,
+                        ),
+                    ]),
+                  ]),
                 ],
               ),
-              div(classes: 'docs-nav__body', [
-                div(classes: 'docs-nav__body-inner', [
-                  for (var i = 0; i < _docChapters.length; i++)
-                    _buildChapterAccordion(
-                      i,
-                      _docChapters[i],
-                      isSelected: i == _selectedChapter,
-                      isExpanded: i == _expandedChapter,
-                      activeBlockId: activeBlockId,
-                    ),
-                ]),
-              ]),
             ],
           ),
+          classes: 'docs-slot--left',
         ),
         article(
           key: ValueKey('${current.id}-$_switchCount'),
           classes: _switchCount > 0
-              ? 'md-card md-card--elevated docs-article md-cascade-play'
-              : 'md-card md-card--elevated docs-article',
+              ? 'md-card md-card--elevated docs-article docs-slot--article md-cascade-play'
+              : 'md-card md-card--elevated docs-article docs-slot--article',
           articleCascade.items([
             div(classes: 'docs-article__header', [
               h2([text(current.title)]),
@@ -812,6 +826,74 @@ class _DocsPageState extends State<DocsPage> {
             ]),
           ]),
         ),
+        pageCascade.item(
+          aside(
+            classes: 'docs-rail docs-rail--right',
+            attributes: {'aria-label': 'On this page'},
+            [
+              div(classes: 'md-card docs-toc', [
+                div(classes: 'docs-toc__head', [
+                  span(classes: 'docs-toc__title', [text('On this page')]),
+                  span(classes: 'num docs-toc__count', [
+                    text('${_selectedChapter + 1}/${_docChapters.length}'),
+                  ]),
+                ]),
+                div(classes: 'docs-toc__list', [
+                  for (final block in current.blocks)
+                    button(
+                      type: ButtonType.button,
+                      classes: activeBlockId == block.id
+                          ? 'docs-toc__item docs-toc__item--active md-ripple-host'
+                          : 'docs-toc__item md-ripple-host',
+                      events: {
+                        'click': (_) =>
+                            _selectSubheading(_selectedChapter, block.id),
+                      },
+                      [
+                        span(classes: 'docs-nav__label', [text(block.heading)]),
+                      ],
+                    ),
+                ]),
+              ]),
+              div(classes: 'md-card docs-toc docs-toc--links', [
+                div(classes: 'docs-toc__head', [
+                  span(classes: 'docs-toc__title', [text('Explore')]),
+                ]),
+                div(classes: 'docs-toc__actions', [
+                  Link(
+                    to: sitePath('/playground'),
+                    classes: 'docs-toc__link md-ripple-host',
+                    child: span(classes: 'docs-toc__link-inner', [
+                      const MdIcon('play_arrow', size: 17),
+                      span(classes: 'docs-nav__label', [text('Live playground')]),
+                    ]),
+                  ),
+                  Link(
+                    to: sitePath('/benchmarks'),
+                    classes: 'docs-toc__link md-ripple-host',
+                    child: span(classes: 'docs-toc__link-inner', [
+                      const MdIcon('bar_chart', size: 17),
+                      span(classes: 'docs-nav__label', [text('Benchmarks')]),
+                    ]),
+                  ),
+                  a(
+                    href: 'https://github.com/hshmp/vectored',
+                    target: Target.blank,
+                    attributes: {'rel': 'noopener noreferrer'},
+                    classes: 'docs-toc__link md-ripple-host',
+                    [
+                      span(classes: 'docs-toc__link-inner', [
+                        const MdIcon('arrow_forward', size: 17),
+                        span(classes: 'docs-nav__label', [text('Source on GitHub')]),
+                      ]),
+                    ],
+                  ),
+                ]),
+              ]),
+            ],
+          ),
+          classes: 'docs-slot--right',
+        ),
       ]),
     ]);
   }
@@ -824,9 +906,7 @@ class _DocsPageState extends State<DocsPage> {
     required String activeBlockId,
   }) {
     return div(
-      classes: isExpanded
-          ? 'docs-acc docs-acc--open'
-          : 'docs-acc',
+      classes: isExpanded ? 'docs-acc docs-acc--open' : 'docs-acc',
       [
         button(
           type: ButtonType.button,
@@ -863,7 +943,7 @@ class _DocsPageState extends State<DocsPage> {
                   'click': (_) => _selectSubheading(index, block.id),
                 },
                 [
-                  span(classes: 'docs-nav__label', [text(block.navLabel)]),
+                  span(classes: 'docs-nav__label', [text(block.heading)]),
                 ],
               ),
           ]),

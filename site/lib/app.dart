@@ -25,31 +25,52 @@ class App extends StatelessComponent {
           ),
           routes: [
             Route(
-              path: base.isEmpty ? '/' : '$base/',
+              path: '/',
               title: 'Vectored',
               builder: (context, state) => const HomePage(),
             ),
-            if (base.isNotEmpty)
+            Route(
+              path: '/playground',
+              title: 'Playground - Vectored',
+              builder: (context, state) => const PlaygroundPage(),
+            ),
+            Route(
+              path: '/benchmarks',
+              title: 'Benchmarks - Vectored',
+              builder: (context, state) => const BenchmarksPage(),
+            ),
+            Route(
+              path: '/docs',
+              title: 'Docs - Vectored',
+              builder: (context, state) => const DocsPage(),
+            ),
+            if (base.isNotEmpty) ...[
+              Route(
+                path: '$base/',
+                title: 'Vectored',
+                builder: (context, state) => const HomePage(),
+              ),
               Route(
                 path: base,
                 title: 'Vectored',
                 builder: (context, state) => const HomePage(),
               ),
-            Route(
-              path: '$base/playground',
-              title: 'Playground - Vectored',
-              builder: (context, state) => const PlaygroundPage(),
-            ),
-            Route(
-              path: '$base/benchmarks',
-              title: 'Benchmarks - Vectored',
-              builder: (context, state) => const BenchmarksPage(),
-            ),
-            Route(
-              path: '$base/docs',
-              title: 'Docs - Vectored',
-              builder: (context, state) => const DocsPage(),
-            ),
+              Route(
+                path: '$base/playground',
+                title: 'Playground - Vectored',
+                builder: (context, state) => const PlaygroundPage(),
+              ),
+              Route(
+                path: '$base/benchmarks',
+                title: 'Benchmarks - Vectored',
+                builder: (context, state) => const BenchmarksPage(),
+              ),
+              Route(
+                path: '$base/docs',
+                title: 'Docs - Vectored',
+                builder: (context, state) => const DocsPage(),
+              ),
+            ],
           ],
         ),
       ],
