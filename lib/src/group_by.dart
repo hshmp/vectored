@@ -1179,6 +1179,30 @@ final class SumAccumulator extends Accumulator {
     }
   }
 
+  /// Adds one [value] to [group]'s sum, or takes it away when [remove]
+  /// is set, as live groups do row by row.
+  void addValue(int group, Object value, int groupCount,
+      {bool remove = false}) {
+    _counts = growInts(_counts, groupCount);
+    _wholeSums = growInts(_wholeSums, groupCount);
+    _decimalTotals = growDoubles(_decimalTotals, 2 * groupCount);
+    _counts[group] += remove ? -1 : 1;
+    if (whole) {
+      _wholeSums[group] += remove ? -(value as int) : value as int;
+    } else {
+      final at = group << 1;
+      final sum = _decimalTotals[at];
+      final added = remove ? -(value as double) : value as double;
+      final total = sum + added;
+      _decimalTotals[at + 1] += lostAdding(sum, added, total);
+      _decimalTotals[at] = total;
+    }
+  }
+
+  /// Each group's count of values.
+  Int64List counts(int groupCount) => Int64List.sublistView(
+      _counts = growInts(_counts, groupCount), 0, groupCount);
+
   @override
   List<Object?> finish(int groupCount, List<FrameSegment> chunks) {
     final counts = growInts(_counts, groupCount);

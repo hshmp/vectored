@@ -1,7 +1,6 @@
 // Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import 'dart:convert';
 import 'dart:typed_data';
 import 'bitset.dart';
 import 'double_tensor.dart';
@@ -808,12 +807,6 @@ final class TextSink extends ColumnSink {
     }
     _used = used;
     length += count;
-  }
-
-  /// Adds [text].
-  void addString(String text) {
-    final bytes = utf8.encode(text);
-    addBytes(bytes, 0, bytes.length);
   }
 
   /// Adds one byte to the text being built; finish it with [endText].

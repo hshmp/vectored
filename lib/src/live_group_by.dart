@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'bitset.dart';
 import 'running_quantile.dart';
 import 'series.dart';
-import 'accurate_sum.dart';
 import 'group_by.dart';
 import 'derived.dart';
 import 'expr.dart';
@@ -339,105 +338,36 @@ final class _LiveRowCount implements LiveAgg {
 /// Built-in sum and mean: typed arrays, exact for whole numbers.
 final class _LiveSum implements LiveAgg {
   final Expr<Object?> source;
-  final bool whole;
-  final bool mean;
 
   // answer with the per-group value counts instead of the sums
   final bool counting;
-  Int64List _wholeSums = Int64List(0);
-  // each group's sum and dropped error, side by side
-  Float64List _decimalTotals = Float64List(0);
-  Int64List _counts = Int64List(0);
+  final SumAccumulator _sums;
 
   _LiveSum(this.source,
-      {required this.whole, required this.mean, this.counting = false});
+      {required bool whole, required bool mean, this.counting = false})
+      : _sums = SumAccumulator(whole: whole, mean: mean);
 
   @override
   void addChunk(Series<Object?>? values, FrameSegment chunk, Int32List ids,
-      int groupCount) {
-    final series = values!;
-    final nulls = series.nulls;
-    final counts = _counts = growInts(_counts, groupCount);
-    if (whole) {
-      final sums = _wholeSums = growInts(_wholeSums, groupCount);
-      switch (series) {
-        case IntSeries(:final tensor):
-          sumInts(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
-        case LongSeries(:final tensor):
-          sumLongs(tensor.buffer, tensor.offset, ids, nulls, sums, counts);
-        default:
-          throw StateError('Not a whole-number series');
-      }
-    } else {
-      final totals =
-          _decimalTotals = growDoubles(_decimalTotals, 2 * groupCount);
-      switch (series) {
-        case FloatSeries(:final tensor):
-          sumFloats(tensor.buffer, tensor.offset, ids, nulls, totals, counts);
-        case DoubleSeries(:final tensor):
-          sumDoubles(tensor.buffer, tensor.offset, ids, nulls, totals, counts);
-        default:
-          throw StateError('Not a decimal series');
-      }
-    }
-  }
+          int groupCount) =>
+      _sums.add(values, ids, groupCount, 0);
 
   @override
   void remove(FrameSegment chunk, int row, int group, Int32List ids) {
     final value = source.valueAt(chunk, row);
-    if (value == null) return;
-    _counts[group]--;
-    if (whole) {
-      _wholeSums[group] -= value as int;
-    } else {
-      _addDecimal(group, -(value as double));
-    }
+    if (value != null) _sums.addValue(group, value, 0, remove: true);
   }
 
   @override
   void addRow(
       FrameSegment chunk, int row, int group, Int32List ids, int groupCount) {
-    final counts = _counts = growInts(_counts, groupCount);
-    _wholeSums = growInts(_wholeSums, groupCount);
-    _decimalTotals = growDoubles(_decimalTotals, 2 * groupCount);
     final value = source.valueAt(chunk, row);
-    if (value == null) return;
-    counts[group]++;
-    if (whole) {
-      _wholeSums[group] += value as int;
-    } else {
-      _addDecimal(group, value as double);
-    }
-  }
-
-  /// Adds [value] to [group]'s decimal sum, keeping the dropped error.
-  void _addDecimal(int group, double value) {
-    final at = group << 1;
-    final sum = _decimalTotals[at];
-    final total = sum + value;
-    _decimalTotals[at + 1] += lostAdding(sum, value, total);
-    _decimalTotals[at] = total;
+    if (value != null) _sums.addValue(group, value, groupCount);
   }
 
   @override
-  List<Object?> results(int groupCount, LiveGroupBy owner) {
-    final counts = _counts = growInts(_counts, groupCount);
-    final wholeSums = _wholeSums = growInts(_wholeSums, groupCount);
-    _decimalTotals = growDoubles(_decimalTotals, 2 * groupCount);
-    if (counting) return Int64List.sublistView(counts, 0, groupCount);
-    final decimalSums = withErrors(_decimalTotals, whole ? 0 : groupCount);
-    if (!mean) {
-      return whole
-          ? Int64List.sublistView(wholeSums, 0, groupCount)
-          : decimalSums;
-    }
-    return [
-      for (var group = 0; group < groupCount; group++)
-        counts[group] == 0
-            ? null
-            : (whole ? wholeSums[group] : decimalSums[group]) / counts[group],
-    ];
-  }
+  List<Object?> results(int groupCount, LiveGroupBy owner) =>
+      counting ? _sums.counts(groupCount) : _sums.finish(groupCount, const []);
 }
 
 /// Any [CommGroup]: one state per group, deletes apply the inverse.
