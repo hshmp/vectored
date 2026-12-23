@@ -1,7 +1,6 @@
 # Keep the docs/playground site and local tooling out of published packages
 site/
 benchmarks/
-audit/
 .venv/
 .claude/
 .github/
