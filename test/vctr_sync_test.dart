@@ -194,6 +194,48 @@ void main() {
     totalMatches();
   });
 
+  test('spatial indexes find rows that arrive deleted and come back once', () {
+    final x = Column.doubles('x');
+    final y = Column.doubles('y');
+    final original = DataFrame([id, x, y], chunkSize: 16);
+    final bytes = original.toVectored();
+    final file = '${dir.path}/spatial.vctr';
+    File(file).writeAsBytesSync(bytes);
+    final table = VectoredFile.open(file);
+    final history = table.history(limit: 10);
+    final stream = VectoredStream();
+    var fed = 0;
+    void sync() {
+      final now = File(file).readAsBytesSync();
+      stream.add(Uint8List.sublistView(now, fed));
+      fed = now.length;
+    }
+
+    sync();
+    final grid = stream.frame.gridIndex(x, y, cell: 2);
+    final tree = stream.frame.pointIndex([x, y]);
+    grid.within([0, 0], [0, 0]);
+    tree.within([0, 0], [0, 0]);
+    // new rows saved with one deleted: they reach the stream as a block
+    // with a delete record
+    for (var i = 0; i < 5; i++) {
+      table.add((row) => row
+        ..set(id, i)
+        ..set(x, i.toDouble())
+        ..set(y, 0.0));
+    }
+    table.deleteRow(2);
+    table.saveChanges();
+    sync();
+    expect(grid.within([0, 0], [9, 9]).column(id).toList(), [0, 1, 3, 4]);
+    expect(tree.within([0, 0], [9, 9]).column(id).toList(), [0, 1, 3, 4]);
+    history.undo();
+    table.saveChanges();
+    sync();
+    expect(grid.within([0, 0], [9, 9]).column(id).toList(), [0, 1, 2, 3, 4]);
+    expect(tree.within([0, 0], [9, 9]).column(id).toList(), [0, 1, 2, 3, 4]);
+  });
+
   test('a stream of a file without saved changes is unchanged', () {
     final bytes = sample(300).toVectored(blockRows: 100);
     final stream = VectoredStream()..add(bytes);

@@ -20,8 +20,11 @@ First release.
 - **Change notifications:** `watch` a table by columns or row by row,
   delivered each change, each turn, at most every interval or on flush,
   with the old values of what was removed or edited if you ask.
-- **Spatial indexes:** `spatialIndex` finds the nearest rows, rows in a
-  box and rows within a distance, kept current as points move.
+- **Spatial indexes:** `pointIndex` keeps points in an R-tree in any
+  number of dimensions, and `boxIndex` and `segmentIndex` do the same for
+  boxes and line segments: the nearest rows, rows in a box or within a
+  distance, boxes holding a point and segments a path crosses, kept
+  current as rows move. `gridIndex` suits evenly spread points.
 - **Rules:** `unique` keys and `require` checks refuse any add, edit or
   streamed batch that would break them.
 - **Undo and redo:** `history` makes every call that changes rows a step,

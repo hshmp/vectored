@@ -610,6 +610,12 @@ final class _VctrReader {
           throw const FormatException('A .vctr delete record does not fit '
               'its chunk');
         }
+        // the rows arrive deleted: out of the spatial indexes they went in
+        for (final spatial in frame.spatialIndexes) {
+          for (var row = 0; row < rows; row++) {
+            if (deleted[row]) spatial.onRowLeaving(chunk, row);
+          }
+        }
         frame.deleted[chunk.id] = deleted;
         frame.deletedCounter += deleted.count;
         frame.livePrefix = null;

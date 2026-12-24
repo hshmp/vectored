@@ -290,20 +290,63 @@ final shops = DataFrame.of([
   north.of([100.0, 100.0, 300.0, 2000.0]),
 ]);
 
-final byPlace = shops.spatialIndex(east, north, cell: 500);
-byPlace.nearest(120, 120, 2).column(shop).toList();     // [bakery, cafe]
-byPlace.within(0, 0, 1000, 500).column(shop).toList();  // [bakery, books, cafe]
-byPlace.near(120, 120, 250).column(shop).toList();      // [bakery, cafe]
+final byPlace = shops.pointIndex([east, north]);
+byPlace.nearest([120, 120], 2).column(shop).toList();      // [bakery, cafe]
+byPlace.within([0, 0], [1000, 500]).column(shop).toList(); // [bakery, books, cafe]
+byPlace.near([120, 120], 250).column(shop).toList();       // [bakery, cafe]
 
 shops.set(east, 3, 130.0); // the deli moves next door
 shops.set(north, 3, 130.0);
-byPlace.nearest(120, 120, 1).column(shop).toList();     // [deli]
+byPlace.nearest([120, 120], 1).column(shop).toList();      // [deli]
 ```
 
-Points sit in a grid of square cells, so adding, deleting or moving one
-costs the same however many there are. You choose the cell size: about
-the size of a typical search. On a million points a lookup in a small box
-takes under 0.1 ms, against about 30 ms to filter the table. Distances are
+Points live in an R-tree, which groups nearby points into nested boxes.
+It stays fast whether points are spread out or crowded into a few
+places, with nothing to tune, and works in any number of dimensions:
+`pointIndex([x, y, z])` for 3D. On a million points, a lookup in a small
+box or the 10 nearest takes about a tenth of a millisecond, against about
+40 ms to filter the table.
+
+Boxes and line segments work the same way, for plots of land, screen
+regions, roads or walls:
+
+```dart
+final plot = Column.strings('plot');
+final left = Column.doubles('left');
+final bottom = Column.doubles('bottom');
+final right = Column.doubles('right');
+final top = Column.doubles('top');
+final plots = DataFrame.of([
+  plot.of(['park', 'school', 'lake']),
+  left.of([0.0, 50.0, 200.0]),
+  bottom.of([0.0, 0.0, 100.0]),
+  right.of([100.0, 120.0, 300.0]),
+  top.of([80.0, 60.0, 150.0]),
+]);
+final byPlot = plots.boxIndex([left, bottom], [right, top]);
+byPlot.containing([60, 30]).column(plot).toList();              // [park, school]
+byPlot.overlapping([110, 50], [250, 120]).column(plot).toList(); // [school, lake]
+
+final wall = Column.strings('wall');
+final x1 = Column.doubles('x1');
+final y1 = Column.doubles('y1');
+final x2 = Column.doubles('x2');
+final y2 = Column.doubles('y2');
+final walls = DataFrame.of([
+  wall.of(['top', 'side', 'gate']),
+  x1.of([0.0, 100.0, 40.0]),
+  y1.of([100.0, 0.0, 0.0]),
+  x2.of([100.0, 100.0, 60.0]),
+  y2.of([100.0, 100.0, 0.0]),
+]);
+final byWall = walls.segmentIndex([x1, y1], [x2, y2]);
+byWall.crossing([50, 50], [150, 80]).column(wall).toList(); // [side]
+byWall.nearest([50, 5], 1).column(wall).toList();           // [gate]
+```
+
+For points spread evenly that move all the time, such as units in a
+game, `gridIndex(x, y, cell: 50)` keeps them in fixed squares instead:
+moves cost a little less, but you choose the square size. Distances are
 straight lines in your units, so index metres or another flat projection
 for anything bigger than a city.
 
