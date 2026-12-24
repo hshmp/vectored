@@ -17,6 +17,4 @@ environment:
 
 dev_dependencies:
   lints: ^5.0.0
-  matrix2d:
-    path: benchmarks/matrix2d_compat
   test: ^1.24.0

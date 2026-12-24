@@ -1,0 +1,15 @@
+name: vectored_benchmarks
+description: Benchmarks comparing Vectored with other data libraries.
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+dependencies:
+  matrix2d:
+    path: matrix2d_compat
+  vectored:
+    path: ..
+
+dev_dependencies:
+  test: ^1.24.0

@@ -29,12 +29,16 @@ jobs:
         with:
           sdk: ${{ matrix.sdk }}
       - run: dart pub get
+      # the benchmarks are their own package, analyzed with the library
+      - run: dart pub get --directory benchmarks
       - if: matrix.format
         run: dart format --output=none --set-exit-if-changed lib test
       - run: dart analyze
       - run: dart test
       # worker pools read native memory, which compiled code frees sooner
       - run: dart test -P compiled
+      - run: dart test
+        working-directory: benchmarks
 
   web:
     name: Chrome, WebAssembly

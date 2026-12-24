@@ -34,6 +34,8 @@ $pythonStdErr = Join-Path $tempRoot "python.stderr.txt"
 try {
   Push-Location $repoRoot
   try {
+    & dart pub get --directory benchmarks | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Fetching the benchmark packages failed." }
     Write-Host "Compiling Dart AOT benchmark..."
     & dart compile exe benchmarks/benchmark.dart -o $exePath
     if ($LASTEXITCODE -ne 0) {

@@ -27,6 +27,8 @@ $lines = @()
 try {
   Push-Location $repoRoot
   try {
+    & dart pub get --directory benchmarks | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Fetching the benchmark packages failed." }
     Write-Host "Compiling Vectored..."
     & dart compile exe benchmarks/frontier_benchmark.dart -o $exePath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Dart compilation failed." }
