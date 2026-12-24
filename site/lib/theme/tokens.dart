@@ -12,6 +12,7 @@ abstract final class MdTheme {
   /// Alphabetically sorted icon list for Google Fonts `icon_names` subsetting.
   static const List<String> materialIcons = [
     'add',
+    'arrow_downward',
     'arrow_drop_down',
     'arrow_forward',
     'arrow_upward',
@@ -20,23 +21,28 @@ abstract final class MdTheme {
     'chevron_left',
     'chevron_right',
     'close',
+    'code',
     'content_copy',
     'dark_mode',
     'delete',
     'description',
+    'download',
     'edit',
     'expand_more',
     'filter_list',
     'functions',
+    'layers',
     'light_mode',
     'menu',
     'play_arrow',
     'refresh',
     'remove',
     'search',
+    'sort',
     'speed',
     'table_chart',
     'tune',
+    'upload_file',
   ];
 
   static String get fontsStylesheetUrl =>
