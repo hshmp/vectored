@@ -31,7 +31,7 @@ extension FrameConstraints on DataFrame {
   /// ```
   ///
   /// A missing value fails a comparison, so allow one in the rule itself:
-  /// `qty.isNull | qty.gte(0)`. A rule using [Expr.foundIn] reads the other
+  /// `qty.isNull | qty.gte(0)`. A rule using [Lookups.foundIn] reads the other
   /// table on each check, and is checked only when this table changes.
   Constraint require(Condition rule, {String? name}) {
     flushPending();
