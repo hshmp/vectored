@@ -69,7 +69,7 @@ sealed class Expr<T> implements Trackable {
   ///
   /// Meant for use inside Vectored; it may change between versions.
   void validate(Schema schema) {
-    for (final column in this.columns) {
+    for (final column in columns) {
       schema.indexOf(column);
     }
   }
@@ -85,7 +85,7 @@ sealed class Expr<T> implements Trackable {
   Object? valueAt(FrameSegment chunk, int row);
 
   /// Meant for use inside Vectored; it may change between versions.
-  bool uses(String column) => this.columns.any((c) => c.name == column);
+  bool uses(String column) => columns.any((c) => c.name == column);
 
   /// A typed handle for this expression's values once stored, such as a
   /// group key in a grouped frame; a column is its own handle.
@@ -1346,7 +1346,7 @@ final class Agg<T> implements Trackable {
   /// The same agg with its result column called [name].
   Agg<T> named(String name) {
     final column = this.column;
-    return Agg.internal(this.parts, _formula,
+    return Agg.internal(parts, _formula,
         Column<T>.internal(name, column.kind, column.isNullable));
   }
 
@@ -1357,7 +1357,7 @@ final class Agg<T> implements Trackable {
   /// final spread = price.variance().map((v) => v == null ? null : sqrt(v));
   /// ```
   Agg<R> map<R>(R Function(T value) formula, {Column<R>? into}) =>
-      Agg.internal(this.parts, (results) => formula(finish(results)), into);
+      Agg.internal(parts, (results) => formula(finish(results)), into);
 
   /// A formula over this result and [other]'s.
   ///
@@ -1366,9 +1366,9 @@ final class Agg<T> implements Trackable {
   /// ```
   Agg<R> zip<U, R>(Agg<U> other, R Function(T a, U b) formula,
       {Column<R>? into}) {
-    final split = this.parts.length;
+    final split = parts.length;
     return Agg.internal(
-      [...this.parts, ...other.parts],
+      [...parts, ...other.parts],
       (results) => formula(finish(results.sublist(0, split)),
           other.finish(results.sublist(split))),
       into,
@@ -1387,8 +1387,8 @@ final class Agg<T> implements Trackable {
   ///
   /// Meant for use inside Vectored; it may change between versions.
   List<Object?> perGroup(Map<AggPart, List<Object?>> results, int groups) {
-    if (_formula == null) return results[this.parts.single]!;
-    final columns = [for (final part in this.parts) results[part]!];
+    if (_formula == null) return results[parts.single]!;
+    final columns = [for (final part in parts) results[part]!];
     return [
       for (var group = 0; group < groups; group++)
         finish([for (final column in columns) column[group]]),
