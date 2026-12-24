@@ -1,0 +1,46 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  vm:
+    name: ${{ matrix.os }}, Dart ${{ matrix.sdk }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the oldest SDK the package supports, where the formatting is checked
+          - os: ubuntu-latest
+            sdk: 3.6.0
+            format: true
+          - os: ubuntu-latest
+            sdk: stable
+          - os: windows-latest
+            sdk: stable
+          - os: macos-latest
+            sdk: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: ${{ matrix.sdk }}
+      - run: dart pub get
+      - if: matrix.format
+        run: dart format --output=none --set-exit-if-changed lib test
+      - run: dart analyze
+      - run: dart test
+      # worker pools read native memory, which compiled code frees sooner
+      - run: dart test -P compiled
+
+  web:
+    name: Chrome, WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+      - run: dart pub get
+      - run: dart test -p chrome --compiler dart2wasm
