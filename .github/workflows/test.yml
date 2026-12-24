@@ -24,7 +24,7 @@ jobs:
           - os: macos-latest
             sdk: stable
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: ${{ matrix.sdk }}
@@ -40,7 +40,7 @@ jobs:
     name: Chrome, WebAssembly
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dart-lang/setup-dart@v1
       - run: dart pub get
       - run: dart test -p chrome --compiler dart2wasm
