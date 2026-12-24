@@ -38,8 +38,13 @@ extension Conditions<T> on Expr<T> {
   // dates and times match on their stored ints, on the typed paths
   Expr<Object?> get _stored => resultKind.isTemporal ? Raw<int?>(this) : this;
 
-  Object _storedValue(Object value) =>
-      resultKind.isTemporal ? encodeTime(resultKind, value) : value;
+  Object _storedValue(Object value) {
+    // two returns, not a conditional: the WebAssembly compiler of Dart 3.6
+    // mistypes one mixing an int with another object
+    if (!resultKind.isTemporal) return value;
+    final Object encoded = encodeTime(resultKind, value);
+    return encoded;
+  }
 
   /// Rows that hold no value.
   Condition get isNull => _NullCondition(this);
@@ -534,43 +539,45 @@ final class _EqualCondition extends _ColumnCondition {
 
   @override
   void _mark(Series<dynamic> series, Bitset out) {
-    final value = this.value;
-    switch (series) {
-      case StringSeries(:final text) when value is String:
+    // each case binds the value with its own type rather than narrowing
+    // one shared local, which the WebAssembly compiler of Dart 3.6
+    // miscompiles
+    switch ((series, value)) {
+      case (StringSeries(:final text), final String value):
         text.markEquals(value, out);
       // bytes match by content, not by which list holds them
-      case BytesSeries(:final packed) when value is Uint8List:
+      case (BytesSeries(:final packed), final Uint8List value):
         packed.markEqualBytes(value, out);
-      case IntSeries(:final tensor) when value is num:
+      case (IntSeries(:final tensor), final num value):
         final data = tensor.buffer;
         final offset = tensor.offset;
         for (var i = 0; i < tensor.length; i++) {
           if (data[offset + i] == value) out.set(i);
         }
-      case FloatSeries(:final tensor) when value is num:
+      case (FloatSeries(:final tensor), final num value):
         final data = tensor.buffer;
         final offset = tensor.offset;
         final target = toFloat32(value);
         for (var i = 0; i < tensor.length; i++) {
           if (data[offset + i] == target) out.set(i);
         }
-      case LongSeries(:final tensor) when value is num:
+      case (LongSeries(:final tensor), final num value):
         final data = tensor.buffer;
         final offset = tensor.offset;
         for (var i = 0; i < tensor.length; i++) {
           if (data[offset + i] == value) out.set(i);
         }
-      case DoubleSeries(:final tensor) when value is num:
+      case (DoubleSeries(:final tensor), final num value):
         final data = tensor.buffer;
         final offset = tensor.offset;
         final target = value.toDouble();
         for (var i = 0; i < tensor.length; i++) {
           if (data[offset + i] == target) out.set(i);
         }
-      case BoolSeries(:final values) when value is bool:
+      case (BoolSeries(:final values), final bool value):
         out.or(values);
         if (!value) out.invert();
-      case ObjectSeries():
+      case (ObjectSeries(), final value):
         _markEach(series, out, (stored) => stored == value);
       default:
       // mismatched types never compare equal
