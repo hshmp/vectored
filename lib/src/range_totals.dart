@@ -190,10 +190,7 @@ final class RangeTotals<T> {
           leaves: leaves);
     }
     return MirrorSegmentTree<Object?>(
-        identity: monoid.identity,
-        combine: monoid.combine,
-        commutative: monoid is CommMonoid<Object?, Object?, Object?>,
-        leaves: leaves);
+        identity: monoid.identity, combine: monoid.combine, leaves: leaves);
   }
 
   Object? _leaf(FrameSegment chunk, Expr<Object?> source,

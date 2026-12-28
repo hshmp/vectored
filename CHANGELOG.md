@@ -6,6 +6,10 @@
   interface. Your own `CommGroup` over decimals built with plain `+` can
   now lose tiny ranges that follow huge values; `Monoids.decimalSum`
   stays accurate.
+- **Breaking:** `MirrorSegmentTree` rounds its capacity up to a power of
+  two, so its root always holds the total in order and updates to
+  order-sensitive trees no longer walk the tree twice. Its `commutative`
+  option no longer does anything and is removed.
 
 ## 0.1.0
 

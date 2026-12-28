@@ -52,11 +52,10 @@ void main() {
     expect(tree[42], equals('2'));
   });
 
-  test('commutative trees read the total from the root', () {
+  test('max over ranges, with bad bounds', () {
     final peaks = MirrorSegmentTree<int>(
       identity: -1 << 62,
       combine: (a, b) => a > b ? a : b,
-      commutative: true,
       leaves: [4, 9, 2, 7],
     );
     expect(peaks.query(1, 2), equals(9));
