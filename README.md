@@ -466,9 +466,11 @@ readings.set(level, 3, 12);
 peaks.over(2, 5); // 12
 ```
 
-Any aggregation works, your own included. Behind each one is a mirror
-iterative segment tree with one leaf per chunk, so a range of a million
-rows costs a few microseconds. Nothing is built until the first read.
+Any aggregation works, your own included. Behind each one is a tree with
+one leaf per chunk, so a range of a million rows costs a few microseconds:
+a Fenwick tree, one state per chunk, for sums, counts and any `CommGroup`,
+and a mirror iterative segment tree for everything else. Nothing is built
+until the first read.
 
 ## Your own live aggregations
 

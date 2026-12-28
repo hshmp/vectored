@@ -1,3 +1,12 @@
+## Unreleased
+
+- **Range queries:** sums, counts and any `CommGroup` kept by `ranges`
+  now use a Fenwick tree, one state per chunk instead of about four. It
+  is public as `FenwickTree`, and both trees share the `RangeTree`
+  interface. Your own `CommGroup` over decimals built with plain `+` can
+  now lose tiny ranges that follow huge values; `Monoids.decimalSum`
+  stays accurate.
+
 ## 0.1.0
 
 First release.

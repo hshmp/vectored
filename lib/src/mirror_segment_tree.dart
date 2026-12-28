@@ -1,6 +1,8 @@
 // Copyright 2026 hshmp. Licensed under the GNU AGPL v3, or commercially.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import 'fenwick_tree.dart';
+
 /// A mirror iterative segment tree (MIST): point updates and inclusive
 /// range queries over a sequence of monoid states, in O(log n) each.
 ///
@@ -30,7 +32,7 @@
 /// peaks[1] = 0;
 /// peaks.query(0, 3); // 7
 /// ```
-final class MirrorSegmentTree<S> {
+final class MirrorSegmentTree<S> implements RangeTree<S> {
   /// The state of an empty range.
   final S identity;
 
@@ -57,18 +59,22 @@ final class MirrorSegmentTree<S> {
   }
 
   /// The number of leaves.
+  @override
   int get length => _length;
 
   /// The state of every leaf combined, in order.
+  @override
   S get total => _nodes[0];
 
   /// The state of leaf [index].
+  @override
   S operator [](int index) {
     RangeError.checkValidIndex(index, this, 'index', _length);
     return _nodes[_capacity + index];
   }
 
   /// Sets leaf [index] to [state] and updates every range above it.
+  @override
   void operator []=(int index, S state) {
     RangeError.checkValidIndex(index, this, 'index', _length);
     final nodes = _nodes;
@@ -81,6 +87,7 @@ final class MirrorSegmentTree<S> {
   }
 
   /// Appends a leaf holding [state], doubling the capacity when full.
+  @override
   void add(S state) {
     if (_length == _capacity) {
       _rebuild(
@@ -92,6 +99,7 @@ final class MirrorSegmentTree<S> {
   }
 
   /// The leaves from [first] to [last], both included, combined in order.
+  @override
   S query(int first, int last) {
     RangeError.checkValidRange(first, last + 1, _length, 'first', 'last');
     if (first > last) return identity;

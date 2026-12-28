@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import 'bitset.dart';
+import 'fenwick_tree.dart';
 import 'mirror_segment_tree.dart';
 import 'series.dart';
 import 'accurate_sum.dart';
@@ -15,8 +16,10 @@ import 'data_frame.dart';
 /// An aggregation over any range of rows, kept current as the table
 /// changes; made by [DataFrame.ranges].
 ///
-/// Each part of the aggregation keeps a [MirrorSegmentTree] whose leaves
-/// are the table's chunks, each holding its chunk's partial result. A range
+/// Each part of the aggregation keeps a tree whose leaves are the table's
+/// chunks, each holding its chunk's partial result: a [FenwickTree] for a
+/// [CommGroup] such as a sum or a count, which keeps one state per chunk,
+/// and a [MirrorSegmentTree] for anything else, such as a min or a max. A range
 /// of rows is answered from the tree for the whole chunks inside it, plus
 /// typed scans of the two part-chunks at its ends, so the cost is about
 /// `log(chunks)` plus two chunks, however long the range.
@@ -41,7 +44,7 @@ final class RangeTotals<T> {
   final List<(Expr<Object?>, Monoid<Object?, Object?, Object?>)> _monoids;
 
   // one tree per monoid; null until the first read, or after a compaction
-  List<MirrorSegmentTree<Object?>>? _trees;
+  List<RangeTree<Object?>>? _trees;
   int _layout = -1;
   bool _closed = false;
 
@@ -144,7 +147,7 @@ final class RangeTotals<T> {
   }
 
   Object? _rangeState(
-      MirrorSegmentTree<Object?> tree,
+      RangeTree<Object?> tree,
       Expr<Object?> source,
       Monoid<Object?, Object?, Object?> monoid,
       ({int chunk, int row}) start,
@@ -164,7 +167,7 @@ final class RangeTotals<T> {
   }
 
   /// The trees, built on the first read or after a compaction.
-  List<MirrorSegmentTree<Object?>> _sync() {
+  List<RangeTree<Object?>> _sync() {
     if (_closed) throw StateError('These range totals were closed');
     _frame.flushPending();
     final trees = _trees;
@@ -172,15 +175,25 @@ final class RangeTotals<T> {
     _layout = _frame.layout;
     return _trees = [
       for (final (source, monoid) in _monoids)
-        MirrorSegmentTree<Object?>(
+        _tree(monoid,
+            [for (final chunk in _frame.chunks) _leaf(chunk, source, monoid)]),
+    ];
+  }
+
+  static RangeTree<Object?> _tree(
+      Monoid<Object?, Object?, Object?> monoid, List<Object?> leaves) {
+    if (monoid is CommGroup<Object?, Object?, Object?>) {
+      return FenwickTree<Object?>(
           identity: monoid.identity,
           combine: monoid.combine,
-          commutative: monoid is CommMonoid<Object?, Object?, Object?>,
-          leaves: [
-            for (final chunk in _frame.chunks) _leaf(chunk, source, monoid)
-          ],
-        ),
-    ];
+          inverse: monoid.inverse,
+          leaves: leaves);
+    }
+    return MirrorSegmentTree<Object?>(
+        identity: monoid.identity,
+        combine: monoid.combine,
+        commutative: monoid is CommMonoid<Object?, Object?, Object?>,
+        leaves: leaves);
   }
 
   Object? _leaf(FrameSegment chunk, Expr<Object?> source,
