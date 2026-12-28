@@ -1,4 +1,4 @@
-## Unreleased
+## 0.1.1
 
 - **Range queries:** sums, counts and any `CommGroup` kept by `ranges`
   now use a Fenwick tree, one state per chunk instead of about four. It
@@ -10,6 +10,7 @@
   two, so its root always holds the total in order and updates to
   order-sensitive trees no longer walk the tree twice. Its `commutative`
   option no longer does anything and is removed.
+- **Analysis:** no lint notices under the newest Dart, for full pub points.
 
 ## 0.1.0
 
