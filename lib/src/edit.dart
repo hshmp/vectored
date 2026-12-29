@@ -42,6 +42,7 @@ extension FrameEdits on DataFrame {
   /// change.
   void editStored(
       FrameSegment chunk, int row, int? index, Map<int, Object?> values) {
+    checkWritable();
     // check every value by building it the way an added row is built
     final replacements = <String, Series<Object?>>{};
     final declared = <String, Column<Object?>>{};

@@ -103,6 +103,9 @@ class DataFrame {
   // set while a window drops rows, which are not steps
   bool _windowing = false;
 
+  // set by freeze: no row or column changes again
+  bool _frozen = false;
+
   // the rules every change keeps; see [require] and [unique]
   ConstraintRules? _rules;
 
@@ -472,6 +475,7 @@ class DataFrame {
   ///   ..set(name, 'ada'));
   /// ```
   void add(void Function(RowBuilder row) fill) {
+    _writable();
     final row = _rowBuilder ??= RowBuilder.internal(this);
     final generation = ++row.generation;
     final rules = _rules;
@@ -559,6 +563,7 @@ class DataFrame {
   ///
   /// Row data stays in its chunk until [compact] is called.
   void deleteRow(int index) {
+    _writable();
     flushPending();
     final location = locationAt(index);
     final prefix = _livePrefix!; // built by locationAt
@@ -588,6 +593,7 @@ class DataFrame {
   /// Replaces any earlier window; [keepAll] removes it. Rows added one at
   /// a time join the window when the table next counts them: on any read.
   void keepLast(int rows) {
+    _writable();
     RangeError.checkNotNegative(rows, 'rows');
     _window = _LastRows(rows);
     flushPending();
@@ -609,6 +615,7 @@ class DataFrame {
   /// late leaves once the rows before it have left. Replaces any earlier
   /// window; [keepAll] removes it.
   void keepWithin(Duration span, {required Column<DateTime> by}) {
+    _writable();
     if (span.isNegative) {
       throw ArgumentError.value(span, 'span', 'Must not be negative');
     }
@@ -752,6 +759,7 @@ class DataFrame {
   /// observations.deleteWhere(seen.lt(cutoff)); // a sliding window
   /// ```
   int deleteWhere(Condition where) {
+    _writable();
     flushPending();
     final condition = _prepare(where);
     final selections = this.selections(condition);
@@ -782,6 +790,7 @@ class DataFrame {
   /// Marks stored [row] of [chunk] deleted and takes it out of everything
   /// kept current.
   void _deleteStored(FrameSegment chunk, int row) {
+    _writable();
     if (!_windowing) _history?.record(DeletedRow(chunk.id, row));
     _rules?.removed(chunk, row);
     for (final spatial in _spatial) {
@@ -827,6 +836,7 @@ class DataFrame {
   /// Puts deleted stored [row] of [chunk] back, and back into everything
   /// kept current: the reverse of [_deleteStored].
   void _restoreStored(FrameSegment chunk, int row) {
+    _writable();
     _history?.record(RestoredRow(chunk.id, row));
     _rules?.restored(chunk, row);
     final deleted = _deleted[chunk.id]!;
@@ -889,6 +899,7 @@ class DataFrame {
   /// window lets go of are not steps. [compact] moves every row, so it
   /// clears the history. One history at a time; close it to open another.
   FrameHistory history({required int limit}) {
+    _writable();
     if (_history != null) {
       throw StateError('This table already keeps a history; close it first');
     }
@@ -1028,6 +1039,7 @@ class DataFrame {
 
   Column<T> _addColumn<T>(Column<T> column,
       List<Object?> Function(FrameSegment segment) valuesOf, bool track) {
+    _writable();
     final schema = Schema.internal([..._schema, column]);
     final built = <Series<Object?>>[];
     // build every chunk first, so a value that does not fit changes nothing
@@ -1060,6 +1072,7 @@ class DataFrame {
 
   /// Removes [column] from every row.
   void removeColumn(Column<Object?> column) {
+    _writable();
     final index = _schema.indexOf(column);
     flushPending();
     _schema = Schema.internal([..._schema]..removeAt(index));
@@ -1664,8 +1677,76 @@ class DataFrame {
   /// Chunks without deletes that are at least half full are kept as they
   /// are. Only changed or small chunks are rebuilt, copying their live rows
   /// straight between typed arrays. Values never change, so running totals
-  /// carry over untouched.
+  /// carry over untouched. A frozen table is already compact, so this does
+  /// nothing.
   void compact() {
+    if (_frozen) return;
+    _compact(pack: false);
+  }
+
+  /// Makes this table read-only for good, so Vectored can keep faster
+  /// structures that no edit will ever invalidate.
+  ///
+  /// Freezing compacts the table and packs its rows into full chunks, all
+  /// but the last, closes any [history] and drops any [keepLast] or
+  /// [keepWithin] window. After that, everything that would change a row or
+  /// a column throws a [StateError]: adds, edits, deletes, new and removed
+  /// columns, windows, histories, and files or streams feeding the table.
+  /// Reads, queries, indexes, watches and totals all work as before; to
+  /// edit, take a [copy].
+  ///
+  /// What freezing buys: [ranges] answer sums, counts and any [CommGroup],
+  /// and built-in mins and maxes, in constant time for any range. The cost
+  /// is memory, one entry per row for each such part: 8 bytes for a whole
+  /// number total, 16 for a decimal one and 4 for a min or max.
+  ///
+  /// ```dart
+  /// prices.freeze();
+  /// final peaks = prices.ranges(price.max());
+  /// peaks.over(1000, 900000); // a few comparisons, however long the range
+  /// ```
+  void freeze() {
+    if (_frozen) return;
+    _history?.history.close();
+    _window = null;
+    _newestMicros = null;
+    _compact(pack: true);
+    _frozen = true;
+  }
+
+  /// Whether [freeze] made this table read-only.
+  bool get isFrozen => _frozen;
+
+  /// A table with the same rows, columns and totals, free to edit even when
+  /// this one is frozen.
+  ///
+  /// Nothing is copied: both share their rows until either changes, and
+  /// edits to either stay local to it. Totals kept by this table are kept
+  /// by the copy too, worked out again on first read.
+  DataFrame copy() {
+    flushPending();
+    final (chunks, deletes) = _copySegmentsForConcat(this);
+    return DataFrame._internal(
+      _schema,
+      _chunkSize,
+      chunks,
+      deletes,
+      {
+        for (final MapEntry(key: source, value: tracking) in _tracking.entries)
+          source: tracking.fresh(),
+      },
+      _aggregateCaching,
+    ).._workers = _workers;
+  }
+
+  void _writable() {
+    if (_frozen) {
+      throw StateError('This table is frozen; edit a copy() instead');
+    }
+  }
+
+  /// Compacts; with [pack], every chunk is full but the last.
+  void _compact({required bool pack}) {
     flushPending();
     final output = <FrameSegment>[];
     final pieces = <_Piece>[];
@@ -1685,7 +1766,10 @@ class DataFrame {
 
     for (final chunk in _chunks) {
       final deleted = _deleted[chunk.id];
-      if (deleted == null && chunk.length * 2 >= _chunkSize) {
+      if (deleted == null &&
+          (pack
+              ? pendingRows == 0 && chunk.length == _chunkSize
+              : chunk.length * 2 >= _chunkSize)) {
         emit();
         output.add(chunk);
         continue;
@@ -2107,6 +2191,9 @@ class DataFrameViewColumn<T> extends IterableBase<T> {
 /// left out of its exports.
 extension DataFrameInternals on DataFrame {
   int get chunkSize => _chunkSize;
+
+  /// Throws when the table is frozen.
+  void checkWritable() => _writable();
   List<FrameSegment> get chunks => _chunks;
   List<ColumnBuilder> get builders => _builders;
   set builders(List<ColumnBuilder> value) => _builders = value;
@@ -2227,6 +2314,7 @@ extension DataFrameInternals on DataFrame {
   /// Writes column-ordered [values] through the typed builders, chunk by
   /// chunk.
   void load(List<List<Object?>> values) {
+    _writable();
     if (_rules != null) throw StateError('Rows loaded here skip the rules');
     final rowCount = values.isEmpty ? 0 : values.first.length;
     for (var start = 0; start < rowCount; start += _chunkSize) {
@@ -2294,6 +2382,7 @@ extension DataFrameInternals on DataFrame {
   /// change: everything kept current takes each in, the window applies,
   /// then watches and the history see the whole batch at once.
   void appendFrame(DataFrame batch) {
+    _writable();
     flushPending();
     _rules?.checkBatch(batch._chunks);
     for (final source in batch._chunks) {
@@ -2318,6 +2407,7 @@ extension DataFrameInternals on DataFrame {
   }
 
   void addChunk(Map<String, Series<Object?>> series) {
+    _writable();
     final segment = FrameSegment(SeriesChunk(series), newSegmentId());
     _chunks.add(segment);
     _storedRows += segment.length;

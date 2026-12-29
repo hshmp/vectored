@@ -3,6 +3,7 @@
 
 import 'bitset.dart';
 import 'fenwick_tree.dart';
+import 'frozen_ranges.dart';
 import 'mirror_segment_tree.dart';
 import 'series.dart';
 import 'accurate_sum.dart';
@@ -28,6 +29,10 @@ import 'data_frame.dart';
 /// leaf, and a delete or an edit refolds its one chunk and updates that
 /// leaf's path to the root.
 ///
+/// Over a table that [DataFrame.freeze] made read-only, sums, counts, any
+/// [CommGroup], and built-in mins and maxes take constant time for any
+/// range instead, at one entry per row (see [DataFrame.freeze]).
+///
 /// Rows are numbered as live rows, like [DataFrame.get], and ranges include
 /// both ends.
 ///
@@ -46,6 +51,10 @@ final class RangeTotals<T> {
   // one tree per monoid; null until the first read, or after a compaction
   List<RangeTree<Object?>>? _trees;
   int _layout = -1;
+
+  // over a frozen table, a constant-time structure per monoid that has one
+  List<FrozenRange?>? _frozen;
+  int _frozenLayout = -1;
   bool _closed = false;
 
   /// Meant for use inside Vectored; it may change between versions.
@@ -87,11 +96,19 @@ final class RangeTotals<T> {
     if (first > last) {
       return _finish(0, [for (final (_, m) in _monoids) m.identity]);
     }
-    final start = _frame.locationAt(first);
-    final end = _frame.locationAt(last);
+    final frozen = _frozenRanges();
+    ({int chunk, int row})? start;
+    ({int chunk, int row})? end;
     final states = <Object?>[];
     for (var m = 0; m < _monoids.length; m++) {
+      final fast = frozen?[m];
+      if (fast != null) {
+        states.add(fast.query(first, last));
+        continue;
+      }
       final (source, monoid) = _monoids[m];
+      start ??= _frame.locationAt(first);
+      end ??= _frame.locationAt(last);
       states.add(_rangeState(trees[m], source, monoid, start, end));
     }
     return _finish(last - first + 1, states);
@@ -194,6 +211,18 @@ final class RangeTotals<T> {
         combine: monoid.combine,
         commutative: monoid is CommMonoid<Object?, Object?, Object?>,
         leaves: leaves);
+  }
+
+  /// The constant-time structures, when the table is frozen.
+  List<FrozenRange?>? _frozenRanges() {
+    if (!_frame.isFrozen) return null;
+    final frozen = _frozen;
+    if (frozen != null && _frozenLayout == _frame.layout) return frozen;
+    _frozenLayout = _frame.layout;
+    return _frozen = [
+      for (final (source, monoid) in _monoids)
+        FrozenRange.of(_frame, source, monoid),
+    ];
   }
 
   Object? _leaf(FrameSegment chunk, Expr<Object?> source,

@@ -472,6 +472,12 @@ a Fenwick tree, one state per chunk, for sums, counts and any `CommGroup`,
 and a mirror iterative segment tree for everything else. Nothing is built
 until the first read.
 
+Done editing? `freeze()` makes a table read-only for good, and ranges over
+it take constant time: sums, counts and means come from running totals,
+mins and maxes from a sparse table, a few hundred nanoseconds for any range
+of a million rows. Need to edit again? `copy()` shares every row and edits
+freely.
+
 ## Your own live aggregations
 
 Describe an aggregation by its algebra, and Vectored keeps it current as

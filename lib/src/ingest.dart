@@ -96,6 +96,7 @@ extension FrameIngest on DataFrame {
       Stream<List<int>> source,
       int Function(Uint8List buffer, int scanned) complete,
       DataFrame? Function(Uint8List records) parse) async {
+    checkWritable();
     var buffer = Uint8List(0);
     var added = 0;
 

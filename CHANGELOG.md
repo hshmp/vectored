@@ -3,6 +3,11 @@
 - **Range queries:** `MirrorSegmentTree` takes `commutative` again. A
   commutative tree, such as a min or a max, needs no padding to a power
   of two, so it is built at two states per leaf instead of up to four.
+- **Freezing:** `freeze()` makes a table read-only for good: it packs the
+  rows into full chunks, and every change after that throws. `ranges` over
+  a frozen table answer sums, counts, any `CommGroup`, and built-in mins
+  and maxes in constant time, at one entry per row. `isFrozen` tells, and
+  `copy()` gives an editable table sharing the same rows.
 
 ## 0.1.1
 
