@@ -6,11 +6,16 @@ import 'fenwick_tree.dart';
 /// A mirror iterative segment tree (MIST): point updates and inclusive
 /// range queries over a sequence of monoid states, in O(log n) each.
 ///
-/// The tree is one flat list of `2 * capacity` states, the capacity a
-/// power of two. The root sits at index 1, node `i` has children `2i` and
-/// `2i + 1`, and leaf `i` sits at `capacity + i`. Leaves past [length] hold
-/// the identity, so the root is every leaf combined in order: [total] is one
-/// read, for any combine.
+/// The tree is one flat list of `2 * capacity` states. The root sits at
+/// index 1, node `i` has children `2i` and `2i + 1`, and leaf `i` sits at
+/// `capacity + i`. Leaves past [length] hold the identity. The root covers
+/// every leaf once, so [total] is one read.
+///
+/// At a capacity that isn't a power of two, the root's leaves wrap around
+/// out of order. A [commutative] tree doesn't mind, so it is built with no
+/// spare room, two states per leaf; any other tree rounds its capacity up
+/// to a power of two, two to four states per leaf, to keep the root in
+/// order. Both double their capacity when an [add] finds them full.
 ///
 /// Queries take inclusive bounds `[first, last]`, and the two ends move as
 /// mirror images on their way up: the left end takes its node and steps
@@ -22,6 +27,7 @@ import 'fenwick_tree.dart';
 /// final peaks = MirrorSegmentTree<int>(
 ///   identity: -1 << 62,
 ///   combine: (a, b) => a > b ? a : b,
+///   commutative: true,
 ///   leaves: [4, 9, 2, 7],
 /// );
 /// peaks.query(1, 2); // 9
@@ -35,6 +41,9 @@ final class MirrorSegmentTree<S> implements RangeTree<S> {
   /// Joins the states of two neighbouring ranges, left then right.
   final S Function(S left, S right) combine;
 
+  /// Whether [combine] ignores order, so the tree needs no padding.
+  final bool commutative;
+
   List<S> _nodes;
   int _capacity;
   int _length;
@@ -43,11 +52,13 @@ final class MirrorSegmentTree<S> implements RangeTree<S> {
   MirrorSegmentTree({
     required this.identity,
     required this.combine,
+    this.commutative = false,
     Iterable<S> leaves = const [],
   })  : _nodes = const [],
         _capacity = 0,
         _length = 0 {
-    _rebuild(leaves.toList());
+    final list = leaves.toList();
+    _rebuild(list, list.length);
   }
 
   /// The number of leaves.
@@ -81,8 +92,8 @@ final class MirrorSegmentTree<S> implements RangeTree<S> {
   @override
   void add(S state) {
     if (_length == _capacity) {
-      _rebuild(
-          [for (var i = 0; i < _length; i++) _nodes[_capacity + i], state]);
+      _rebuild([for (var i = 0; i < _length; i++) _nodes[_capacity + i], state],
+          _capacity * 2);
       return;
     }
     _length++;
@@ -109,10 +120,15 @@ final class MirrorSegmentTree<S> implements RangeTree<S> {
     return combine(fromLeft, fromRight);
   }
 
-  void _rebuild(List<S> leaves) {
+  /// Rebuilds over [leaves] with room for at least [room] of them.
+  void _rebuild(List<S> leaves, int room) {
     var capacity = 1;
-    while (capacity < leaves.length) {
-      capacity <<= 1;
+    if (commutative) {
+      if (room > 1) capacity = room;
+    } else {
+      while (capacity < room) {
+        capacity <<= 1;
+      }
     }
     final nodes = List<S>.filled(2 * capacity, identity);
     for (var i = 0; i < leaves.length; i++) {

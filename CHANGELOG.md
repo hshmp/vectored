@@ -1,3 +1,9 @@
+## Unreleased
+
+- **Range queries:** `MirrorSegmentTree` takes `commutative` again. A
+  commutative tree, such as a min or a max, needs no padding to a power
+  of two, so it is built at two states per leaf instead of up to four.
+
 ## 0.1.1
 
 - **Range queries:** sums, counts and any `CommGroup` kept by `ranges`
